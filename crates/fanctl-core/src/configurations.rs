@@ -154,16 +154,25 @@ impl Configurations {
         Ok(names)
     }
 
+    pub fn contents(&self, name: &Name) -> io::Result<Vec<u8>> {
+        read_bounded(File::open(self.path(name))?, MAX_CONFIG_BYTES)
+    }
+
     pub fn load(&self, name: &Name, board: Option<&BoardDescription>) -> io::Result<Config> {
         read_config(File::open(self.path(name))?, board)
     }
 
     /// Check before switching through the UI or tray. The engine also validates external edits.
     pub fn select(&self, name: &Name, board: Option<&BoardDescription>) -> io::Result<Config> {
+        self.select_snapshot(name, board).map(|(config, _)| config)
+    }
+
+    pub fn select_snapshot(&self, name: &Name, board: Option<&BoardDescription>) -> io::Result<(Config, Vec<u8>)> {
         let _lock = self.lock()?;
-        let config = self.load(name, board)?;
+        let bytes = self.contents(name)?;
+        let config = parse_config(&bytes, board)?;
         self.write_selector(name)?;
-        Ok(config)
+        Ok((config, bytes))
     }
 
     pub fn create(&self, name: &Name, config: &Config) -> io::Result<()> {
@@ -173,8 +182,23 @@ impl Configurations {
     }
 
     pub fn save(&self, name: &Name, config: &Config, backup: bool) -> io::Result<()> {
+        self.save_snapshot(name, config, backup, None).map(drop)
+    }
+
+    /// An expected snapshot of None denotes a file the editor could not read.
+    pub fn save_snapshot(&self, name: &Name, config: &Config, backup: bool, expected: Option<Option<&[u8]>>) -> io::Result<Vec<u8>> {
         let _lock = self.lock()?;
         let path = self.path(name);
+        if let Some(expected) = expected {
+            let current = match self.contents(name) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if current.as_deref() != expected {
+                return Err(io::Error::other("This file changed on disk. Revert the draft to load the current file."));
+            }
+        }
         if backup && path.try_exists()? {
             let bytes = fs::read(&path)?;
             let file_name = format!("{name}.toml.bad");
@@ -182,7 +206,9 @@ impl Configurations {
             let backup = path.with_file_name(format!("{file_name}-{}-{id}", std::process::id()));
             write_atomic(&backup, &bytes)?;
         }
-        write_atomic(&path, config.to_toml().as_bytes())
+        let bytes = config.to_toml().into_bytes();
+        write_atomic(&path, &bytes)?;
+        Ok(bytes)
     }
 
     pub fn rename(&self, old: &Name, new: &Name) -> io::Result<()> {
@@ -262,7 +288,11 @@ impl Configurations {
 /// Parse and validate an open file. The engine uses the same handle to check for changes.
 pub fn read_config(file: File, board: Option<&BoardDescription>) -> io::Result<Config> {
     let bytes = read_bounded(file, MAX_CONFIG_BYTES)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    parse_config(&bytes, board)
+}
+
+pub fn parse_config(bytes: &[u8], board: Option<&BoardDescription>) -> io::Result<Config> {
+    let text = std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Config::from_toml_for_board(text, board).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 

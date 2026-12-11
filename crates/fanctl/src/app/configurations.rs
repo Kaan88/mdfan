@@ -54,6 +54,8 @@ impl Form {
 }
 
 pub(super) struct Manager {
+    bytes: Option<Vec<u8>>,
+    pub(super) revision: u32,
     store: Option<Configurations>,
     current: Name,
     names: Vec<Name>,
@@ -128,8 +130,16 @@ impl ConfigLayout {
 }
 
 impl FanApp {
-    pub fn with_configurations(mut self, store: Option<Configurations>, current: Name) -> Self {
+    #[cfg(test)]
+    pub fn with_configurations(self, store: Option<Configurations>, current: Name) -> Self {
+        let bytes = store.as_ref().and_then(|s| s.contents(&current).ok());
+        self.with_snapshot(store, current, bytes)
+    }
+
+    pub fn with_snapshot(mut self, store: Option<Configurations>, current: Name, bytes: Option<Vec<u8>>) -> Self {
+        let revision = bytes.as_deref().and_then(|b| fanctl_core::configurations::parse_config(b, self.description()).ok()).map_or(0, |c| c.revision());
         self.configurations = Some(Manager {
+            revision, bytes,
             store,
             current,
             names: Vec::new(),
@@ -307,15 +317,17 @@ impl FanApp {
         }
         let manager = self.configurations.as_ref().unwrap();
         let Some(store) = &manager.store else { return };
-        match store.select(&name, self.description()) {
-            Ok(config) => self.install_configuration(name, config),
+        match store.select_snapshot(&name, self.description()) {
+            Ok((config, bytes)) => self.install_configuration(name, config, bytes),
             Err(error) => self.configurations.as_mut().unwrap().error = Some(format!("{name}.toml: {error}")),
         }
     }
 
-    fn install_configuration(&mut self, name: Name, mut config: Config) {
+    fn install_configuration(&mut self, name: Name, mut config: Config, bytes: Vec<u8>) {
         let manager = self.configurations.as_mut().unwrap();
         manager.current = name;
+        manager.bytes = Some(bytes);
+        manager.revision = config.revision();
         manager.form = None;
         manager.error = None;
         manager.external = None;
@@ -340,15 +352,17 @@ impl FanApp {
         }
     }
 
-    pub(super) fn save_configuration(&self) -> io::Result<()> {
-        let Some(manager) = &self.configurations else {
+    pub(super) fn save_configuration(&mut self) -> io::Result<()> {
+        let Some(manager) = &mut self.configurations else {
             return Ok(());
         }; // demo edits stay in memory
         let store = manager
             .store
             .as_ref()
             .ok_or_else(|| io::Error::other("No %APPDATA% directory"))?;
-        store.save(&manager.current, &self.edit, self.load_error.is_some())
+        manager.bytes = Some(store.save_snapshot(&manager.current, &self.edit, self.load_error.is_some(), Some(manager.bytes.as_deref()))?);
+        manager.revision = self.edit.revision();
+        Ok(())
     }
 
     pub(super) fn editing_configuration(&self) -> Option<&Name> {
@@ -388,15 +402,16 @@ impl FanApp {
         let mut external = None;
         let mut error = None;
         match selector {
-            Ok(name) if current.as_str() == name.as_str() && self.load_error.is_none() => {}
             Ok(name) => {
+                let bytes = store.contents(&name);
+                if name == current && bytes.as_ref().ok() == manager.bytes.as_ref() && self.load_error.is_none() && manager.selector_error.is_none() { return false; }
                 if self.wizard.is_none() {
                     self.commit_numbers(|_| true);
                 }
                 if self.pending.is_empty() && self.wizard.is_none() {
-                    match store.load(&name, self.description()) {
-                        Ok(config) => {
-                            self.install_configuration(name, config);
+                    match bytes.and_then(|b| fanctl_core::configurations::parse_config(&b, self.description()).map(|c| (c,b))) {
+                        Ok((config, bytes)) => {
+                            self.install_configuration(name, config, bytes);
                             return true;
                         }
                         Err(e) => error = Some(format!("{name}.toml: {e}")),
@@ -404,6 +419,8 @@ impl FanApp {
                 }
                 if name != current {
                     external = Some(name);
+                } else if !self.pending.is_empty() || self.wizard.is_some() {
+                    error = Some(format!("{name}.toml changed on disk. Revert the draft to reload it."));
                 }
             }
             Err(e) => error = Some(format!("active.txt: {e}")),
@@ -570,6 +587,25 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn external_same_name_edit_keeps_the_draft_and_prevents_overwrite() {
+        let mut f = Fixture::new("same-name");
+        let name = Name::default();
+        let mut other = f.store.load(&name, None).unwrap();
+        other.poll_interval_ms = 3500;
+        f.store.save(&name, &other, false).unwrap();
+        assert!(f.app.poll_configurations());
+        assert_eq!(f.app.edit.channels[0].name, "CPU cooler");
+        assert!(f.app.save_configuration().is_err());
+        f.app.do_revert();
+        f.app.poll_configurations();
+        assert_eq!(f.app.edit.poll_interval_ms, 3500);
+        let mut bytes = f.store.contents(&name).unwrap();
+        bytes.extend_from_slice(b"\n# external comment\n");
+        std::fs::write(f.store.path(&name), bytes).unwrap();
+        assert!(f.app.save_configuration().is_err());
     }
 
     #[test]

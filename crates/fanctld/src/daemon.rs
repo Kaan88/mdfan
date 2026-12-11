@@ -222,6 +222,7 @@ impl<B: Board> Daemon<B> {
     /// `config_error` is set when the file on disk was refused and `config` is the fallback.
     pub fn new(board: B, identity: &BoardIdentity, config: Config, config_mtime: u64, config_error: Option<String>, now: Instant, log: fn(&str)) -> Self {
         let mut block = StatusBlock { pid: std::process::id(), config_mtime, ..StatusBlock::default() };
+        if config_error.is_none() { block.config_revision = config.revision(); }
         let description = identity.description;
         let headers = description.map_or(&[][..], |board| board.headers);
         block.set_board(&identity.name, headers.len());
@@ -304,6 +305,7 @@ impl<B: Board> Daemon<B> {
                 self.history_custom_changed |= self.config.sensors != config.sensors;
                 self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
+                self.block.config_revision = config.revision();
                 self.config = config;
                 self.config_mtime = mtime;
                 self.block.config_mtime = mtime;

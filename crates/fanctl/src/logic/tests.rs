@@ -1084,23 +1084,23 @@ fn removing_a_mid_list_sensor_reports_the_removal_only() {
 #[test]
 fn the_quiet_footer_line_tells_the_truth_about_the_engine() {
     assert_eq!(
-        footer_quiet(&EngineView::Running, false),
+        footer_quiet(&EngineView::Running, false, true),
         "All changes applied \u{b7} the engine is using this config"
     );
     assert_eq!(
-        footer_quiet(&EngineView::ConfigError(String::new()), false),
-        "All changes applied \u{b7} the engine is using this config"
+        footer_quiet(&EngineView::ConfigError(String::new()), false, false),
+        "Saved on disk · the engine refused a configuration"
     );
     assert_eq!(
-        footer_quiet(&EngineView::Paused(String::new()), false),
+        footer_quiet(&EngineView::Paused(String::new()), false, true),
         "All changes applied \u{b7} the engine is paused"
     );
     assert_eq!(
-        footer_quiet(&EngineView::Off, false),
+        footer_quiet(&EngineView::Off, false, false),
         "All changes applied \u{b7} the engine is not running"
     );
     assert_eq!(
-        footer_quiet(&EngineView::Running, true),
+        footer_quiet(&EngineView::Running, true, false),
         "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them"
     );
 }

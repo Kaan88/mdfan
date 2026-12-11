@@ -104,7 +104,8 @@ pub struct StatusBlock {
     /// GPU core °C; NaN when unavailable.
     pub gpu_core: f32,
     pub channel_count: u32,
-    pub _pad: u32,
+    /// Accepted settings fingerprint, or zero until a valid file is loaded.
+    pub config_revision: u32,
     pub board_name: [u8; BOARD_NAME_LEN],
     pub sensors: [SensorValue; MAX_SENSORS],
     pub channels: [ChannelStatus; CHANNEL_COUNT],
@@ -127,7 +128,7 @@ impl Default for StatusBlock {
             cpu_package: f32::NAN,
             gpu_core: f32::NAN,
             channel_count: 0,
-            _pad: 0,
+            config_revision: 0,
             board_name: [0; BOARD_NAME_LEN],
             sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; MAX_SENSORS],
             channels: [ChannelStatus {

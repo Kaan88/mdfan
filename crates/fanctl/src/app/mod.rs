@@ -2547,7 +2547,8 @@ impl FanApp {
             p.text(Face::Semibold, 12.5, layout.left + 18.0, cy, &pending, pal.text, layout.footer_text.w);
         } else {
             p.icon(glyph::CHECK, 13.0, layout.left + 6.0, cy, ui::ok_ink(pal));
-            let line = logic::footer_quiet(&self.view, self.fresh);
+            let accepted = self.configurations.as_ref().is_some_and(|m| m.revision != 0 && self.status.as_ref().is_some_and(|s| s.config_revision == m.revision));
+            let line = logic::footer_quiet(&self.view, self.fresh, accepted);
             p.text(Face::Ui, 12.0, layout.left + 20.0, cy, line, pal.muted, layout.footer_text.w);
         }
         if !self.pending.is_empty() {

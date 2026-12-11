@@ -1331,9 +1331,13 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
 
 /// The footer's one quiet line when nothing is pending. A config file that does not exist yet
 /// is said so: the engine is using its built-in default, not this config.
-pub fn footer_quiet(view: &EngineView, fresh: bool) -> &'static str {
+pub fn footer_quiet(view: &EngineView, fresh: bool, accepted: bool) -> &'static str {
     if fresh {
         "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them"
+    } else if matches!(view, EngineView::ConfigError(_)) {
+        "Saved on disk · the engine refused a configuration"
+    } else if view.controlling() && !accepted {
+        "Saved on disk · waiting for engine confirmation"
     } else if view.controlling() {
         "All changes applied \u{b7} the engine is using this config"
     } else if matches!(view, EngineView::Paused(_)) {

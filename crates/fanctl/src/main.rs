@@ -41,6 +41,7 @@ use crate::shm::{ShmStatus, StatusSource};
 
 /// What the startup found, shown in the footer.
 struct Loaded {
+    bytes: Option<Vec<u8>>,
     config: Config,
     name: Name,
     error: Option<String>,
@@ -53,15 +54,17 @@ fn load(board: &BoardIdentity, store: &std::io::Result<Configurations>) -> Loade
         Config::generic_for,
     );
     let mut name = Name::default();
+    let mut bytes = None;
     let loaded = store.as_ref().map_err(|e| e.to_string()).and_then(|store| {
         store.initialize(&default).map_err(|e| format!("Could not initialize configurations: {e}"))?;
         name = store.active().map_err(|e| format!("active.txt: {e}"))?;
-        store.load(&name, board.description)
+        bytes = Some(store.contents(&name).map_err(|e| format!("{name}.toml: {e}"))?);
+        fanctl_core::configurations::parse_config(bytes.as_deref().unwrap(), board.description)
             .map_err(|e| format!("{name}.toml: {e}"))
     });
     match loaded {
-        Ok(config) => Loaded { config, name, error: None },
-        Err(error) => Loaded { config: default, name, error: Some(error) },
+        Ok(config) => Loaded { bytes, config, name, error: None },
+        Err(error) => Loaded { bytes, config: default, name, error: Some(error) },
     }
 }
 
@@ -135,7 +138,7 @@ fn main() {
         BoardIdentity::read()
     };
     let (loaded, store) = if args.demo {
-        (Loaded { config: Config::example(), name: Name::default(), error: None }, None)
+        (Loaded { bytes: None, config: Config::example(), name: Name::default(), error: None }, None)
     } else {
         let store = Configurations::for_user();
         (load(&board, &store), Some(store))
@@ -154,7 +157,7 @@ fn main() {
     let mut app = FanApp::new(config, false, loaded.error, source, args.seconds)
         .with_window_settings(window_settings::path(), args.demo);
     if let Some(store) = store {
-        app = app.with_configurations(store.ok(), loaded.name);
+        app = app.with_snapshot(store.ok(), loaded.name, loaded.bytes);
     }
 
     let title = if args.demo { format!("{WINDOW_TITLE} (demo)") } else { WINDOW_TITLE.to_string() };

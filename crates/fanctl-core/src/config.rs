@@ -242,6 +242,11 @@ fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8)
 }
 
 impl Config {
+    /// Stable fingerprint of the accepted settings for the status footer. Zero means unknown.
+    pub fn revision(&self) -> u32 {
+        self.to_toml().bytes().fold(2166136261u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16777619)).max(1)
+    }
+
     pub fn from_toml(text: &str) -> Result<Self, String> {
         Self::from_toml_for_board(text, None)
     }

@@ -48,6 +48,7 @@ pub enum PawnError {
     /// PawnIOLib.dll was found neither in the registry InstallLocation nor at the
     /// fallback path: PawnIO is not installed.
     NotInstalled,
+    LoaderPolicy(std::io::Error),
     DllLoad(libloading::Error),
     Symbol(&'static str, libloading::Error),
     Call { function: &'static str, hr: HRESULT },
@@ -60,6 +61,7 @@ impl std::fmt::Display for PawnError {
             PawnError::NotInstalled => {
                 write!(f, "PawnIO is not installed (PawnIOLib.dll not found)")
             }
+            PawnError::LoaderPolicy(e) => write!(f, "cannot restrict DLL search to System32: {e}"),
             PawnError::DllLoad(e) => write!(f, "failed to load PawnIOLib.dll: {e}"),
             PawnError::Symbol(name, e) => write!(f, "missing PawnIO export {name}: {e}"),
             PawnError::Call { function, hr } => {
@@ -84,7 +86,7 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
 fn dll_path() -> Option<PathBuf> {
     if let Some(dir) = registry_install_location() {
         let candidate = dir.join("PawnIOLib.dll");
-        if candidate.is_file() {
+        if candidate.is_absolute() && candidate.is_file() {
             return Some(candidate);
         }
     }
@@ -133,6 +135,7 @@ pub struct PawnDll {
 
 impl PawnDll {
     pub fn load() -> Result<Self, PawnError> {
+        crate::gpu_temp::restrict_dll_search().map_err(PawnError::LoaderPolicy)?;
         let path = dll_path().ok_or(PawnError::NotInstalled)?;
         let library =
             unsafe { Library::new(&path) }.map_err(PawnError::DllLoad)?;

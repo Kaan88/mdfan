@@ -12,4 +12,4 @@ perf-fixture = []
 fanctl-core = { path = "../fanctl-core" }
 libloading.workspace = true
 nvml-wrapper.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }

@@ -19,6 +19,33 @@ pub fn call_counts() -> [u64; 3] {
     [INITS.get(), LOOKUPS.get(), TEMPERATURES.get()]
 }
 
+pub(crate) fn restrict_dll_search() -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn nvml_path() -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() { return Err(std::io::Error::last_os_error()); }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])).join("nvml.dll"))
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn nvml_uses_the_system_library_path_without_loading_it() {
+        let path = super::nvml_path().unwrap();
+        assert!(path.is_absolute());
+        assert!(path.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\nvml.dll"));
+    }
+}
+
 pub struct GpuTemp {
     nvml: Option<Nvml>,
 }
@@ -27,7 +54,11 @@ impl GpuTemp {
     pub fn new() -> Self {
         #[cfg(feature = "perf-fixture")]
         INITS.set(INITS.get() + 1);
-        match Nvml::init() {
+        let init = restrict_dll_search().and_then(|()| {
+            let path = nvml_path()?;
+            Nvml::builder().lib_path(path.as_os_str()).init().map_err(std::io::Error::other)
+        });
+        match init {
             Ok(nvml) => Self { nvml: Some(nvml) },
             Err(err) => {
                 eprintln!("warning: NVML unavailable, GPU temperature will show n/a ({err})");

@@ -1,18 +1,14 @@
-//! The real [`Board`]: PawnIO, the NCT6687D, the CPU package temperature (MSR) and the GPU
-//! core temperature (NVML).
-//!
-//! PawnIO's library and modules live as long as the process, so they are leaked once at start:
-//! that makes the chip handle `'static` and lets the engine sit in a thread-local the window
-//! procedure can reach at shutdown.
+//! The real board backed by a detected chip and CPU/GPU temperature sources.
+//! The PawnIO DLL lives for the process. Each driver owns its module handle.
 
 use std::time::{Duration, Instant};
 
-use fanctl_hw::cpu_temp::CpuTemp;
+use fanctl_core::board::BoardDescription;
+use fanctl_hw::chip::{Chip, SavedChannel, Snapshot, detect_for_board};
+use fanctl_hw::cpu_temp::{self, CpuTemperature};
 use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
-use fanctl_hw::nct6687d::{Nct6687D, Snapshot};
-use fanctl_hw::pawnio::{self, PawnDll, PawnError};
-use fanctl_hw::superio::{LpcPort, detect_nct6687d};
+use fanctl_hw::pawnio::{PawnDll, PawnError};
 
 use crate::daemon::Board;
 use crate::procs;
@@ -30,14 +26,14 @@ const FAN_CONTROL_EXE: &str = "FanControl.exe";
 
 pub struct RealBoard {
     isa: IsaBusMutex,
-    chip: Nct6687D<'static>,
-    cpu: CpuTemp<'static>,
+    chip: Box<dyn Chip + 'static>,
+    cpu: Option<Box<dyn CpuTemperature + 'static>>,
     gpu: Gpu,
 }
 
 impl RealBoard {
     /// Loads PawnIO, opens the bus mutex and finds the chip. Needs an elevated process.
-    pub fn open() -> Result<Self, String> {
+    pub fn open(description: &BoardDescription) -> Result<Self, String> {
         let dll: &'static PawnDll = Box::leak(Box::new(PawnDll::load().map_err(|error| match error {
             PawnError::NotInstalled => {
                 "PawnIO is not installed. Install it from https://pawnio.eu and start mdfan again.".to_string()
@@ -45,26 +41,27 @@ impl RealBoard {
             other => format!("PawnIO could not be loaded: {other}"),
         })?));
         let isa = IsaBusMutex::open().map_err(|error| format!("the ISA bus mutex could not be opened: {error}"))?;
-        let msr = Box::leak(Box::new(
-            dll.open_module(pawnio::INTEL_MSR_BIN).map_err(|error| format!("the IntelMSR module could not be loaded: {error}"))?,
-        ));
-        let (detected, lpc) = {
+        let chip = {
             let _guard = isa.lock(DETECT_MUTEX_MS).map_err(|error| format!("the ISA bus is busy: {error}"))?;
-            detect_nct6687d(dll).map_err(|error| format!("no NCT6687D found: {error}"))?
+            detect_for_board(dll, description)?
         };
-        let lpc = Box::leak(Box::new(lpc));
-        let chip = Nct6687D::new(LpcPort::attach(lpc, detected.register_port, detected.value_port), detected.base_address);
-        crate::log::write(&format!(
-            "NCT6687D (chip 0x{:04X} rev 0x{:02X}) at 0x{:02X}, base 0x{:04X}",
-            detected.chip_id, detected.revision, detected.register_port, detected.base_address
-        ));
-        Ok(RealBoard { isa, chip, cpu: CpuTemp::new(msr), gpu: Gpu::new() })
+        crate::log::write(&chip.details());
+        let cpu = match cpu_temp::detect(dll) {
+            Ok(cpu) => Some(cpu),
+            Err(error) => {
+                crate::log::write(&error);
+                None
+            }
+        };
+        Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new() })
     }
 }
 
 impl Board for RealBoard {
+    type Saved = SavedChannel;
+
     fn cpu_temp(&mut self) -> Option<f32> {
-        self.cpu.package_temperature().ok().filter(|value| value.is_finite())
+        self.cpu.as_ref()?.package_temperature().ok().filter(|value| value.is_finite())
     }
 
     fn gpu_temp(&mut self, now: Instant) -> Option<f32> {
@@ -78,20 +75,19 @@ impl Board for RealBoard {
         Some(snapshot)
     }
 
-    fn take(&mut self, channel: usize) -> Result<u8, String> {
+    fn take(&mut self, channel: usize) -> Result<Self::Saved, String> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        let (_was_manual, pwm_command) = self.chip.save_default_fan_control(channel).map_err(|error| error.to_string())?;
-        Ok(pwm_command)
+        self.chip.save(channel)
     }
 
     fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        self.chip.set_control_manual(channel, raw).map_err(|error| error.to_string())
+        self.chip.write(channel, raw)
     }
 
-    fn restore(&mut self, channel: usize, saved: u8) -> Result<(), String> {
+    fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {
         let _guard = self.isa.lock(RESTORE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        self.chip.restore_default_fan_control(channel, saved).map_err(|error| error.to_string())
+        self.chip.restore(channel, saved.as_ref())
     }
 
     fn fan_control_running(&mut self) -> bool {

@@ -1,4 +1,4 @@
-//! Appearance, update controls and application links.
+//! Appearance, updates, configuration import and application links.
 
 use std::path::PathBuf;
 
@@ -12,13 +12,14 @@ use super::{FanApp, Layout, Message, T, ui};
 use crate::{update, window_settings};
 
 const APPEARANCE_OPTIONS: [Backdrop; 3] = [Backdrop::Acrylic, Backdrop::Mica, Backdrop::Off];
-pub(super) const TARGETS: [T; 9] = [
+pub(super) const TARGETS: [T; 10] = [
     T::Backdrop(Backdrop::Acrylic),
     T::Backdrop(Backdrop::Mica),
     T::Backdrop(Backdrop::Off),
     T::AutoUpdates,
-    T::CheckUpdates,
     T::InstallUpdate,
+    T::CheckUpdates,
+    T::Import,
     T::Repository,
     T::LogsFolder,
     T::ConfigFolder,
@@ -49,29 +50,32 @@ impl State {
 pub(super) struct Areas {
     pub appearance: Rect,
     pub updates: Rect,
+    pub configuration: Rect,
     pub about: Rect,
     choices: [Rect; 3],
     automatic: Rect,
     check: Rect,
     install: Rect,
+    import: Rect,
     links: [Rect; 3],
 }
 
 impl Areas {
     pub(super) fn new(p: &mut Painter, l: &Layout, state: &State) -> Self {
         let width = l.width.min(760.0);
-        let appearance = Rect::new(l.left, l.head.bottom() + 8.0, width, 106.0);
+        let appearance = Rect::new(l.left, l.head.bottom() + 8.0, width, 100.0);
         let update_height = if !state.can_update() {
-            92.0
+            82.0
         } else if state.offer.is_some() {
-            190.0
+            142.0
         } else if state.status.is_empty() && state.save_error.is_none() {
-            126.0
+            96.0
         } else {
-            164.0
+            124.0
         };
-        let updates = Rect::new(l.left, appearance.bottom() + 14.0, width, update_height);
-        let about = Rect::new(l.left, updates.bottom() + 14.0, width, 130.0);
+        let updates = Rect::new(l.left, appearance.bottom() + 12.0, width, update_height);
+        let configuration = Rect::new(l.left, updates.bottom() + 12.0, width, 90.0);
+        let about = Rect::new(l.left, configuration.bottom() + 12.0, width, 110.0);
         let right = appearance.right() - 16.0;
         let choices = std::array::from_fn(|i| {
             Rect::new(
@@ -84,28 +88,45 @@ impl Areas {
         let mut out = Self {
             appearance,
             updates,
+            configuration,
             about,
             choices,
+            import: button::button_rect(
+                p,
+                configuration.x + 16.0,
+                configuration.y + 48.0,
+                super::import::LABEL,
+                Kind::Secondary,
+            ),
             ..Self::default()
         };
         if state.can_update() {
+            let center_y = updates.y + 62.0;
+            let check_w = button::width(p, "Check now", Kind::Secondary);
+            out.check = Rect::new(
+                right - check_w,
+                center_y - button::HEIGHT / 2.0,
+                check_w,
+                button::HEIGHT,
+            );
+            let first_button = if let Some(offer) = &state.offer {
+                let width = button::width(p, &update_label(offer), Kind::Primary).min(178.0);
+                out.install = Rect::new(out.check.x - width - 8.0, out.check.y, width, button::HEIGHT);
+                out.install
+            } else {
+                out.check
+            };
             out.automatic = Rect::new(
-                right - toggle::TOGGLE_W,
-                updates.y + 47.0,
+                first_button.x - 16.0 - toggle::TOGGLE_W,
+                center_y - toggle::TOGGLE_H / 2.0,
                 toggle::TOGGLE_W,
                 toggle::TOGGLE_H,
             );
-            let check_w = button::width(p, "Check now", Kind::Secondary);
-            out.check = Rect::new(right - check_w, updates.y + 80.0, check_w, button::HEIGHT);
-            if let Some(offer) = &state.offer {
-                let width = button::width(p, &update_label(offer), Kind::Primary);
-                out.install = Rect::new(out.check.x - width - 8.0, out.check.y, width, button::HEIGHT);
-            }
         }
         let mut x = about.x + 16.0;
-        for (r, (label, _)) in out.links.iter_mut().zip(LINKS) {
+        for (r, (_, label, _)) in out.links.iter_mut().zip(LINKS) {
             let width = button::width_with_icon(p, label, Kind::Secondary);
-            *r = Rect::new(x, about.y + 69.0, width, button::HEIGHT);
+            *r = Rect::new(x, about.y + 50.0, width, button::HEIGHT);
             x += width + 8.0;
         }
         out
@@ -117,6 +138,7 @@ impl Areas {
             T::AutoUpdates => self.automatic,
             T::CheckUpdates => self.check,
             T::InstallUpdate => self.install,
+            T::Import => self.import,
             T::Repository => self.links[0],
             T::LogsFolder => self.links[1],
             T::ConfigFolder => self.links[2],
@@ -125,10 +147,10 @@ impl Areas {
     }
 }
 
-const LINKS: [(&str, &str); 3] = [
-    ("GitHub repository", glyph::LINK),
-    ("Logs folder", glyph::FOLDER),
-    ("Config folder", glyph::FOLDER),
+const LINKS: [(T, &str, &str); 3] = [
+    (T::Repository, "GitHub repository", glyph::LINK),
+    (T::LogsFolder, "Logs folder", glyph::FOLDER),
+    (T::ConfigFolder, "Config folder", glyph::FOLDER),
 ];
 
 fn update_label(offer: &update::Offer) -> String {
@@ -140,7 +162,12 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     let a = &l.window_settings;
     let state = &app.settings;
     ui::heading(p, pal, l.left, l.head.y + 28.0, "Settings", "", l.right);
-    for (r, title) in [(a.appearance, "Appearance"), (a.updates, "Updates"), (a.about, "About")] {
+    for (r, title) in [
+        (a.appearance, "Appearance"),
+        (a.updates, "Updates"),
+        (a.configuration, "Configuration"),
+        (a.about, "About"),
+    ] {
         ui::card(p, pal, r);
         p.text(
             Face::Semibold,
@@ -196,23 +223,24 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     }
 
     if state.can_update() {
+        let label_width = a.automatic.x - x - 12.0;
         p.text(
             Face::Ui,
             13.0,
             x,
-            a.automatic.cy(),
+            a.automatic.cy() - 7.0,
             "Check for updates automatically",
             pal.text,
-            width - 48.0,
+            label_width,
         );
         p.text(
             Face::Ui,
             12.0,
             x,
-            a.automatic.cy() + 21.0,
+            a.automatic.cy() + 12.0,
             "At startup, at most once every 24 hours.",
             pal.muted,
-            width - 48.0,
+            label_width,
         );
         let Look {
             hovered,
@@ -261,8 +289,8 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     } else {
         (state.status.as_str(), state.error)
     };
-    let status_y = a.updates.y + if state.can_update() { 119.0 } else { 57.0 };
-    let status_clip = p.clip(Rect::new(x, status_y, width, 36.0));
+    let status_y = a.updates.y + if state.can_update() { 85.0 } else { 53.0 };
+    let status_clip = p.clip(Rect::new(x, status_y, width, 34.0));
     p.paragraph_wrapped(
         Face::Ui,
         13.0,
@@ -275,27 +303,27 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     );
     p.restore(status_clip);
     if let Some(notes) = state.offer.as_ref().and_then(|offer| offer.notes.as_deref()) {
-        let area = Rect::new(
-            x,
-            a.updates.y + if error { 157.0 } else { 141.0 },
-            width,
-            if error { 24.0 } else { 40.0 },
-        );
-        let clip = p.clip(area);
-        p.paragraph_wrapped(Face::Ui, 12.0, area.x, area.y, area.w, notes, pal.muted, Wrap::Words);
-        p.restore(clip);
+        p.text(Face::Ui, 12.0, x, a.updates.y + 126.0, notes, pal.muted, width);
     }
 
-    p.text(
+    button::draw(
+        p,
+        pal,
+        a.import,
+        super::import::LABEL,
+        Kind::Secondary,
+        app.button_look(T::Import, l, focused),
+    );
+
+    p.text_right(
         Face::Ui,
         13.0,
-        x,
-        a.about.y + 55.0,
+        a.about.right() - 16.0,
+        a.about.y + 23.0,
         concat!("mdfan ", env!("CARGO_PKG_VERSION")),
-        pal.text,
-        width,
+        pal.muted,
     );
-    for ((label, icon), (t, r)) in LINKS.into_iter().zip(TARGETS[6..].iter().copied().zip(a.links)) {
+    for ((t, label, icon), r) in LINKS.into_iter().zip(a.links) {
         button::draw_with_icon(
             p,
             pal,
@@ -307,7 +335,7 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
         );
     }
     if let Some(err) = &state.link_error {
-        p.text(Face::Ui, 12.0, x, a.about.y + 115.0, err, pal.danger, width);
+        p.text(Face::Ui, 12.0, x, a.about.y + 96.0, err, pal.danger, width);
     }
 }
 

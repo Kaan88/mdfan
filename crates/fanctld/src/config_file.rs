@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fanctl_core::board::BoardDescription;
 use fanctl_core::config::{Config, config_path};
 
 use crate::daemon::ConfigLoad;
@@ -25,6 +26,7 @@ const REPORT_IO_ERROR_AFTER: u32 = 10;
 
 pub struct ConfigFile {
     path: Option<PathBuf>,
+    board: &'static BoardDescription,
     /// The modification time last read (accepted or not); 0 when the file was missing.
     seen: u64,
     /// Polls in a row that hit an I/O error; the file is retried each time.
@@ -32,8 +34,8 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
-    pub fn new() -> Self {
-        ConfigFile { path: config_path(), seen: u64::MAX, io_failures: 0 }
+    pub fn new(board: &'static BoardDescription) -> Self {
+        ConfigFile { path: config_path(), board, seen: u64::MAX, io_failures: 0 }
     }
 
     /// The file's modification time; `Ok(0)` only when there is no file.
@@ -57,13 +59,13 @@ impl ConfigFile {
         })
     }
 
-    /// The config to start with: the file, or the built-in default when there is none. A file
-    /// that is refused also starts the default, with the error to show.
+    /// The config to start with: the file, or the built-in default for the board when
+    /// there is none. A file that is refused also starts the default, with the error to show.
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
             Some(Ok((config, mtime))) => (config, mtime, None),
-            Some(Err(error)) => (Config::balanced(), 0, Some(error)),
-            None => (Config::balanced(), 0, None),
+            Some(Err(error)) => (Config::generic_for(self.board), 0, Some(error)),
+            None => (Config::generic_for(self.board), 0, None),
         }
     }
 
@@ -88,10 +90,11 @@ impl ConfigFile {
         self.io_failures = 0;
         let Some(text) = text else {
             self.seen = 0;
-            return Some(Ok((Config::balanced(), 0)));
+            return Some(Ok((Config::generic_for(self.board), 0)));
         };
         self.seen = mtime;
-        Some(Config::from_toml(&text).map(|config| (config, mtime)).map_err(|error| format!("config.toml: {error}")))
+        let parsed = Config::from_toml_for_board(&text, Some(self.board)).map(|config| (config, mtime));
+        Some(parsed.map_err(|error| format!("config.toml: {error}")))
     }
 }
 
@@ -111,13 +114,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mdfan-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        let mut file = ConfigFile { path: Some(path.clone()), seen: u64::MAX, io_failures: 0 };
+        let mut file = ConfigFile { path: Some(path.clone()), board: fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI, seen: u64::MAX, io_failures: 0 };
 
         // No file: the default, once.
         assert!(matches!(file.poll(), Some(Ok((_, 0)))));
         assert!(file.poll().is_none());
 
-        std::fs::write(&path, Config::balanced().to_toml()).unwrap();
+        std::fs::write(&path, Config::example().to_toml()).unwrap();
         assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
         assert!(file.poll().is_none());
 
@@ -137,7 +140,7 @@ mod tests {
         // error that is not "not found".
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&path).unwrap();
-        let mut file = ConfigFile { path: Some(path.clone()), seen: u64::MAX, io_failures: 0 };
+        let mut file = ConfigFile { path: Some(path.clone()), board: fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI, seen: u64::MAX, io_failures: 0 };
         for _ in 1..REPORT_IO_ERROR_AFTER {
             assert!(file.poll().is_none(), "a passing read error changes nothing");
         }
@@ -147,7 +150,7 @@ mod tests {
 
         // It becomes readable: applied at once.
         std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, Config::balanced().to_toml()).unwrap();
+        std::fs::write(&path, Config::example().to_toml()).unwrap();
         assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }

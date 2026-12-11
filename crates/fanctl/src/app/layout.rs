@@ -12,6 +12,7 @@
 
 use fanctl_core::config::CHANNEL_COUNT;
 use mdshared_ui::controls::button::{self, Kind};
+use mdshared_ui::controls::checkbox;
 use mdshared_ui::controls::chip::HEIGHT as CHIP_H;
 use mdshared_ui::controls::display::{StatusBadge, StatusTone, status_badge_width};
 use mdshared_ui::dropdown::DROPDOWN_H;
@@ -63,10 +64,12 @@ pub struct Layout {
     pub fan_card: Rect,
     pub fan_head: Rect,
     pub fan_rows: Vec<Rect>,
+    pub overview_visible: std::ops::Range<usize>,
     pub grid: logic::FanGrid,
     // Curves
     pub selector: Rect,
     pub segs: Vec<Rect>,
+    pub profile_picker: Rect,
     pub drives: Rect,
     pub stacked: bool,
     pub plot_card: Rect,
@@ -85,6 +88,8 @@ pub struct Layout {
     /// The response's number fields: deviance up, delay up, step up, deviance down, delay
     /// down, step down, skip up, skip down (each zero-width when not shown).
     pub resp_fields: [Rect; 8],
+    /// "Skip the wait at the curve's ends" (a Standard response only).
+    pub limit_check: Rect,
     pub kind_dd: Rect,
     pub resp_note: Rect,
     // Sensors
@@ -114,9 +119,11 @@ pub struct Layout {
     pub c_name: [Rect; CHANNEL_COUNT],
     pub c_profile: [Rect; CHANNEL_COUNT],
     pub c_min: [Rect; CHANNEL_COUNT],
+    pub c_tach: [Rect; CHANNEL_COUNT],
     pub c_identify: [Option<Rect>; CHANNEL_COUNT],
     pub c_reading: [Rect; CHANNEL_COUNT],
-    pub c_pump_chip: Option<Rect>,
+    pub c_pump_chip: [Option<Rect>; CHANNEL_COUNT],
+    pub f_visible: std::ops::Range<usize>,
     pub f_note: Rect,
     pub(super) window_settings: super::settings::Areas,
     // The footer
@@ -171,14 +178,16 @@ impl Layout {
             pause: Rect::default(),
             banner: Rect::default(),
             banner_action: None,
-            plan: logic::tile_plan(0.0, 0.0, 0),
+            plan: logic::tile_plan(0.0, 0.0, 0, 0),
             tiles: Vec::new(),
             fan_card: Rect::default(),
             fan_head: Rect::default(),
             fan_rows: Vec::new(),
+            overview_visible: 0..0,
             grid: logic::fan_grid(Rect::default(), 0),
             selector: Rect::default(),
             segs: Vec::new(),
+            profile_picker: Rect::default(),
             drives: Rect::default(),
             stacked: false,
             plot_card: Rect::default(),
@@ -195,6 +204,7 @@ impl Layout {
             resp_caption: Rect::default(),
             resp_labels: [Rect::default(); 2],
             resp_fields: [Rect::default(); 8],
+            limit_check: Rect::default(),
             kind_dd: Rect::default(),
             resp_note: Rect::default(),
             list: Rect::default(),
@@ -222,9 +232,11 @@ impl Layout {
             c_name: [Rect::default(); CHANNEL_COUNT],
             c_profile: [Rect::default(); CHANNEL_COUNT],
             c_min: [Rect::default(); CHANNEL_COUNT],
+            c_tach: [Rect::default(); CHANNEL_COUNT],
             c_identify: [None; CHANNEL_COUNT],
             c_reading: [Rect::default(); CHANNEL_COUNT],
-            c_pump_chip: None,
+            c_pump_chip: [None; CHANNEL_COUNT],
+            f_visible: 0..0,
             f_note: Rect::default(),
             footer: Rect::default(),
             footer_text: Rect::default(),
@@ -276,7 +288,7 @@ impl Layout {
             y += bar_h + 10.0;
         }
         let sensors = ov.tiles.len().saturating_sub(2);
-        let plan = logic::tile_plan(width, self.bottom - y, sensors);
+        let plan = logic::tile_plan(width, self.bottom - y, sensors, ov.rows.len());
         self.plan = plan;
         let big_w = (width - plan.gap) / 2.0;
         self.tiles.push(Rect::new(left, y, big_w, plan.big_h));
@@ -301,9 +313,12 @@ impl Layout {
         let grid = logic::fan_grid(card, ov.rows.len());
         self.grid = grid;
         self.fan_head = Rect::new(left + 16.0, card.y, width - 32.0, grid.head_h);
-        for i in 0..ov.rows.len() {
-            self.fan_rows
-                .push(Rect::new(left + 16.0, grid.rows_y + grid.row_h * i as f32, width - 32.0, grid.row_h));
+        let visible = (((card.h - grid.head_h).max(0.0) / grid.row_h).floor() as usize).min(ov.rows.len());
+        let first = app.overview_scroll.min(ov.rows.len() - visible);
+        self.overview_visible = first..first + visible;
+        self.fan_rows.resize(ov.rows.len(), Rect::default());
+        for (row, i) in self.overview_visible.clone().enumerate() {
+            self.fan_rows[i] = Rect::new(left + 16.0, grid.rows_y + grid.row_h * row as f32, width - 32.0, grid.row_h);
         }
     }
 
@@ -315,17 +330,22 @@ impl Layout {
         let sel_y = self.content.y + 50.0;
         let labels: Vec<&str> = app.edit.profiles.iter().map(|profile| profile.name.as_str()).collect();
         if !labels.is_empty() {
-            // The picker keeps most of the row; the rest says what the profile drives.
-            let bar_w = segments::bar_width(p, &labels).min((width * 0.6).max(120.0));
-            self.selector = Rect::new(left, sel_y, bar_w, 30.0);
-            self.segs = segments::selector_rects(p, self.selector, &labels);
+            let available = width * 0.6;
+            let bar_w = segments::bar_width(p, &labels);
+            if bar_w <= available {
+                self.selector = Rect::new(left, sel_y, bar_w, 30.0);
+                self.segs = segments::selector_rects(p, self.selector, &labels);
+            } else {
+                self.profile_picker = Rect::new(left, sel_y, available.min(236.0), 30.0);
+            }
+            let drives_x = self.selector.right().max(self.profile_picker.right()) + 16.0;
+            self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
         }
-        let drives_x = if self.selector.w > 0.0 { self.selector.right() + 18.0 } else { left };
-        self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
 
         let stacked = width < STACK_BELOW;
         self.stacked = stacked;
-        let settings_h = if stacked { 198.0 } else { 150.0 };
+        // Both layouts give the ends switch its own row under the response sentences.
+        let settings_h = if stacked { 230.0 } else { 196.0 };
         let plot_y = sel_y + 42.0;
         let plot_h = (self.footer_top - 14.0 - settings_h - 12.0 - plot_y).max(120.0);
         self.plot_card = Rect::new(left, plot_y, width, plot_h);
@@ -413,6 +433,11 @@ impl Layout {
                 self.resp_fields[7] = Rect::new(down_x, skip_cy - 14.0, SENTENCE_FIELD_W, 28.0);
             }
         }
+
+        // "Skip the wait at the curve's ends", on its own row under the sentences.
+        let check_label = "Skip the wait at the curve's ends";
+        let check_y = if stacked { ry + 96.0 } else { ry + 128.0 };
+        self.limit_check = checkbox::rect(p, Rect::new(rx, check_y, (inner.right() - rx).max(0.0), 28.0), check_label);
     }
 
     // ---- Sensors -----------------------------------------------------------------------------
@@ -516,31 +541,38 @@ impl Layout {
         let max_h = self.footer_top - 12.0 - y;
         // The note under the card is measured first, so the rows take only what it leaves: in
         // a small window they get shorter rather than run under it.
-        let note = app.fans_note();
+        let note = logic::fans_note();
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
-        let row_h = ((max_h - 52.0 - note_h) / CHANNEL_COUNT as f32).floor().clamp(34.0, 52.0);
-        let card_h = 44.0 + row_h * CHANNEL_COUNT as f32 + 8.0;
+        let headers = app.headers();
+        let row_space = (max_h - 52.0 - note_h).max(0.0);
+        let row_h = (row_space / headers.len().max(1) as f32).floor().clamp(34.0, 52.0);
+        let visible = ((row_space / row_h).floor() as usize).min(headers.len());
+        let first = app.fan_scroll.min(headers.len() - visible);
+        self.f_visible = first..first + visible;
+        let card_h = 44.0 + row_h * visible as f32 + 8.0;
         self.f_card = Rect::new(left, y, width, card_h);
         let rows_y = y + 36.0;
         let button_w = p.measure(Face::Ui, 12.5, &logic::identify_longest()) + 22.0;
         let driven = app.driven_headers();
-        for i in 0..CHANNEL_COUNT {
-            let row_top = rows_y + row_h * i as f32;
+        let check_w = mdshared_ui::controls::checkbox::width(p, "");
+        let note_x = cols.min_x + cols.min_w + 34.0;
+        let note_w = super::ui::chip_w(p, &logic::pump_note());
+        for (row, i) in self.f_visible.clone().enumerate() {
+            let row_top = rows_y + row_h * row as f32;
             let row_cy = row_top + row_h / 2.0;
             self.c_name[i] = Rect::new(cols.name_x, row_cy - 15.0, cols.name_w, 30.0);
             self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
             self.c_min[i] = Rect::new(cols.min_x, row_cy - 15.0, cols.min_w, 30.0);
+            self.c_tach[i] = Rect::new(cols.tach_x + (cols.tach_w - check_w) / 2.0, row_cy - 14.0, check_w, 28.0);
             self.c_reading[i] = logic::reading_rect(&cols, Rect::new(left, row_top, width, row_h));
             self.c_identify[i] =
                 driven[i].then(|| logic::identify_rect(&cols, row_cy, button_w)).flatten();
-        }
-        // The pump's note, where it does not crowd its row's Identify button.
-        let note_x = cols.min_x + cols.min_w + 34.0;
-        let note_w = super::ui::chip_w(p, &logic::pump_note());
-        let free = self.c_identify[1].map_or(self.c_reading[1].x, |r| r.x);
-        if note_x + note_w < free - 8.0 {
-            let pump_cy = rows_y + row_h * 1.5;
-            self.c_pump_chip = Some(Rect::new(note_x, pump_cy - 10.0, note_w, 20.0));
+            if headers[i].min_duty() > 0 {
+                let free = self.c_identify[i].map_or(cols.tach_x, |r| r.x);
+                if note_x + note_w < free - 8.0 {
+                    self.c_pump_chip[i] = Some(Rect::new(note_x, row_cy - 10.0, note_w, 20.0));
+                }
+            }
         }
         self.f_note = Rect::new(left, y + card_h + 18.0, width, note_h);
     }
@@ -568,12 +600,13 @@ impl Layout {
     /// a target that is hit-tested elsewhere (the caption buttons, the rail, a chip's button).
     pub fn rect_of(&self, t: T) -> Option<Rect> {
         Some(match t {
-            T::Caption(_) | T::Rail => return None,
+            T::Caption(_) | T::Rail | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
             T::ChipSource(i) => self.s_chips.get(i).copied().unwrap_or_default(),
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
+            T::ProfilePicker => self.profile_picker,
             T::Graph => self.plot,
             T::PointTemp => self.point_temp,
             T::PointDuty => self.point_duty,
@@ -588,6 +621,7 @@ impl Layout {
             T::StepDown => self.resp_fields[5],
             T::SkipUp => self.resp_fields[6],
             T::SkipDown => self.resp_fields[7],
+            T::LimitCheck => self.limit_check,
             T::SensorRow(i) => self.sensor_rows.get(i).copied().unwrap_or_default(),
             T::AddSensor => self.add_sensor,
             T::RemoveSensor => self.remove_sensor,
@@ -600,9 +634,10 @@ impl Layout {
             T::ChanName(i) => self.c_name[usize::from(i)],
             T::ChanProfile(i) => self.c_profile[usize::from(i)],
             T::ChanMin(i) => self.c_min[usize::from(i)],
+            T::NoTach(i) => self.c_tach[usize::from(i)],
             T::Identify(i) => self.c_identify[usize::from(i)].unwrap_or_default(),
             T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
-            | T::Repository | T::LogsFolder | T::ConfigFolder => return self.window_settings.rect(t),
+            | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => return self.window_settings.rect(t),
             T::Apply => self.apply,
             T::Revert => self.revert,
         })

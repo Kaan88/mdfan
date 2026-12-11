@@ -18,6 +18,7 @@
 mod curves;
 mod fans;
 mod icon;
+mod import;
 mod layout;
 mod overview;
 mod sensors;
@@ -28,6 +29,7 @@ pub use layout::Layout;
 
 use std::time::{Duration, Instant};
 
+use fanctl_core::board::{BoardDescription, BoardIdentity, Header, by_name, unsupported_board};
 use fanctl_core::config::{
     CHANNEL_COUNT, Config, CustomSensor, FunctionKind, MixFunction, SensorKind, SOURCE_CPU_PACKAGE,
     SOURCE_GPU_CORE, config_path, save_atomic,
@@ -35,6 +37,7 @@ use fanctl_core::config::{
 use fanctl_core::status::StatusBlock;
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::controls::button::{self, Kind, Look as ButtonLook};
+use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::chip::Chip;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::number::{self, NumberField};
@@ -65,6 +68,7 @@ const WAIT: Duration = Duration::from_secs(3);
 pub enum Message {
     Started(Result<(), String>),
     Update(update::Event),
+    ImportReady(Result<fanctl_core::fancontrol_import::Import, String>),
 }
 
 /// A caption button of the title row (the toolkit's `WinButton` is not `Hash`).
@@ -99,6 +103,7 @@ pub enum T {
     FanRow(usize),
     // Curves
     Profile(usize),
+    ProfilePicker,
     Graph,
     PointTemp,
     PointDuty,
@@ -113,6 +118,8 @@ pub enum T {
     StepDown,
     SkipUp,
     SkipDown,
+    /// "Skip the wait at the curve's ends" (a Standard response only).
+    LimitCheck,
     // Sensors
     SensorRow(usize),
     AddSensor,
@@ -129,18 +136,23 @@ pub enum T {
     ChanName(u8),
     ChanProfile(u8),
     ChanMin(u8),
+    NoTach(u8),
     Identify(u8),
     // Settings
     Backdrop(Backdrop),
     AutoUpdates,
     CheckUpdates,
     InstallUpdate,
+    Import,
     Repository,
     LogsFolder,
     ConfigFolder,
     // The footer
     Apply,
     Revert,
+    ImportScope,
+    ImportCancel,
+    ImportUse,
 }
 
 /// The response's eight number fields, in the order the layout places them.
@@ -148,57 +160,73 @@ const RESPONSE: [T; 8] =
     [T::DevUp, T::DelayUp, T::StepUp, T::DevDown, T::DelayDown, T::StepDown, T::SkipUp, T::SkipDown];
 /// Every number field: the point editor's two, the response's eight, the sensor's window, and
 /// each header's minimum.
-const NUMBERS: [T; 11 + CHANNEL_COUNT] = [
-    T::PointTemp,
-    T::PointDuty,
-    T::DevUp,
-    T::DelayUp,
-    T::StepUp,
-    T::DevDown,
-    T::DelayDown,
-    T::StepDown,
-    T::SkipUp,
-    T::SkipDown,
-    T::SensorWindow,
-    T::ChanMin(0),
-    T::ChanMin(1),
-    T::ChanMin(2),
-    T::ChanMin(3),
-    T::ChanMin(4),
-    T::ChanMin(5),
-    T::ChanMin(6),
-    T::ChanMin(7),
-];
-/// Every drop-down: the curve's input, the kind of response, the sensor editor's, and each
-/// header's profile.
-const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = [
-    T::InputDd,
-    T::ResponseKind,
-    T::SensorKind,
-    T::SensorSource,
-    T::MixFn,
-    T::AddSource,
-    T::ChanProfile(0),
-    T::ChanProfile(1),
-    T::ChanProfile(2),
-    T::ChanProfile(3),
-    T::ChanProfile(4),
-    T::ChanProfile(5),
-    T::ChanProfile(6),
-    T::ChanProfile(7),
-];
+const NUMBERS: [T; 11 + CHANNEL_COUNT] = {
+    let fixed = [
+        T::PointTemp,
+        T::PointDuty,
+        T::DevUp,
+        T::DelayUp,
+        T::StepUp,
+        T::DevDown,
+        T::DelayDown,
+        T::StepDown,
+        T::SkipUp,
+        T::SkipDown,
+        T::SensorWindow,
+    ];
+    let mut targets = [T::ChanMin(0); 11 + CHANNEL_COUNT];
+    let mut i = 0;
+    while i < fixed.len() {
+        targets[i] = fixed[i];
+        i += 1;
+    }
+    while i < targets.len() {
+        targets[i] = T::ChanMin((i - fixed.len()) as u8);
+        i += 1;
+    }
+    targets
+};
+/// Every drop-down, including the profile picker and each header's profile.
+const PROFILE_PICKER_SLOT: usize = 6 + CHANNEL_COUNT;
+const DROPDOWNS: [T; PROFILE_PICKER_SLOT + 1] = {
+    let fixed = [
+        T::InputDd,
+        T::ResponseKind,
+        T::SensorKind,
+        T::SensorSource,
+        T::MixFn,
+        T::AddSource,
+    ];
+    let mut targets = [T::ChanProfile(0); PROFILE_PICKER_SLOT + 1];
+    let mut i = 0;
+    while i < fixed.len() {
+        targets[i] = fixed[i];
+        i += 1;
+    }
+    while i < PROFILE_PICKER_SLOT {
+        targets[i] = T::ChanProfile((i - fixed.len()) as u8);
+        i += 1;
+    }
+    targets[PROFILE_PICKER_SLOT] = T::ProfilePicker;
+    targets
+};
 /// Every text field: the sensor's name and each header's.
-const TEXTS: [T; 1 + CHANNEL_COUNT] = [
-    T::SensorName,
-    T::ChanName(0),
-    T::ChanName(1),
-    T::ChanName(2),
-    T::ChanName(3),
-    T::ChanName(4),
-    T::ChanName(5),
-    T::ChanName(6),
-    T::ChanName(7),
-];
+const TEXTS: [T; 1 + CHANNEL_COUNT] = {
+    let fixed = [
+        T::SensorName,
+    ];
+    let mut targets = [T::ChanName(0); 1 + CHANNEL_COUNT];
+    let mut i = 0;
+    while i < fixed.len() {
+        targets[i] = fixed[i];
+        i += 1;
+    }
+    while i < targets.len() {
+        targets[i] = T::ChanName((i - fixed.len()) as u8);
+        i += 1;
+    }
+    targets
+};
 /// One timer per field input (the toolkit shares one name by default).
 const NUM_TIMERS: [&str; 11 + CHANNEL_COUNT] = [
     "curve-point-temp",
@@ -220,6 +248,14 @@ const NUM_TIMERS: [&str; 11 + CHANNEL_COUNT] = [
     "chan-min-5",
     "chan-min-6",
     "chan-min-7",
+    "chan-min-8",
+    "chan-min-9",
+    "chan-min-10",
+    "chan-min-11",
+    "chan-min-12",
+    "chan-min-13",
+    "chan-min-14",
+    "chan-min-15",
 ];
 const TXT_TIMERS: [&str; 1 + CHANNEL_COUNT] = [
     "sensor-name",
@@ -231,6 +267,14 @@ const TXT_TIMERS: [&str; 1 + CHANNEL_COUNT] = [
     "chan-name-5",
     "chan-name-6",
     "chan-name-7",
+    "chan-name-8",
+    "chan-name-9",
+    "chan-name-10",
+    "chan-name-11",
+    "chan-name-12",
+    "chan-name-13",
+    "chan-name-14",
+    "chan-name-15",
 ];
 
 impl T {
@@ -240,6 +284,7 @@ impl T {
         Some(match self {
             T::Pause | T::BannerAction | T::FanRow(_) => Page::Overview,
             T::Profile(_)
+            | T::ProfilePicker
             | T::Graph
             | T::PointTemp
             | T::PointDuty
@@ -253,7 +298,8 @@ impl T {
             | T::DelayDown
             | T::StepDown
             | T::SkipUp
-            | T::SkipDown => Page::Curves,
+            | T::SkipDown
+            | T::LimitCheck => Page::Curves,
             T::SensorRow(_)
             | T::AddSensor
             | T::RemoveSensor
@@ -264,10 +310,11 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::Identify(_) => Page::Fans,
+            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
-            | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
-            T::Caption(_) | T::Rail | T::Apply | T::Revert => return None,
+            | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
+            T::Caption(_) | T::Rail | T::Apply | T::Revert
+            | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
         })
     }
 
@@ -298,6 +345,7 @@ impl T {
             T::MixFn => 4,
             T::AddSource => 5,
             T::ChanProfile(i) => 6 + usize::from(i),
+            T::ProfilePicker => PROFILE_PICKER_SLOT,
             _ => return None,
         })
     }
@@ -329,9 +377,11 @@ impl T {
                 | T::FanRow(_)
                 | T::Profile(_)
                 | T::RemovePoint
+                | T::LimitCheck
                 | T::SensorRow(_)
                 | T::AddSensor
                 | T::RemoveSensor
+                | T::NoTach(_)
                 | T::Identify(_)
                 | T::Apply
                 | T::Revert
@@ -365,6 +415,7 @@ pub struct FanApp {
     /// Why the last Apply was refused.
     errors: Vec<String>,
     pub pending: Pending,
+    import_dialog: Option<import::ImportDialog>,
     // Selections.
     pub cur_profile: usize,
     /// The Standard responses switched to Direct this session, by profile, so going back to
@@ -377,7 +428,10 @@ pub struct FanApp {
     wheel_rem: f32,
     // The status, and what the window keeps from it.
     source: Box<dyn StatusSource>,
+    board: BoardIdentity,
     pub status: Option<StatusBlock>,
+    fan_scroll: usize,
+    overview_scroll: usize,
     view: EngineView,
     watch: [Watch; 2],
     hist: Histories,
@@ -427,12 +481,14 @@ pub struct FanApp {
 
 impl FanApp {
     pub fn new(
-        saved: Config,
+        mut saved: Config,
         fresh: bool,
         load_error: Option<String>,
         source: Box<dyn StatusSource>,
         seconds: Option<u64>,
     ) -> FanApp {
+        let board = source.board_identity();
+        saved.channels = logic::expand_channels(saved.channels, board.description);
         let mut nums: Vec<NumField> = Vec::with_capacity(NUM_TIMERS.len());
         for (slot, timer) in NUM_TIMERS.iter().enumerate() {
             let (min, max, step, decimals) = match slot {
@@ -466,6 +522,7 @@ impl FanApp {
             load_error,
             errors: Vec::new(),
             pending: Pending::default(),
+            import_dialog: None,
             cur_profile: 0,
             response_memory: logic::ResponseMemory::default(),
             cur_sensor: None,
@@ -473,7 +530,10 @@ impl FanApp {
             list_scroll: 0.0,
             wheel_rem: 0.0,
             source,
+            board,
             status: None,
+            fan_scroll: 0,
+            overview_scroll: 0,
             view: EngineView::Off,
             watch: [Watch::default(); 2],
             hist: Histories::new(),
@@ -596,6 +656,10 @@ impl FanApp {
         let options = self.sensor_options(missing.as_deref());
         let selected = self.sensor_option_index(&sensor).unwrap_or(options.len() - 1);
         self.dds[0] = Dropdown::new(options, selected);
+        self.dds[PROFILE_PICKER_SLOT] = Dropdown::new(
+            self.edit.profiles.iter().enumerate().map(|(i, profile)| (i, profile.name.clone())),
+            self.cur_profile,
+        );
         self.sync_response();
         self.sync_point_fields();
     }
@@ -632,14 +696,13 @@ impl FanApp {
         }
     }
 
-    /// The eight fan rows' widgets: names, profile drop-downs and minimums.
+    /// The fan rows' widgets: names, profile drop-downs and minimums.
     fn sync_channels(&mut self) {
         let mut options = vec![(0usize, "BIOS control".to_string())];
         for (k, profile) in self.edit.profiles.iter().enumerate() {
             options.push((k + 1, profile.name.clone()));
         }
         for i in 0..CHANNEL_COUNT {
-            let index = i as u8;
             let (name, profile, min_duty) = match logic::channel_of(&self.edit, i) {
                 Some(channel) => (channel.name.clone(), channel.profile.clone(), f64::from(channel.min_duty)),
                 None => (logic::spare_name(i), None, 0.0),
@@ -650,7 +713,7 @@ impl FanApp {
                 .and_then(|name| self.edit.profiles.iter().position(|p| p.name == name))
                 .map_or(0, |k| k + 1);
             self.dds[6 + i] = Dropdown::new(options.clone(), selected);
-            let floor = f64::from(logic::min_duty_floor(index));
+            let floor = f64::from(self.headers().get(i).map_or(0, |header| header.min_duty()));
             self.nums[11 + i].nf = NumberField::new(floor, 100.0, 1.0, min_duty.max(floor));
         }
     }
@@ -886,6 +949,7 @@ impl FanApp {
     /// A choice in one of the drop-downs.
     fn choose(&mut self, t: T, choice: usize) {
         match t {
+            T::ProfilePicker => self.select_profile(choice),
             T::InputDd => {
                 let value = self.sensor_option_value(choice);
                 // The "(missing: …)" entry names no source: choosing it changes nothing.
@@ -1156,15 +1220,64 @@ impl FanApp {
         self.rebuild_overview();
     }
 
+    fn board_name(&self) -> &str {
+        self.status.as_ref().map(StatusBlock::board_name)
+            .filter(|name| !name.is_empty()).unwrap_or(&self.board.name)
+    }
+
+    fn description(&self) -> Option<&'static BoardDescription> {
+        self.status.as_ref().filter(|status| status.channel_count() > 0)
+            .map_or(self.board.description, |status| by_name(status.board_name()))
+    }
+
+    fn headers(&self) -> &'static [Header] {
+        let headers = self.description().map_or(&[][..], |board| board.headers);
+        let count = self.status.as_ref().filter(|s| s.channel_count() > 0)
+            .map_or(headers.len(), |s| s.channel_count().min(headers.len()));
+        &headers[..count.min(CHANNEL_COUNT)]
+    }
+
+    fn scroll_headers(&mut self, layout: &Layout, delta: isize) -> bool {
+        let count = self.headers().len();
+        let (scroll, visible) = match self.page {
+            Page::Fans => (&mut self.fan_scroll, &layout.f_visible),
+            Page::Overview => (&mut self.overview_scroll, &layout.overview_visible),
+            _ => return false,
+        };
+        let next = visible.start.saturating_add_signed(delta).min(count.saturating_sub(visible.len()));
+        if next == *scroll {
+            return false;
+        }
+        *scroll = next;
+        true
+    }
+
+    fn board_heading(&self) -> String {
+        match self.description() {
+            Some(board) => format!("{} · {}", board.name, board.chip),
+            None => self.board_name().to_owned(),
+        }
+    }
+
     /// Builds the Overview's model from the config the engine runs and its status.
     fn rebuild_overview(&mut self) {
-        self.view = logic::engine_view(self.status.as_ref(), logic::unix_now_ms(), self.saved.poll_interval_ms);
+        self.rebuild_overview_at(logic::unix_now_ms());
+    }
+
+    fn rebuild_overview_at(&mut self, now_ms: u64) {
+        self.view = logic::engine_view(self.status.as_ref(), now_ms, self.saved.poll_interval_ms);
+        if let Some(error) = self.source.error() {
+            self.view = EngineView::Failed(error.to_owned());
+        } else if self.description().is_none() && !matches!(self.view, EngineView::Failed(_)) {
+            self.view = EngineView::Failed(unsupported_board(self.board_name()));
+        }
         let live = logic::Live {
             config: &self.saved,
+            headers: self.headers(),
             status: self.status.as_ref(),
             watch: &self.watch,
             view: &self.view,
-            now_ms: logic::unix_now_ms(),
+            now_ms,
             start_error: self.start_error.as_deref(),
             starting: self.starting,
             pausing: self.pause_sent.is_some(),
@@ -1194,7 +1307,7 @@ impl FanApp {
     fn live_applied(&self) -> Option<f32> {
         let name = self.profile()?.name.clone();
         let block = self.status.as_ref().filter(|_| self.view.controlling())?;
-        let channel = (0..CHANNEL_COUNT).find(|&i| {
+        let channel = (0..block.channel_count()).find(|&i| {
             logic::channel_of(&self.saved, i).is_some_and(|c| c.profile.as_deref() == Some(name.as_str()))
         })?;
         let status = &block.channels[channel];
@@ -1211,7 +1324,7 @@ impl FanApp {
     /// The headers Identify is offered for: the ones the engine drives, or with no engine the
     /// ones the saved config gives a profile.
     pub fn driven_headers(&self) -> Vec<bool> {
-        (0..CHANNEL_COUNT)
+        (0..self.headers().len())
             .map(|i| match self.status.as_ref().filter(|_| self.view.alive()) {
                 Some(block) => block.channels[i].controlled == 1,
                 None => logic::channel_of(&self.saved, i).is_some_and(|c| c.profile.is_some()),
@@ -1222,11 +1335,6 @@ impl FanApp {
     /// Whether Identify may be used now: the engine is driving the fans.
     pub fn identify_enabled(&self) -> bool {
         self.view.controlling()
-    }
-
-    /// The Fans page's note.
-    pub fn fans_note(&self) -> String {
-        logic::fans_note(&logic::tachless(&self.saved, self.status.as_ref(), &self.view))
     }
 
     /// The selected sensor's note: what it is for.
@@ -1240,7 +1348,7 @@ impl FanApp {
         if !logic::apply_enabled(&self.pending) {
             return; // inert while there is nothing to apply: a greyed Apply never writes
         }
-        match self.edit.validate() {
+        match self.edit.validate_for_board(self.description()) {
             Ok(()) => {
                 let result = config_path()
                     .ok_or_else(|| std::io::Error::other("no %APPDATA% directory"))
@@ -1370,6 +1478,7 @@ impl FanApp {
             T::ChanName(i) | T::ChanMin(i) => {
                 logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| c.profile.is_some())
             }
+            T::NoTach(i) => self.headers().get(usize::from(i)).is_some_and(|header| header.has_tach),
             T::Identify(i) => {
                 self.identify_enabled()
                     && self.identify_sent[usize::from(i)].is_none()
@@ -1761,7 +1870,7 @@ impl FanApp {
                         return Some(hit);
                     }
                 }
-                for i in 0..layout.fan_rows.len() {
+                for i in layout.overview_visible.clone() {
                     if let Some(hit) = check(T::FanRow(i)) {
                         return Some(hit);
                     }
@@ -1772,6 +1881,9 @@ impl FanApp {
                     return Some(T::Profile(i));
                 }
                 if let Some(hit) = check(T::RemovePoint) {
+                    return Some(hit);
+                }
+                if let Some(hit) = check(T::LimitCheck) {
                     return Some(hit);
                 }
             }
@@ -1794,8 +1906,8 @@ impl FanApp {
                 }
             }
             Page::Fans => {
-                for i in 0..CHANNEL_COUNT {
-                    if let Some(hit) = check(T::Identify(i as u8)) {
+                for i in layout.f_visible.clone() {
+                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
                         return Some(hit);
                     }
                 }
@@ -1871,8 +1983,15 @@ impl FanApp {
                 self.select_profile(k);
                 cx.request_redraw_all();
             }
+            T::Import => self.begin_import(cx),
             T::RemovePoint => {
                 self.remove_point();
+                cx.request_redraw_all();
+            }
+            T::LimitCheck => {
+                let on = !self.cur_response().is_some_and(|response| response.at_limits);
+                self.edit_response(|f| logic::set_at_limits(f, on));
+                self.after_edit();
                 cx.request_redraw_all();
             }
             T::SensorRow(i) => {
@@ -1887,8 +2006,15 @@ impl FanApp {
                 self.remove_sensor();
                 cx.request_redraw_all();
             }
+            T::NoTach(index) => {
+                if let Some(channel) = self.edit.channels.iter_mut().find(|channel| channel.index == index) {
+                    channel.tach = !channel.tach;
+                    self.after_edit();
+                    cx.request_redraw_all();
+                }
+            }
             T::Identify(channel) => {
-                if let Some(command) = engine::identify(channel) {
+                if let Some(command) = engine::identify(channel, self.headers().len()) {
                     self.send(command, cx.now());
                     cx.request_redraw_all();
                 }
@@ -1926,10 +2052,25 @@ impl FanApp {
         let old_input = self.live_input();
         let old_duty = self.live_duty();
 
+        let old_headers = self.headers();
         self.status = self.source.poll();
+        let headers = self.headers();
+        let headers_changed = headers.len() != old_headers.len() || !std::ptr::eq(headers.as_ptr(), old_headers.as_ptr());
+        if headers_changed {
+            let board = self.description();
+            self.saved.channels = logic::expand_channels(std::mem::take(&mut self.saved.channels), board);
+            self.edit.channels = logic::expand_channels(std::mem::take(&mut self.edit.channels), board);
+            self.fan_scroll = 0;
+            self.overview_scroll = 0;
+            self.sync_channels();
+        }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
 
+        if headers_changed {
+            cx.request_redraw_all();
+            return;
+        }
         let Some(layout) = layout else {
             cx.request_redraw_all();
             return;
@@ -1962,6 +2103,7 @@ impl FanApp {
             }
             for (i, (a, b)) in old_overview.rows.iter().zip(&self.overview.rows).enumerate() {
                 if a != b
+                    && layout.overview_visible.contains(&i)
                     && let Some(&r) = layout.fan_rows.get(i)
                 {
                     cx.request_redraw(r);
@@ -1992,7 +2134,7 @@ impl FanApp {
                 }
             }
             Page::Fans => {
-                for i in 0..CHANNEL_COUNT {
+                for i in layout.f_visible.clone() {
                     if channel_changed(old_status.as_ref(), self.status.as_ref(), i)
                         || self.identify_sent[i].is_some()
                     {
@@ -2119,6 +2261,10 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(mut dialog) = self.import_dialog.take() {
+            dialog.draw(p, self, page, window_focused);
+            self.import_dialog = Some(dialog);
+        }
         self.focus.end_frame();
         self.layout = Some(layout);
     }
@@ -2132,7 +2278,7 @@ impl FanApp {
             Page::Overview => {
                 stops.push(T::Pause);
                 stops.push(T::BannerAction);
-                for i in 0..layout.fan_rows.len() {
+                for i in layout.overview_visible.clone() {
                     stops.push(T::FanRow(i));
                 }
             }
@@ -2140,8 +2286,9 @@ impl FanApp {
                 for i in 0..layout.segs.len() {
                     stops.push(T::Profile(i));
                 }
-                stops.extend([T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
+                stops.extend([T::ProfilePicker, T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
                 stops.extend(RESPONSE);
+                stops.push(T::LimitCheck);
                 stops.push(T::ResponseKind);
             }
             Page::Sensors => {
@@ -2163,9 +2310,9 @@ impl FanApp {
                 stops.push(T::AddSource);
             }
             Page::Fans => {
-                for i in 0..CHANNEL_COUNT {
+                for i in layout.f_visible.clone() {
                     let index = i as u8;
-                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index)]);
+                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
             Page::Settings => stops.extend(settings::TARGETS),
@@ -2221,6 +2368,19 @@ impl FanApp {
             disabled: !self.enabled(t, layout),
             high_contrast: self.high_contrast,
             ..ButtonLook::default()
+        }
+    }
+
+    /// The resting/hover/pressed/focused look of a check box `t`, checked against this frame's
+    /// `layout` (its `rect` is the one to test the pointer against).
+    pub(super) fn checkbox_look(&self, t: T, layout: &Layout, window_focused: bool) -> ChoiceLook {
+        let r = layout.rect_of(t).unwrap_or_default();
+        ChoiceLook {
+            hovered: self.pointer.is_some_and(|(x, y)| r.contains(x, y)),
+            pressed: self.pressed.shows_pressed(&t, self.hover.as_ref()),
+            focused: self.focus.ring_visible(t) && window_focused,
+            disabled: !self.enabled(t, layout),
+            high_contrast: self.high_contrast,
         }
     }
 
@@ -2354,6 +2514,11 @@ impl App for FanApp {
                 cx.request_redraw_all();
             }
             Message::Update(event) => self.update_finished(cx, event),
+            Message::ImportReady(result) => {
+                self.show_import(result);
+                self.update_ime(cx);
+                cx.request_redraw_all();
+            }
         }
     }
 
@@ -2421,6 +2586,9 @@ impl App for FanApp {
 
 impl FanApp {
     fn handle_event(&mut self, cx: &mut Cx<'_, Message>, e: Event, layout: &mut Option<Layout>) {
+        if self.import_event(cx, &e) {
+            return;
+        }
         if press::is_lost(&e) {
             self.let_go();
         }
@@ -2558,6 +2726,18 @@ impl FanApp {
                 }
             }
             Event::Wheel { dy, .. } => {
+                if let Some(layout) = layout.as_ref()
+                    && self.pointer.is_some_and(|(x, y)| match self.page {
+                        Page::Fans => layout.f_card.contains(x, y),
+                        Page::Overview => layout.fan_card.contains(x, y),
+                        _ => false,
+                    })
+                {
+                    let delta = if dy < 0.0 { 1 } else if dy > 0.0 { -1 } else { 0 };
+                    if self.scroll_headers(layout, delta) {
+                        cx.request_redraw_all();
+                    }
+                }
                 // Scrolling the sensor list when the pointer is over it.
                 if self.page == Page::Sensors
                     && let Some(layout) = layout.as_ref()
@@ -2576,6 +2756,19 @@ impl FanApp {
                 }
             }
             Event::Key(ref k) => {
+                if let Some(layout) = layout.as_ref()
+                    && let Some(key @ (KeyName::PageUp | KeyName::PageDown)) = k.name.as_ref()
+                {
+                    let count = match self.page {
+                        Page::Overview => layout.overview_visible.len(),
+                        Page::Fans => layout.f_visible.len(),
+                        _ => 0,
+                    } as isize;
+                    if self.scroll_headers(layout, if *key == KeyName::PageUp { -count } else { count }) {
+                        cx.request_redraw_all();
+                        return;
+                    }
+                }
                 if k.name == Some(KeyName::Tab) && !k.mods.ctrl && !k.mods.alt {
                     if let Some(old) = self.focus.focused()
                         && old.is_number()
@@ -2762,24 +2955,6 @@ impl FanApp {
         self.rebuild_overview_at(now_ms);
     }
 
-    /// Rebuilds the Overview model at a chosen wall clock (so tests and screenshots control
-    /// "42 s ago" and staleness without sleeping).
-    pub fn rebuild_overview_at(&mut self, now_ms: u64) {
-        self.view = logic::engine_view(self.status.as_ref(), now_ms, self.saved.poll_interval_ms);
-        let live = logic::Live {
-            config: &self.saved,
-            status: self.status.as_ref(),
-            watch: &self.watch,
-            view: &self.view,
-            now_ms,
-            start_error: self.start_error.as_deref(),
-            starting: self.starting,
-            pausing: self.pause_sent.is_some(),
-            resuming: self.resume_sent.is_some(),
-        };
-        self.overview = logic::overview(&live, &mut self.hist);
-    }
-
     /// Sets the palette to light or dark with the brand accent, as the window uses it.
     pub fn set_theme_for_test(&mut self, dark: bool) {
         self.pal = ui::palette(dark, false);
@@ -2806,13 +2981,13 @@ mod tests {
     #[test]
     fn the_minimum_window_lays_nothing_over_the_footer() {
         let mut app = FanApp::new(
-            Config::balanced(),
+            Config::example(),
             false,
             None,
-            Box::new(DemoStatus::new(Config::balanced())),
+            Box::new(DemoStatus::new(Config::example())),
             None,
         );
-        let mut demo = DemoStatus::new(Config::balanced());
+        let mut demo = DemoStatus::new(Config::example());
         let now = logic::unix_now_ms();
         for k in 0..10 {
             let block = demo.poll();
@@ -2835,6 +3010,7 @@ mod tests {
                         assert!(l.fan_card.y >= l.tiles.last().unwrap().bottom(), "{w}x{h} tiles hit fan card");
                     }
                     Page::Curves => {
+                        assert!(!app.enabled(T::Import, &l));
                         assert!(l.plot_card.bottom() <= l.settings.y, "{w}x{h} plot hits settings");
                         assert!(l.settings.bottom() <= l.footer_top, "{w}x{h} settings hit footer");
                         assert!(l.apply.bottom() <= h && l.revert.right() <= l.apply.x);
@@ -2847,12 +3023,28 @@ mod tests {
                     Page::Fans => {
                         assert!(l.f_card.bottom() <= l.f_note.y, "{w}x{h} fans card hits note");
                         assert!(l.f_card.bottom() <= l.footer_top, "{w}x{h} fans card hits footer");
-                        assert!(l.c_min[7].bottom() <= l.f_card.bottom());
+                        assert_eq!(l.f_visible.len(), app.headers().len());
+                        for i in l.f_visible.clone() {
+                            assert!(l.c_min[i].bottom() <= l.f_card.bottom());
+                            let checkbox = l.rect_of(T::NoTach(i as u8)).unwrap();
+                            assert!(app.enabled(T::NoTach(i as u8), &l));
+                            assert!(checkbox.x >= l.c_min[i].right());
+                            assert!(checkbox.right() <= l.c_reading[i].x);
+                            assert!(l.c_identify[i].is_none_or(|button| button.right() <= checkbox.x));
+                        }
                     }
                     Page::Settings => {
                         assert!(l.window_settings.about.bottom() <= h);
                         assert!(l.window_settings.appearance.bottom() <= l.window_settings.updates.y);
-                        assert!(l.window_settings.updates.bottom() <= l.window_settings.about.y);
+                        assert!(l.window_settings.updates.bottom() <= l.window_settings.configuration.y);
+                        assert!(l.window_settings.configuration.bottom() <= l.window_settings.about.y);
+                        let automatic = l.rect_of(T::AutoUpdates).unwrap();
+                        let check = l.rect_of(T::CheckUpdates).unwrap();
+                        assert_eq!(automatic.cy(), check.cy());
+                        assert!(automatic.right() < check.x);
+                        let import = l.rect_of(T::Import).unwrap();
+                        assert!(l.window_settings.configuration.contains(import.cx(), import.cy()));
+                        assert_eq!(app.plain_target(&l, import.cx(), import.cy()), Some(T::Import));
                     }
                 }
             }

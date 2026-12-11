@@ -10,8 +10,18 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::pawnio::PawnError;
-use crate::superio::LpcPort;
+use crate::chip::{ChannelReading, Chip, SavedChannel, Snapshot};
+use crate::pawnio::{LPC_IO_BIN, PawnDll, PawnError, PawnModule};
+use crate::superio::{DetectError, DetectedChip, LpcPort, REGISTER_PORTS, VALUE_PORTS};
+
+const CHIP_ID_REGISTER: u8 = 0x20; // 32, Lpc_LpcIO_detection.cs:20
+const CHIP_REVISION_REGISTER: u8 = 0x21; // 33, Lpc_LpcIO_detection.cs:22
+const BASE_ADDRESS_REGISTER: u8 = 0x60; // 96, Lpc_LpcIO_detection.cs:16
+const DEVICE_SELECT_REGISTER: u8 = 0x07; // 7, LpcPort.cs:11
+const WINBOND_NUVOTON_HARDWARE_MONITOR_LDN: u8 = 0x0B; // 11, Lpc_LpcIO_detection.cs:38
+/// NCT6687D chip ID: high byte 0xD5 (213), low byte 0x92 (146)
+/// (`Lpc_LpcIO_detection.cs:356-362`, `Chip.cs:59`: NCT6687D = 54674 = 0xD592).
+const NCT6687D_CHIP_ID: u16 = 0xD592;
 
 const FAN_CHANNELS: usize = 8;
 
@@ -59,26 +69,6 @@ pub enum FanMode {
     Manual,
 }
 
-impl FanMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FanMode::Auto => "auto",
-            FanMode::Manual => "manual",
-        }
-    }
-}
-
-/// One read-only snapshot of all fan channels.
-#[derive(Debug, Default)]
-pub struct Snapshot {
-    pub rpm: [Option<u16>; FAN_CHANNELS],
-    pub pwm: [Option<u8>; FAN_CHANNELS],
-    /// Raw mode register byte; one bit per channel.
-    pub mode_bits: Option<u8>,
-    /// First read error of the batch, if any (already formatted).
-    pub error: Option<String>,
-}
-
 /// Direct RPM decode used for NCT668x channels: `(high << 8) | low`
 /// (`Nct677X.cs:985-994`; the 13-bit pulse-count path only applies to register
 /// 2130 = channel 16, which is outside the 8 channels of this PoC).
@@ -117,14 +107,6 @@ pub fn mode_bit_clear(mode_bits: u8, index: usize) -> u8 {
     mode_bits & !(1 << index)
 }
 
-/// One channel's read state, for the `set` monitor lines and final reports.
-#[derive(Debug, Clone, Copy)]
-pub struct ChannelState {
-    pub rpm: Option<u16>,
-    pub pwm_out: Option<u8>,
-    pub manual: Option<bool>,
-}
-
 #[derive(Debug)]
 pub enum WriteError {
     Io(PawnError),
@@ -151,20 +133,12 @@ impl From<PawnError> for WriteError {
     }
 }
 
-/// Raw PWM (0-255) to percent with fractional precision. LHM displays
-/// `raw / 2.55f` rounded to whole percent (`Nct677X.cs:1007-1008`); the PoC
-/// shows one decimal of the exact `raw / 255 * 100` value (PLAN.md).
-pub fn pwm_percent(raw: u8) -> f64 {
-    f64::from(raw) * 100.0 / 255.0
-}
-
-/// Read-only view over one detected NCT6687D.
-pub struct Nct6687D<'a> {
+struct Registers<'a> {
     port: LpcPort<'a>,
     base: u16,
 }
 
-impl<'a> Nct6687D<'a> {
+impl<'a> Registers<'a> {
     pub fn new(port: LpcPort<'a>, base_address: u16) -> Self {
         Self {
             port,
@@ -246,23 +220,26 @@ impl<'a> Nct6687D<'a> {
             }
         }
 
-        Snapshot {
-            rpm,
-            pwm,
-            mode_bits,
-            error,
+        let mut snapshot = Snapshot { error, ..Snapshot::default() };
+        for index in 0..FAN_CHANNELS {
+            snapshot.channels[index] = ChannelReading {
+                rpm: rpm[index],
+                pwm_out: pwm[index],
+                manual: mode_bits.map(|bits| mode_bit_is_set(bits, index)),
+            };
         }
+        snapshot
     }
 
     /// One channel's state for the `set`/`release` command output
     /// (same registers as `read_snapshot`, single channel only).
-    pub fn read_channel(&self, index: usize) -> Result<ChannelState, PawnError> {
+    pub fn read_channel(&self, index: usize) -> Result<ChannelReading, PawnError> {
         let rpm_register = FAN_RPM_REGISTERS[index];
         let rpm_high = self.ec_read_byte(rpm_register)?;
         let rpm_low = self.ec_read_byte(rpm_register + 1)?;
         let pwm = self.ec_read_byte(FAN_PWM_OUT_FIRST + index as u16)?;
         let mode_bits = self.ec_read_byte(FAN_CONTROL_MODE_REGISTER)?;
-        Ok(ChannelState {
+        Ok(ChannelReading {
             rpm: Some(rpm_from_bytes(rpm_high, rpm_low)),
             pwm_out: Some(pwm),
             manual: Some(mode_bit_is_set(mode_bits, index)),
@@ -397,9 +374,209 @@ impl<'a> Nct6687D<'a> {
     }
 }
 
+pub struct Nct6687D<'dll> {
+    module: PawnModule<'dll>,
+    detected: DetectedChip,
+}
+
+struct SavedNct6687D {
+    pwm_command: u8,
+}
+
+impl Nct6687D<'_> {
+    fn registers(&self) -> Registers<'_> {
+        let chip = &self.detected;
+        Registers::new(LpcPort::attach(&self.module, chip.register_port, chip.value_port), chip.base_address)
+    }
+}
+
+impl Chip for Nct6687D<'_> {
+    fn detect(dll: &PawnDll) -> Result<Box<dyn Chip + '_>, DetectError> {
+        let (detected, module) = detect_nct6687d(dll)?;
+        Ok(Box::new(Nct6687D { module, detected }))
+    }
+    fn name(&self) -> &'static str { "NCT6687D" }
+    fn channel_count(&self) -> usize { FAN_CHANNELS }
+
+    fn details(&self) -> String {
+        let chip = &self.detected;
+        format!("{} (chip ID 0x{:04X}, revision 0x{:02X}) at 0x{:02X}/0x{:02X}, HWM base 0x{:04X}",
+            self.name(), chip.chip_id, chip.revision, chip.register_port, chip.value_port, chip.base_address)
+    }
+
+    fn read_snapshot(&self) -> Snapshot {
+        self.registers().read_snapshot()
+    }
+
+    fn read_channel(&self, channel: usize) -> Result<ChannelReading, String> {
+        self.registers().read_channel(channel).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, channel: usize) -> Result<SavedChannel, String> {
+        let (_was_manual, pwm_command) = self.registers().save_default_fan_control(channel).map_err(|e| e.to_string())?;
+        Ok(Box::new(SavedNct6687D { pwm_command }))
+    }
+
+    fn write(&self, channel: usize, raw: u8) -> Result<(), String> {
+        self.registers().set_control_manual(channel, raw).map_err(|e| e.to_string())
+    }
+
+    fn restore(&self, channel: usize, saved: &dyn std::any::Any) -> Result<(), String> {
+        let saved = saved.downcast_ref::<SavedNct6687D>().ok_or("invalid NCT6687D saved state")?;
+        self.registers().restore_default_fan_control(channel, saved.pwm_command).map_err(|e| e.to_string())
+    }
+
+    fn release_to_auto(&self, channel: usize) -> Result<bool, String> {
+        self.registers().release_to_auto(channel).map_err(|e| e.to_string())
+    }
+}
+
+enum ProbeResult {
+    Nothing,
+    Unknown(u16),
+    Chip(DetectedChip),
+}
+
+/// Probe both config ports and accept only the NCT6687D.
+///
+/// LHM keeps scanning other chip families after a port returns nothing
+/// (`Lpc_LpcIO_detection.cs:91-101`); this PoC only ports the Winbond/Nuvoton
+/// path and only accepts NCT6687D, so any other readable chip ID is reported
+/// as an error.
+///
+/// Each probed port gets its own LpcIO module handle, like LHM's `LpcPort`
+/// constructor (`LpcPort.cs:19-24`: `new LpcIo()` then `SelectSlot`). The
+/// LpcIO module only allows `ioctl_pio_*` inside the BARs that
+/// `ioctl_find_bars` found for the selected slot, and selecting a slot resets
+/// them. So the handle that detected the chip is returned, and all reads must
+/// go through it via `LpcPort::attach`, without selecting the slot again.
+fn detect_nct6687d(dll: &PawnDll) -> Result<(DetectedChip, PawnModule<'_>), DetectError> {
+    let mut unknown: Vec<(u16, u16)> = Vec::new();
+    let mut found: Option<(DetectedChip, PawnModule<'_>)> = None;
+    for i in 0..REGISTER_PORTS.len() {
+        let module = dll.open_module(LPC_IO_BIN).map_err(DetectError::Io)?;
+        let result = {
+            let port = LpcPort::new(&module, REGISTER_PORTS[i], VALUE_PORTS[i])
+                .map_err(DetectError::Io)?;
+            probe_port(&port)?
+        };
+        match result {
+            ProbeResult::Nothing => {}
+            ProbeResult::Unknown(id) => unknown.push((id, REGISTER_PORTS[i])),
+            ProbeResult::Chip(chip) => {
+                if found.is_some() {
+                    return Err(DetectError::MultipleChips("NCT6687D"));
+                }
+                found = Some((chip, module));
+            }
+        }
+    }
+    match found {
+        Some(found) => Ok(found),
+        None if unknown.is_empty() => Err(DetectError::NoChip),
+        None => Err(DetectError::UnknownChips(unknown)),
+    }
+}
+
+fn probe_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {
+    port.enter_config().map_err(DetectError::Io)?;
+    let id_high = port.read_byte(CHIP_ID_REGISTER).map_err(DetectError::Io)?;
+    let id_low = port
+        .read_byte(CHIP_REVISION_REGISTER)
+        .map_err(DetectError::Io)?;
+
+    // LHM distinguishes NCT6687D from NCT6687DR by motherboard model (MSI
+    // B840/B850/B860/X870/Z890 → DR, `Lpc_LpcIO_detection.cs:356-362`). This
+    // board allowlist limits this driver to models known to use NCT6687D.
+    if id_high == 0xD5 && id_low == 0x92 {
+        return select_and_read_base(port, id_low).map(ProbeResult::Chip);
+    }
+
+    // `Lpc_LpcIO_detection.cs:380-388`: leave config mode only when an actual
+    // chip answered (and report it); a silent port is left untouched.
+    if id_high != 0 && id_high != 0xFF {
+        port.exit_config().map_err(DetectError::Io)?;
+        return Ok(ProbeResult::Unknown((u16::from(id_high) << 8) | u16::from(id_low)));
+    }
+    Ok(ProbeResult::Nothing)
+}
+
+/// Read the HWM base address from LDN 11
+/// (`Lpc_LpcIO_detection.cs:389-460`, `LpcPort.cs:63-66`).
+fn select_and_read_base(port: &LpcPort, revision: u8) -> Result<DetectedChip, DetectError> {
+    port.find_bars().map_err(DetectError::Io)?; // :389
+    port.write_byte(DEVICE_SELECT_REGISTER, WINBOND_NUVOTON_HARDWARE_MONITOR_LDN)
+        .map_err(DetectError::Io)?; // :390 Select(11)
+    let base_first = port
+        .read_word(BASE_ADDRESS_REGISTER)
+        .map_err(DetectError::Io)?; // :395
+    thread::sleep(Duration::from_millis(1)); // :396
+    let base_second = port
+        .read_word(BASE_ADDRESS_REGISTER)
+        .map_err(DetectError::Io)?; // :397
+    // The Nuvoton IO-space lock disable (`:409-430`) does not apply to the
+    // NCT6687D; its chip list stops at NCT6796DS.
+    port.exit_config().map_err(DetectError::Io)?; // :435
+
+    if base_first != base_second {
+        return Err(DetectError::AddressVerification {
+            register_port: port.register_port(),
+        }); // :436-445
+    }
+    let mut base = base_first;
+    if base & 0x7 == 0x5 {
+        base &= 0xFFF8; // :446-449
+    }
+    if is_invalid_runtime_base(base) {
+        return Err(DetectError::InvalidBase {
+            address: base,
+            register_port: port.register_port(),
+        }); // :450-460
+    }
+    Ok(DetectedChip {
+        chip_id: NCT6687D_CHIP_ID,
+        revision,
+        base_address: base,
+        register_port: port.register_port(),
+        value_port: port.value_port(),
+    })
+}
+
+/// `Lpc_LpcIO_detection.cs:657-664`.
+fn is_invalid_runtime_base(address: u16) -> bool {
+    if address < 256 {
+        return true;
+    }
+    address & 0xF007 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_base_validation_matches_lhm() {
+        assert!(is_invalid_runtime_base(0x0000));
+        assert!(is_invalid_runtime_base(0x00FF));
+        assert!(is_invalid_runtime_base(0x0A30 | 0x0007)); // low bits set
+        assert!(is_invalid_runtime_base(0x0A30 | 0xF007));
+        assert!(!is_invalid_runtime_base(0x0A30));
+        assert!(!is_invalid_runtime_base(0x0290));
+    }
+
+    #[test]
+    fn base_alignment_mask_matches_lhm() {
+        // (base & 7) == 5 → clear the low three bits (:446-449).
+        let base: u16 = 0x0A35;
+        let base = if base & 0x7 == 0x5 { base & 0xFFF8 } else { base };
+        assert_eq!(base, 0x0A30);
+    }
+}
+
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+    use crate::chip::pwm_percent;
 
     #[test]
     fn rpm_direct_decode() {

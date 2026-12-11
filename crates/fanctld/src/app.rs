@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::board::RealBoard;
 use crate::config_worker::ConfigWorker;
-use crate::daemon::{Daemon, IDENTIFY_POLL_MS, Mode, Request};
+use crate::daemon::{Daemon, Mode, Request};
 use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
@@ -229,9 +229,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         WM_TIMER if wparam == CONFIG_TIMER => on_config_tick(hwnd),
         MSG_IDENTIFY => {
             request(Request::Identify(wparam));
-            if TIMER_MS.get() > IDENTIFY_POLL_MS {
-                arm_tick_timer(hwnd, IDENTIFY_POLL_MS);
-            }
+
         }
         MSG_PAUSE => request(Request::Pause),
         MSG_RESUME => request(Request::Resume),
@@ -292,8 +290,10 @@ fn on_config_tick(hwnd: HWND) {
             PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         }
     });
+    let identify = DAEMON.with_borrow_mut(|d| d.as_mut().and_then(|d| d.identify_tick(Instant::now(), unix_ms())));
+    if let Some(block) = identify { publish(&block); }
     if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigWorker::poll)) {
-        let accepted = load.is_ok();
+
         DAEMON.with_borrow_mut(|daemon| {
             if let Some(daemon) = daemon.as_mut() {
                 daemon.apply_config(load);
@@ -301,10 +301,9 @@ fn on_config_tick(hwnd: HWND) {
                 log::write(&format!("configuration refused: {error}"));
             }
         });
-        if accepted {
-            // Apply and publish now, then restart the hardware poll interval from this tick.
-            TIMER_MS.set(0);
-            on_tick(hwnd);
+        {
+            let ms = DAEMON.with_borrow(|d| d.as_ref().map(|d| d.poll_interval().as_millis() as u32));
+            if let Some(ms) = ms { arm_tick_timer(hwnd, ms); }
         }
     }
 }

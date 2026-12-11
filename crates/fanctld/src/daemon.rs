@@ -273,12 +273,20 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn poll_interval(&self) -> Duration {
-        let ms = if self.identify.is_some() {
-            self.config.poll_interval_ms.min(IDENTIFY_POLL_MS)
-        } else {
-            self.config.poll_interval_ms
-        };
-        Duration::from_millis(u64::from(ms))
+        Duration::from_millis(u64::from(self.config.poll_interval_ms))
+    }
+
+    /// Between temperature polls, service only the temporary Identify command and its tach.
+    pub fn identify_tick(&mut self, now: Instant, unix_ms: u64) -> Option<StatusBlock> {
+        let channel = self.identify.as_ref()?.channel;
+        let headers = self.description?.headers;
+        if self.suspended || self.mode != Mode::Controlling || self.config.poll_interval_ms <= IDENTIFY_POLL_MS {
+            return None;
+        }
+        let snapshot = self.board.snapshot();
+        self.write_fans(now, headers, snapshot.as_ref(), Some(channel));
+        self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
+        Some(self.block)
     }
 
     /// Whether a header is in manual mode under this engine.
@@ -470,7 +478,7 @@ impl<B: Board> Daemon<B> {
         if self.mode == Mode::Controlling {
             let identifying = self.identify.as_ref().map(|run| run.channel);
             let prior = self.last_raw;
-            self.write_fans(now, description.headers, snapshot.as_ref());
+            self.write_fans(now, description.headers, snapshot.as_ref(), None);
             self.check_stalls(now, description.headers, snapshot.as_ref(), identifying, &prior);
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
@@ -479,12 +487,13 @@ impl<B: Board> Daemon<B> {
         &self.block
     }
 
-    fn write_fans(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
-        let force = std::mem::take(&mut self.force_write);
+    fn write_fans(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>, only: Option<usize>) {
+        let force = only.is_none() && std::mem::take(&mut self.force_write);
         if self.identify.as_ref().is_some_and(|run| now >= run.deadline) {
             self.identify = None;
         }
         for (channel, &header) in headers.iter().enumerate() {
+            if only.is_some_and(|index| index != channel) { continue; }
             let command = self.commands[channel];
             let identifying = self.identify.as_ref().is_some_and(|run| run.channel == channel);
             if !command.controlled && !identifying {
@@ -1246,6 +1255,26 @@ mod tests {
         }
         assert_eq!(run.board().manual, 0);
         assert!(CONTROLLED.iter().all(|&c| !run.daemon.is_taken(c)));
+    }
+
+    #[test]
+    fn identify_countdown_does_not_advance_other_profiles() {
+        for ms in [500, 1000, 5000] {
+            let mut cfg = Config::example();
+            cfg.poll_interval_ms = ms;
+            let mut run = Run::with_config(cfg, warm());
+            run.tick();
+            let now = run.now();
+            let commands = run.daemon.commands;
+            let samples = run.board().calls.cpu;
+            run.daemon.request(Request::Identify(6), now);
+            for half_second in 1..=9 {
+                run.daemon.identify_tick(now + Duration::from_millis(500 * half_second), 0);
+            }
+            assert_eq!(run.daemon.commands, commands);
+            assert_eq!(run.board().calls.cpu, samples);
+            assert_eq!(run.daemon.poll_interval().as_millis(), u128::from(ms));
+        }
     }
 
     #[test]

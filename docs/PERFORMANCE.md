@@ -30,3 +30,5 @@ cargo test --release -p fanctld perf_ -- --ignored --nocapture --test-threads=1
 `MDFAN_PERF_N` overrides each test's iteration count. The harness measures process kernel plus user CPU with `GetProcessTimes` and reports elapsed time separately. Fake-board calls calibrate the EC and MSR budgets against in-memory PawnIO exports. Warmup excludes initial takes and writes. Commit `6557122` contains the pre-optimization benchmark.
 
 For the optional read-only NVIDIA measurement, set `$env:MDFAN_NVML_GAP_MS = '1000'` and run `cargo test --release -p fanctld nvml_read_benchmark -- --ignored --nocapture`. For owner verification, compare engine process CPU over the same duration, config, UI/tray state and workload as the installed baseline. Check hand-back under ordinary bus load and record the configured poll interval, Windows build and number of controlled headers.
+
+Identify uses the half-second management timer to update the selected header and tach. Temperature samples, averages and step limits continue at the configured hardware poll interval, including across a same-interval reload.

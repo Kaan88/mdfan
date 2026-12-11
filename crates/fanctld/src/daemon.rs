@@ -24,9 +24,10 @@ use std::time::{Duration, Instant};
 
 use fanctl_core::config::{CHANNEL_COUNT, Config, PUMP_CHANNEL, PUMP_MIN_DUTY};
 use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::history::{self, HistoryBlock, Names, Sample};
 use fanctl_core::status::{EngineState, StatusBlock};
-use fanctl_engine::{ChannelCommand, Engine, Inputs, fill_status};
-use fanctl_hw::nct6687d::Snapshot;
+use fanctl_engine::{ChannelCommand, Engine, Inputs, TickOutput, fill_status};
+use fanctl_hw::nct6687d::{Snapshot, pwm_percent};
 
 /// How long the engine waits at start for the GPU temperature before it takes the fans anyway.
 pub const STARTUP_GPU_WAIT: Duration = Duration::from_secs(30);
@@ -105,6 +106,9 @@ pub struct Daemon<B: Board> {
     last_error: Option<(String, Instant)>,
     commands: [ChannelCommand; CHANNEL_COUNT],
     block: StatusBlock,
+    history_last: Option<u32>,
+    history_labels_dirty: bool,
+    history_custom_changed: bool,
     ticks: u64,
     log: fn(&str),
 }
@@ -133,6 +137,21 @@ fn header_name(channel: usize) -> &'static str {
         .unwrap_or("?")
 }
 
+fn history_sample(inputs: &Inputs, output: &TickOutput, snapshot: Option<&Snapshot>) -> Sample {
+    let mut sample = Sample::MISSING;
+    sample.set_sensor(0, inputs.cpu_package);
+    sample.set_sensor(1, inputs.gpu_core);
+    for (index, (_, value)) in (history::RAW_SENSORS..history::SENSORS).zip(&output.sensors) {
+        sample.set_sensor(index, *value);
+    }
+    if let Some(snapshot) = snapshot {
+        for (index, (&pwm, &rpm)) in snapshot.pwm.iter().zip(&snapshot.rpm).take(history::FANS).enumerate() {
+            sample.set_fan(index, pwm.map(|raw| pwm_percent(raw) as f32), rpm.map(f32::from));
+        }
+    }
+    sample
+}
+
 impl<B: Board> Daemon<B> {
     /// `config_error` is set when the file on disk was refused and `config` is the fallback.
     pub fn new(board: B, config: Config, config_mtime: u64, config_error: Option<String>, now: Instant, log: fn(&str)) -> Self {
@@ -154,6 +173,9 @@ impl<B: Board> Daemon<B> {
             last_error: None,
             commands: [ChannelCommand::default(); CHANNEL_COUNT],
             block,
+            history_last: None,
+            history_labels_dirty: false,
+            history_custom_changed: false,
             ticks: 0,
             log,
         }
@@ -177,6 +199,8 @@ impl<B: Board> Daemon<B> {
     pub fn apply_config(&mut self, load: ConfigLoad) {
         match load {
             Ok((config, mtime)) => {
+                self.history_custom_changed |= self.config.sensors != config.sensors;
+                self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
                 self.config = config;
                 self.config_mtime = mtime;
@@ -234,7 +258,7 @@ impl<B: Board> Daemon<B> {
     }
 
     /// One poll: Fan Control check, sensors, the engine, the writes, the status block.
-    pub fn tick(&mut self, now: Instant, unix_ms: u64) -> &StatusBlock {
+    pub fn tick(&mut self, now: Instant, unix_ms: u64, history: Option<&HistoryBlock>) -> &StatusBlock {
         self.ticks += 1;
 
         // Every tick: the sooner mdfan lets go, the smaller the window for a fight.
@@ -274,11 +298,31 @@ impl<B: Board> Daemon<B> {
                 (self.log)("controlling");
             }
         }
-        let output = self.engine.tick(now.duration_since(self.started).as_secs_f64(), &inputs);
+        let elapsed = now.duration_since(self.started);
+        let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
         fill_status(output, &inputs, &mut self.block);
         self.commands = output.channels;
 
         let snapshot = self.board.snapshot();
+        // Round to the nearest second to absorb ordinary WM_TIMER jitter. Faster polls share
+        // a bucket, and slower polls leave gaps. Neither path needs extra hardware reads.
+        let second = ((elapsed + Duration::from_millis(500)).as_secs()) as u32;
+        if let Some(history) = history
+            && self.history_last != Some(second)
+        {
+            let names = (self.history_last.is_none() || self.history_labels_dirty)
+                .then(|| Names::from_config(&self.config, (0..CHANNEL_COUNT).map(header_name)));
+            let names = if self.history_last.is_none() {
+                history.reset(self.block.pid, names.as_ref().unwrap());
+                None
+            } else {
+                names.as_ref()
+            };
+            history.push(second, history_sample(&inputs, output, snapshot.as_ref()), names, self.history_custom_changed);
+            self.history_last = Some(second);
+            self.history_labels_dirty = false;
+            self.history_custom_changed = false;
+        }
         if self.mode == Mode::Controlling {
             self.write_fans(now, snapshot.as_ref());
         }
@@ -567,7 +611,7 @@ mod tests {
         fn tick(&mut self) -> StatusBlock {
             self.secs += 1;
             let now = self.now();
-            *self.daemon.tick(now, 0)
+            *self.daemon.tick(now, 0, None)
         }
         fn ticks(&mut self, n: usize) {
             for _ in 0..n {
@@ -588,6 +632,40 @@ mod tests {
 
     /// The balanced config controls 0, 1, 2, 3, 5, 6; 4 and 7 stay with the BIOS.
     const CONTROLLED: [usize; 6] = [0, 1, 2, 3, 5, 6];
+
+    #[test]
+    fn history_uses_all_engine_sensors_and_fresh_fake_board_readings() {
+        let mut run = Run::new(warm());
+        let mut config = Config::balanced();
+        config.channels[0].name = "CPU fan".into();
+        while config.sensors.len() < history::SENSORS - history::RAW_SENSORS {
+            let mut sensor = config.sensors[0].clone();
+            sensor.name = format!("Average {}", config.sensors.len());
+            config.sensors.push(sensor);
+        }
+        run.daemon.apply_config(Ok((config, 1)));
+        let section = HistoryBlock::boxed();
+        let mut copy = history::History::default();
+        let pid = run.daemon.tick(run.t0, 0, Some(&section)).pid;
+        run.daemon.tick(run.t0 + Duration::from_millis(200), 200, Some(&section));
+        assert!(section.read(pid, &mut copy));
+        assert_eq!(copy.len(), 1);
+        assert_eq!(copy.names().unwrap().get(history::SENSORS), "CPU fan");
+        assert_eq!(copy.names().unwrap().get(history::SENSORS - 1), "Average 29");
+        assert_eq!(copy.value(history::SENSORS - 1, 0, false), 50.0);
+        assert!((copy.value(history::SENSORS, 0, false) - 8000.0 / 255.0).abs() < 0.001);
+
+        run.board().busy = true;
+        run.board().gpu = None;
+        run.daemon.tick(run.t0 + Duration::from_secs(2), 2000, Some(&section));
+        assert!(section.read(pid, &mut copy));
+        assert_eq!(copy.len(), 3);
+        assert!(copy.value(0, 1, false).is_nan()); // skipped second
+        assert!(copy.value(1, 0, false).is_nan()); // missing GPU
+        assert!(copy.value(history::SENSORS, 0, false).is_nan()); // no fresh PWM
+        assert!(copy.value(history::SENSORS, 0, true).is_nan()); // no fresh tach
+        assert_eq!(copy.value(history::SENSORS, 2, true), 900.0);
+    }
 
     #[test]
     fn percent_and_pump_floor() {

@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::board::RealBoard;
 use crate::config_file::ConfigFile;
 use crate::daemon::{Daemon, Mode, Request};
-use crate::shm::Section;
+use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
 
@@ -36,6 +36,7 @@ const TICK_TIMER: usize = 1;
 thread_local! {
     static DAEMON: RefCell<Option<Daemon<RealBoard>>> = const { RefCell::new(None) };
     static SECTION: RefCell<Option<Section>> = const { RefCell::new(None) };
+    static HISTORY: RefCell<Option<HistorySection>> = const { RefCell::new(None) };
     static CONFIG_FILE: RefCell<Option<ConfigFile>> = const { RefCell::new(None) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
@@ -232,7 +233,9 @@ fn on_tick(hwnd: HWND) {
         if let Some(load) = config_load {
             daemon.apply_config(load);
         }
-        published = Some(*daemon.tick(now, unix_ms()));
+        published = HISTORY.with_borrow(|section| {
+            Some(*daemon.tick(now, unix_ms(), section.as_ref().map(HistorySection::block)))
+        });
         text = Some(daemon.tray_text());
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         interval_ms = daemon.poll_interval().as_millis().clamp(10, u128::from(u32::MAX)) as u32;
@@ -348,6 +351,10 @@ fn start(hwnd: HWND) {
             FAILED.with_borrow_mut(|slot| *slot = Some(block));
         }
         Ok(board) => {
+            match HistorySection::create() {
+                Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
+                Err(error) => log::write(&error),
+            }
             let mut config_file = ConfigFile::new();
             let (config, mtime, error) = config_file.initial();
             if let Some(error) = &error {

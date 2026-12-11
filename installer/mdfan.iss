@@ -8,6 +8,9 @@
 #define AppName "mdfan"
 #define AppPublisher "Kaan88"
 #define AppUrl "https://github.com/Kaan88/mdfan"
+; The only accepted destination, used by DefaultDirName and by every Setup and Uninstall check.
+; Pascal strings in [Code] are literal: one backslash is one path separator.
+#define InstallDir "{autopf}\mdfan"
 ; Where the PawnIO installer records itself (64-bit registry view); the engine reads the same
 ; key (crates/fanctl-hw/src/pawnio.rs).
 #define PawnIoKey "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"
@@ -36,7 +39,7 @@ AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}
 ; Program Files: the engine runs elevated from here, so this must be a folder only
 ; administrators can change.
-DefaultDirName={autopf}\{#AppName}
+DefaultDirName={#InstallDir}
 DisableDirPage=yes
 UsePreviousAppDir=no
 DisableProgramGroupPage=yes
@@ -162,23 +165,38 @@ begin
   end;
 end;
 
+// The fixed Program Files destination. Both Setup and Uninstall compare {app} with this.
+function InstallDirMatches(): Boolean;
+begin
+  Result := CompareText(ExpandConstant('{app}'), ExpandConstant('{#InstallDir}')) = 0;
+end;
+
+// Setup runs in 64-bit mode, so {sys} is the native System32 and its PowerShell is 64-bit.
 function TrustedInstallTree(): Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := (CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\\mdfan')) = 0)
-    and Exec(ExpandConstant('{sysnative}\\WindowsPowerShell\\v1.0\\powershell.exe'),
-             '-NoProfile -NonInteractive -EncodedCommand {#InstallCheck}', ExpandConstant('{sysnative}'),
+  Result := InstallDirMatches()
+    and Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+             '-NoProfile -NonInteractive -EncodedCommand {#InstallCheck}', ExpandConstant('{sys}'),
              SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+// A running engine records the headers it controls, so check this only after it stopped.
+function PendingHandBack(): Boolean;
+var
+  Pending: Cardinal;
+begin
+  Result := RegValueExists(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders') and
+    ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  Pending: Cardinal;
 begin
   Result := '';
-  if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\mdfan')) <> 0 then begin
+  if not InstallDirMatches() then begin
     Result := 'mdfan requires the Program Files\mdfan installation folder.';
     Exit;
   end;
@@ -199,22 +217,35 @@ begin
     Result := 'Setup could not stop the running mdfan engine, so it cannot replace the engine''s '
               + 'files. Exit mdfan-engine from its tray icon (or restart the computer), then run '
               + 'this setup again.';
-  if RegValueExists(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders') and
-     ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0)) then
+  if PendingHandBack() then
     Result := 'Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.';
   if Result <> '' then EndMaintenance();
 end;
 
+// Runs before Uninstall asks for confirmation, so it only reads: nothing is stopped or removed
+// here, and cancelling the confirmation leaves the engine and its logon task in place.
 function InitializeUninstall(): Boolean;
+begin
+  Result := TrustedInstallTree();
+  if not Result then
+    SuppressibleMsgBox('Uninstall stopped before changing anything: Setup could not verify that '
+      + 'only administrators can change the installation files.', mbError, MB_OK, IDOK);
+end;
+
+// After confirmation and before any file is deleted: stop the engine (it hands the fans back),
+// verify the durable hand-back record and remove the logon task. Abort here ends Uninstall
+// with every file, including the recovery tool, still in place.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
 begin
-  Result := TrustedInstallTree() and BeginMaintenance() and Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
-                 ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-  if not Result then begin
+  if CurUninstallStep <> usUninstall then Exit;
+  if not (BeginMaintenance() and Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
+                 ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then begin
     EndMaintenance();
     SuppressibleMsgBox('Uninstall stopped. The engine could not confirm hand-back and task removal. '
       + 'The recovery tools remain installed. See the engine log.', mbError, MB_OK, IDOK);
+    Abort;
   end;
 end;
 

@@ -194,4 +194,39 @@ mod tests {
         assert!(xml.contains("<Command>\"C:\\Tools\\mdfan &amp; co\\mdfan-engine.exe\"</Command>"));
         assert_eq!(xml.matches("<UserId>PC\\kaan</UserId>").count(), 2);
     }
+
+    /// The text of one Pascal routine in the installer's [Code] section.
+    fn routine<'a>(code: &'a str, header: &str) -> &'a str {
+        let start = code.find(header).unwrap_or_else(|| panic!("{header} is missing"));
+        let body = &code[start..];
+        &body[..body.find("\nend;").expect("routine end") + 5]
+    }
+
+    #[test]
+    fn setup_and_uninstall_accept_the_default_destination_and_change_nothing_before_confirmation() {
+        let script = include_str!("../../../installer/mdfan.iss");
+        let code = &script[script.find("[Code]").unwrap()..];
+        // Pascal strings are literal: a doubled backslash never matches a Windows path.
+        assert!(!code.contains(r"\\"), "doubled backslash in a [Code] path");
+        // One definition of the destination, used by DefaultDirName and by the check.
+        assert_eq!(script.matches(r"{autopf}\mdfan").count(), 1);
+        assert!(script.contains(r#"#define InstallDir "{autopf}\mdfan""#));
+        assert!(script.contains("DefaultDirName={#InstallDir}"));
+        let matches = routine(code, "function InstallDirMatches");
+        assert!(matches.contains("CompareText(ExpandConstant('{app}'), ExpandConstant('{#InstallDir}')) = 0"));
+        assert!(routine(code, "function TrustedInstallTree").contains("InstallDirMatches()"));
+        assert!(routine(code, "function PrepareToInstall").contains("not InstallDirMatches()"));
+        // 64-bit Setup: native PowerShell and working folder from {sys}.
+        assert!(!code.contains("{sysnative}"));
+        assert!(code.contains(r"ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')"));
+        // Uninstall calls InitializeUninstall before its confirmation: read-only checks there.
+        let initialize = routine(code, "function InitializeUninstall");
+        assert!(initialize.contains("TrustedInstallTree()"));
+        assert!(!initialize.contains("Exec(") && !initialize.contains("BeginMaintenance"));
+        // After confirmation, before files are removed; a failure aborts with every file kept.
+        let uninstall = routine(code, "procedure CurUninstallStepChanged");
+        assert!(uninstall.contains("CurUninstallStep <> usUninstall"));
+        assert!(uninstall.contains("'uninstall --quiet'") && uninstall.contains("BeginMaintenance()"));
+        assert!(uninstall.contains("Abort;"));
+    }
 }

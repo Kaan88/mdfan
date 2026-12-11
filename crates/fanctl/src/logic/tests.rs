@@ -1622,9 +1622,10 @@ fn the_board_has_eight_headers_and_the_pages_their_names() {
     assert_eq!(header(8), "Channel");
     assert_eq!(spare_name(3), "Channel 3");
     let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
-    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans"]);
+    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans", "Settings"]);
     assert_eq!(Page::Fans.index(), 3);
     assert!(!Page::Overview.edits());
+    assert!(!Page::Settings.edits());
     assert!(Page::Curves.edits() && Page::Sensors.edits() && Page::Fans.edits());
     assert!(BOARD.contains("Z790"));
 }

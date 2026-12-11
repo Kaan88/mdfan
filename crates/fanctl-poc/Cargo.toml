@@ -9,3 +9,6 @@ license.workspace = true
 fanctl-hw = { path = "../fanctl-hw" }
 crossterm = "0.29"
 windows-sys.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

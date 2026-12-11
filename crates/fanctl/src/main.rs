@@ -10,9 +10,12 @@ mod app;
 mod demo;
 mod engine;
 mod logic;
+mod relaunch;
 #[cfg(test)]
 mod shots;
 mod shm;
+mod update;
+mod window_settings;
 
 use fanctl_core::config::{Config, config_path};
 use mdshared_ui::host;
@@ -83,6 +86,13 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--relaunch-unelevated")) {
+        if let Err(err) = relaunch::window() {
+            eprintln!("mdfan: could not reopen the window through Explorer. {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = parse_args();
     let loaded = load();
     let config = Config {
@@ -100,7 +110,7 @@ fn main() {
         Box::new(ShmStatus::new())
     };
     let app = FanApp::new(config, loaded.fresh, loaded.error, source, args.seconds)
-        .with_place(mdshared_app::settings::default_settings_path("mdfan"));
+        .with_window_settings(window_settings::path(), args.demo);
 
     let title = if args.demo { "mdfan (demo)" } else { "mdfan" };
     if let Err(e) = host::run(host_config(title), app) {

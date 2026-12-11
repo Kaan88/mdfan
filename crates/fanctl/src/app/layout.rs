@@ -118,6 +118,7 @@ pub struct Layout {
     pub c_reading: [Rect; CHANNEL_COUNT],
     pub c_pump_chip: Option<Rect>,
     pub f_note: Rect,
+    pub(super) window_settings: super::settings::Areas,
     // The footer
     pub footer: Rect,
     pub footer_text: Rect,
@@ -142,6 +143,7 @@ impl Layout {
             Page::Curves => l.curves(p, app),
             Page::Sensors => l.sensors(p, app),
             Page::Fans => l.fans(p, app),
+            Page::Settings => l.window_settings = super::settings::Areas::new(p, &l, &app.settings),
         }
         if app.page.edits() {
             l.footer_of(p, app);
@@ -151,6 +153,7 @@ impl Layout {
 
     fn blank(w: f32, h: f32) -> Layout {
         Layout {
+            window_settings: super::settings::Areas::default(),
             w,
             content: Rect::default(),
             rail: Rect::default(),
@@ -598,6 +601,8 @@ impl Layout {
             T::ChanProfile(i) => self.c_profile[usize::from(i)],
             T::ChanMin(i) => self.c_min[usize::from(i)],
             T::Identify(i) => self.c_identify[usize::from(i)].unwrap_or_default(),
+            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            | T::Repository | T::LogsFolder | T::ConfigFolder => return self.window_settings.rect(t),
             T::Apply => self.apply,
             T::Revert => self.revert,
         })

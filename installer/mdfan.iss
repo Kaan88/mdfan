@@ -49,6 +49,9 @@ OutputBaseFilename=mdfan-setup-{#AppVersion}
 ; On upgrades Restart Manager closes a running mdfan.exe window; the engine is stopped earlier,
 ; in PrepareToInstall below.
 CloseApplications=yes
+; Cover the whole installation, including after the updating window has exited.
+SetupMutex=Global\mdfan-setup
+DisableStartupPrompt=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -68,7 +71,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{a
 
 [Run]
 ; The Finished-page checkbox, launching as the original (normally unelevated) user.
-Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent
+Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not IsUpdate
 
 [UninstallRun]
 ; Uninstallation's first step, so the engine is still on disk: it stops the engine, the fans go
@@ -95,6 +98,17 @@ begin
   Result := ExpandConstant('{localappdata}\mdfan\engine.log');
 end;
 
+function IsUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/UPDATE') = 0 then
+      Exit;
+  Result := False;
+end;
+
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
@@ -103,10 +117,10 @@ begin
   // mdfan cannot reach the hardware without the PawnIO driver. HKLM64: the PawnIO installer is
   // 64-bit, so its uninstall entry lives in the 64-bit registry view.
   if not RegKeyExists(HKLM64, '{#PawnIoKey}') then begin
-    if MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
+    if not IsUpdate and (MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
               + 'Install PawnIO first, then run this setup again.' + #13#10 + #13#10
               + 'Open the PawnIO website (https://pawnio.eu) now?',
-              mbError, MB_YESNO) = IDYES then
+              mbError, MB_YESNO) = IDYES) then
       ShellExec('open', 'https://pawnio.eu', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
     Result := False;
   end;
@@ -136,11 +150,22 @@ begin
     // Register the "mdfan engine" logon task and start the engine: hidden and waited, no
     // prompts (Setup is elevated already). --quiet reports through the exit code.
     if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,
-                ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-      MsgBox('mdfan was installed, but the engine could not be set up to start at logon, so the '
+                ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then begin
+      Log('Failed to start the updated engine. See ' + EngineLog);
+      if not IsUpdate then
+        MsgBox('mdfan was installed, but the engine could not be set up to start at logon, so the '
              + 'fans are not under mdfan''s control yet. Run "' + EngineExe + ' install" in an '
              + 'administrator command prompt to try again. What went wrong is in the engine log: '
              + EngineLog,
              mbError, MB_OK);
+    end;
+  end;
+  if (CurStep = ssDone) and IsUpdate then begin
+    // ShellExecuteEx("runas") starts Setup elevated, so runasoriginaluser cannot recover
+    // the original token. The helper asks the interactive Explorer desktop to open mdfan.
+    if (not Exec(ExpandConstant('{app}\mdfan.exe'), '--relaunch-unelevated',
+                ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+       (ResultCode <> 0) then
+      Log('Could not reopen mdfan through Explorer.');
   end;
 end;

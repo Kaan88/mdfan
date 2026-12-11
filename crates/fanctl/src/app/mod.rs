@@ -1,4 +1,4 @@
-//! The window: four pages over one config, live values from the status source, and the
+//! The window: pages over the engine config and window preferences, live values from the status source, and the
 //! Apply/Revert footer, drawn the way `mockups/` shows it.
 //!
 //! **Who owns what.** The models are plain state: the edit state over the config, the widgets
@@ -21,6 +21,7 @@ mod icon;
 mod layout;
 mod overview;
 mod sensors;
+mod settings;
 mod ui;
 
 pub use layout::Layout;
@@ -32,6 +33,7 @@ use fanctl_core::config::{
     SOURCE_GPU_CORE, config_path, save_atomic,
 };
 use fanctl_core::status::StatusBlock;
+use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::controls::button::{self, Kind, Look as ButtonLook};
 use mdshared_ui::controls::chip::Chip;
 use mdshared_ui::controls::field::{self, FramedField};
@@ -50,18 +52,19 @@ use mdshared_ui::{chrome, glyph, platform, window};
 use crate::engine::{self, Command};
 use crate::logic::{self, BannerAction, EngineView, Histories, Overview, Page, Pending, Watch};
 use crate::shm::StatusSource;
+use crate::{update, window_settings};
 
-/// The pages, in the rail's order: (icon, label).
-pub const PAGES: [(&str, &str); 4] =
-    [(ui::GAUGE, "Overview"), (ui::CURVE, "Curves"), (glyph::CHIP, "Sensors"), (glyph::MIXER, "Fans")];
+/// The page icons, in the rail's order.
+const PAGE_ICONS: [&str; 5] = [ui::GAUGE, ui::CURVE, glyph::CHIP, glyph::MIXER, glyph::GEAR];
 
 /// How long the window shows a command as sent before it gives up waiting for the engine.
 const WAIT: Duration = Duration::from_secs(3);
 
-/// A message from the thread that starts the engine.
+/// Results from background work.
 #[derive(Debug)]
 pub enum Message {
     Started(Result<(), String>),
+    Update(update::Event),
 }
 
 /// A caption button of the title row (the toolkit's `WinButton` is not `Hash`).
@@ -127,6 +130,14 @@ pub enum T {
     ChanProfile(u8),
     ChanMin(u8),
     Identify(u8),
+    // Settings
+    Backdrop(Backdrop),
+    AutoUpdates,
+    CheckUpdates,
+    InstallUpdate,
+    Repository,
+    LogsFolder,
+    ConfigFolder,
     // The footer
     Apply,
     Revert,
@@ -254,6 +265,8 @@ impl T {
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::Identify(_) => Page::Fans,
+            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert => return None,
         })
     }
@@ -308,7 +321,7 @@ impl T {
 
     /// A target armed by a press on it and taken by the release, or by Enter or Space.
     fn is_button(self) -> bool {
-        matches!(
+        self.page() == Some(Page::Settings) || matches!(
             self,
             T::Caption(_)
                 | T::Pause
@@ -408,9 +421,7 @@ pub struct FanApp {
     blink: Option<Duration>,
     /// `--seconds N`: when the window closes itself (a smoke run).
     seconds: Option<u64>,
-    // The window's place between runs: the toolkit's saver over our settings file.
-    place_path: Option<std::path::PathBuf>,
-    place_value: Option<String>,
+    settings: settings::State,
     saver: mdshared_ui::window_state::Saver,
 }
 
@@ -494,29 +505,22 @@ impl FanApp {
             high_contrast: false,
             blink: platform::caret_blink_time(),
             seconds,
-            place_path: None,
-            place_value: None,
+            settings: settings::State::default(),
             saver: mdshared_ui::window_state::Saver::new(),
         };
         app.sync_all();
         app
     }
 
-    /// Keeps the window's place between runs, in our own settings file.
-    pub fn with_place(mut self, path: Option<std::path::PathBuf>) -> FanApp {
-        if let Some(path) = &path
-            && let Ok(Some(text)) = mdshared_app::settings::read(path)
-        {
-            for (key, value) in mdshared_app::settings::pairs(&text) {
-                if key == "place" {
-                    // The saved place is the saver's baseline: an unchanged place is captured
-                    // again as nothing, so it is not rewritten on every run.
-                    self.place_value = Some(value.to_string());
-                    self.saver = mdshared_ui::window_state::Saver::new().with_saved(value);
-                }
+    pub fn with_window_settings(mut self, path: Option<std::path::PathBuf>, demo: bool) -> FanApp {
+        if let Some(path) = &path {
+            self.settings.prefs = window_settings::Preferences::load(path);
+            if let Some(place) = &self.settings.prefs.place {
+                self.saver = mdshared_ui::window_state::Saver::new().with_saved(place);
             }
         }
-        self.place_path = path;
+        self.settings.path = path;
+        self.settings.demo = demo;
         self
     }
 
@@ -541,12 +545,15 @@ impl FanApp {
     /// lost from sight on another page.
     fn sync_rail(&mut self) {
         let focused = self.rail.focused();
-        let items = PAGES
-            .iter()
-            .enumerate()
-            .map(|(i, (icon, label))| {
-                let mut item = rail::Item::new(i as u32, icon, *label);
-                if let Some(count) = self.pending.count_on(Page::ALL[i]) {
+        let items = Page::ALL
+            .into_iter()
+            .zip(PAGE_ICONS)
+            .map(|(page, icon)| {
+                let mut item = rail::Item::new(page.index() as u32, icon, page.label());
+                if page == Page::Settings {
+                    item = item.at_foot();
+                }
+                if let Some(count) = self.pending.count_on(page) {
                     item = item.badge(rail::Badge::accent(u64::from(count)));
                 }
                 item
@@ -1369,7 +1376,7 @@ impl FanApp {
                     && self.status.as_ref().is_none_or(|s| s.channels[usize::from(i)].identify == 0)
             }
             T::Apply | T::Revert => !self.pending.is_empty(),
-            _ => true,
+            _ => self.settings_enabled(t),
         }
     }
 
@@ -1793,6 +1800,7 @@ impl FanApp {
                     }
                 }
             }
+            Page::Settings => return settings::TARGETS.into_iter().find_map(check),
         }
         None
     }
@@ -1894,6 +1902,7 @@ impl FanApp {
                 self.do_revert();
                 cx.request_redraw_all();
             }
+            t if t.page() == Some(Page::Settings) => self.activate_setting(cx, t),
             _ => {}
         }
     }
@@ -1907,6 +1916,9 @@ impl FanApp {
     /// Polls the status, updates the histories and the last-good watches, and asks for the
     /// redraw of only what changed on the page shown.
     fn on_tick(&mut self, cx: &mut Cx<'_, Message>, layout: Option<&Layout>) {
+        if self.page == Page::Settings && self.refresh_hub() {
+            cx.request_redraw_all();
+        }
         let now = cx.now();
         let now_ms = logic::unix_now_ms();
         let old_status = self.status;
@@ -1991,7 +2003,7 @@ impl FanApp {
                     }
                 }
             }
-            Page::Overview => {}
+            Page::Overview | Page::Settings => {}
         }
         // The quiet footer line names the engine's state.
         if self.pending.is_empty() && old_overview.badge != self.overview.badge {
@@ -2051,7 +2063,15 @@ impl FanApp {
     /// Paints a whole frame (clipped by the painter to the frame's damage) from the models. No
     /// `Cx`: the screenshot test calls this on a bare painter; [`App::draw`] wraps it with the
     /// caret blink and the snap-layouts button.
-    pub fn draw_all(&mut self, p: &mut Painter, w: f32, h: f32, caret_on: bool, window_focused: bool) {
+    pub fn draw_all(
+        &mut self,
+        p: &mut Painter,
+        size: (f32, f32),
+        caret_on: bool,
+        window_focused: bool,
+        mut frost: impl FnMut(&mut Painter, Rect),
+    ) {
+        let (w, h) = size;
         let layout = Layout::compute(p, self, w, h);
         self.declare_focus(&layout);
 
@@ -2070,11 +2090,16 @@ impl FanApp {
                 );
             }
         }
+        // Mark the chrome before drawing the page or its popups. The host makes this a
+        // no-op whenever the Windows material is unavailable or the window loses focus.
+        frost(p, Rect::new(0.0, 0.0, w, logic::TITLE));
+        frost(p, Rect::new(0.0, logic::TITLE, logic::RAIL, h - logic::TITLE));
         match self.page {
             Page::Overview => overview::draw(self, p, &layout, window_focused),
             Page::Curves => curves::draw(self, p, &layout, caret_on, window_focused),
             Page::Sensors => sensors::draw(self, p, &layout, caret_on, window_focused),
             Page::Fans => fans::draw(self, p, &layout, caret_on, window_focused),
+            Page::Settings => settings::draw(self, p, &layout, window_focused),
         }
         if self.page.edits() {
             self.draw_footer(p, &layout, window_focused);
@@ -2143,6 +2168,7 @@ impl FanApp {
                     stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index)]);
                 }
             }
+            Page::Settings => stops.extend(settings::TARGETS),
         }
         if self.page.edits() {
             stops.extend([T::Revert, T::Apply]);
@@ -2273,25 +2299,19 @@ impl FanApp {
         }
     }
 
-    fn save_place(&mut self) {
-        let (Some(path), Some(value)) = (&self.place_path, self.saver.saved()) else {
-            return;
-        };
-        let mut writer = mdshared_app::settings::Writer::new("window");
-        writer.line("place", value);
-        let _ = mdshared_app::settings::write_atomic(path, &writer.finish());
+    fn save_place(&mut self, place: String) {
+        self.save_window_settings(|prefs| prefs.place = Some(place));
     }
 
     fn close_window(&mut self, cx: &mut Cx<'_, Message>) {
         if let Some(value) = self.saver.capture_now(cx.window()) {
-            self.place_value = Some(value);
-            self.save_place();
+            self.save_place(value);
         }
         cx.exit();
     }
 
     fn place_changed(&mut self, cx: &mut Cx<'_, Message>) -> Option<Instant> {
-        self.place_path.is_some().then(|| self.saver.changed(cx.now()))
+        self.settings.path.is_some().then(|| self.saver.changed(cx.now()))
     }
 }
 
@@ -2307,9 +2327,11 @@ impl App for FanApp {
         if self.high_contrast {
             self.pal = ui::palette(self.pal.dark, true);
         }
-        if let Some(saved) = &self.place_value {
+        self.apply_backdrop(cx);
+        if let Some(saved) = &self.settings.prefs.place {
             cx.restore_place(saved);
         }
+        self.check_updates_at_start(cx);
         // The first status now, so the first visible frame has values in it.
         let layout = self.layout.take();
         self.on_tick(cx, layout.as_ref());
@@ -2331,6 +2353,7 @@ impl App for FanApp {
                 self.rebuild_overview();
                 cx.request_redraw_all();
             }
+            Message::Update(event) => self.update_finished(cx, event),
         }
     }
 
@@ -2357,8 +2380,7 @@ impl App for FanApp {
             "close" => cx.exit(),
             "place" => {
                 if let Some(value) = self.saver.capture(cx.now(), cx.window()) {
-                    self.place_value = Some(value);
-                    self.save_place();
+                    self.save_place(value);
                 }
             }
             _ => self.field_timers(cx, name, layout.as_ref()),
@@ -2384,7 +2406,7 @@ impl App for FanApp {
                 None => caret_on = true,
             }
         }
-        self.draw_all(p, w, h, caret_on, cx.focused());
+        self.draw_all(p, (w, h), caret_on, cx.focused(), |p, r| cx.frost(p, r));
         // Windows 11's snap layouts over the maximize button, clear of the resize band.
         if !chrome::NATIVE_FRAME {
             let mut max = ui::caption_rects(w)[1];
@@ -2638,11 +2660,13 @@ impl FanApp {
             Event::Theme { dark } => {
                 self.pal = ui::palette(dark, self.high_contrast);
                 cx.set_dark(dark);
+                self.apply_backdrop(cx);
                 cx.request_redraw_all();
             }
             Event::Contrast(on) => {
                 self.high_contrast = on;
                 self.pal = ui::palette(self.pal.dark, on);
+                self.apply_backdrop(cx);
                 cx.request_redraw_all();
             }
             Event::Focus(focused) => {
@@ -2824,6 +2848,11 @@ mod tests {
                         assert!(l.f_card.bottom() <= l.f_note.y, "{w}x{h} fans card hits note");
                         assert!(l.f_card.bottom() <= l.footer_top, "{w}x{h} fans card hits footer");
                         assert!(l.c_min[7].bottom() <= l.f_card.bottom());
+                    }
+                    Page::Settings => {
+                        assert!(l.window_settings.about.bottom() <= h);
+                        assert!(l.window_settings.appearance.bottom() <= l.window_settings.updates.y);
+                        assert!(l.window_settings.updates.bottom() <= l.window_settings.about.y);
                     }
                 }
             }

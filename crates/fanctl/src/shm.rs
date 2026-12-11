@@ -34,6 +34,7 @@ pub trait StatusSource {
 
 /// The engine's shared memory, opened lazily.
 pub struct ShmStatus {
+    name: Vec<u16>,
     map: HANDLE,
     view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     /// The last consistent block, kept across a torn read so the UI does not flash
@@ -45,7 +46,12 @@ pub struct ShmStatus {
 
 impl ShmStatus {
     pub fn new() -> Self {
+        Self::with_name(SHM_NAME)
+    }
+
+    fn with_name(name: &str) -> Self {
         ShmStatus {
+            name: name.encode_utf16().chain([0]).collect(),
             map: std::ptr::null_mut(),
             view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS::default(),
             last_good: None,
@@ -57,11 +63,9 @@ impl ShmStatus {
     /// failed another way, which is retried on the same clock).
     fn open(&mut self) -> bool {
         self.last_open = Some(Instant::now());
-        let mut name: Vec<u16> = SHM_NAME.encode_utf16().collect();
-        name.push(0);
-        // SAFETY: `name` is a NUL-terminated UTF-16 string; a read-only file mapping needs no
+        // SAFETY: the name is NUL-terminated UTF-16; a read-only file mapping needs no
         // security descriptor. The handle and view are kept in `self` and released in `Drop`.
-        let map = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+        let map = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.name.as_ptr()) };
         if map.is_null() {
             return false;
         }
@@ -142,7 +146,7 @@ mod tests {
     /// polling stays `None` without crashing. (Nothing creates the section in the test.)
     #[test]
     fn a_missing_engine_polls_none_and_paces_its_retries() {
-        let mut shm = ShmStatus::new();
+        let mut shm = ShmStatus::with_name(&format!(r"Local\mdfan-missing-engine-test-{}", std::process::id()));
         assert!(shm.poll().is_none());
         assert!(shm.last_open.is_some());
         // Inside the retry window: no second attempt.

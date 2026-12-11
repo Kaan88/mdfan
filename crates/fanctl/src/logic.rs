@@ -74,17 +74,18 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 
 // ---- the pages --------------------------------------------------------------------------------
 
-/// The four pages, in the rail's order.
+/// The pages, in the rail's order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
     Overview,
     Curves,
     Sensors,
     Fans,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans];
+    pub const ALL: [Page; 5] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans, Page::Settings];
 
     /// The page's place in the rail.
     pub const fn index(self) -> usize {
@@ -97,12 +98,13 @@ impl Page {
             Page::Curves => "Curves",
             Page::Sensors => "Sensors",
             Page::Fans => "Fans",
+            Page::Settings => "Settings",
         }
     }
 
     /// Whether the page edits the config, and so has the Apply/Revert footer.
     pub const fn edits(self) -> bool {
-        !matches!(self, Page::Overview)
+        matches!(self, Page::Curves | Page::Sensors | Page::Fans)
     }
 }
 

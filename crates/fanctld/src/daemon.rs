@@ -100,8 +100,11 @@ pub trait Board {
     fn gpu_temp(&mut self, now: Instant) -> Option<f32>;
     /// Every header's RPM, PWM and control mode; `None` when the bus was busy.
     fn snapshot(&mut self) -> Option<Snapshot>;
-    /// Under one bus lock, save into an empty restore slot, then issue the manual command.
-    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>) -> Result<(), String>;
+    /// Under one bus lock, save into an empty restore slot (or replace the slot when `resave`,
+    /// after the firmware took the header back), then issue the manual command. The slot changes
+    /// only once a fresh save succeeded, so a failure before that keeps the earlier save and
+    /// with it the hand-back that clears the durable record.
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), String>;
     /// Hand one header back to BIOS auto, using its saved state.
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
@@ -594,10 +597,8 @@ impl<B: Board> Daemon<B> {
                     self.yield_to_fan_control(now, running);
                     break;
                 }
-                if manual == Some(false) {
-                    self.saved[channel] = None;
-                }
-                match self.write(channel, raw) {
+                // The firmware has it again: take a fresh save, keeping the old one until then.
+                match self.write(channel, raw, manual == Some(false)) {
                     Ok(()) => {
                         self.stalls[channel].taken_at.get_or_insert(now);
                         self.recovered(channel);
@@ -646,8 +647,8 @@ impl<B: Board> Daemon<B> {
         std::mem::take(&mut self.alerts)
     }
 
-    fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
-        match self.board.write(channel, raw, &mut self.saved[channel]) {
+    fn write(&mut self, channel: usize, raw: u8, resave: bool) -> Result<(), String> {
+        match self.board.write(channel, raw, &mut self.saved[channel], resave) {
             Ok(()) => {
                 self.last_raw[channel] = Some(raw);
                 Ok(())
@@ -873,6 +874,8 @@ mod tests {
         /// Recorded headers whose release cannot be confirmed.
         reconcile_fails: u32,
         records_unreadable: bool,
+        /// A write fails before saving anything (a bus lock timeout).
+        write_busy: bool,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -905,8 +908,11 @@ mod tests {
                 error: None,
             })
         }
-        fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>) -> Result<(), String> {
-            if saved.is_none() {
+        fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), String> {
+            if self.write_busy {
+                return Err("the bus is busy".into());
+            }
+            if saved.is_none() || resave {
                 self.recorded |= 1 << channel;
                 self.ops.push(Op::Take(channel));
                 *saved = Some(self.firmware_command.unwrap_or(128 + channel as u8));
@@ -1804,5 +1810,23 @@ mod tests {
         daemon.apply_config(Ok((Config::example(), 1)));
         daemon.tick(t0 + Duration::from_secs(1), 0, None);
         assert!(daemon.board.ops.is_empty());
+    }
+
+    #[test]
+    fn a_failed_retake_after_a_firmware_takeover_keeps_the_save_and_its_hand_back() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.ops();
+        // The firmware takes CPU_FAN back; the retake then fails before a fresh save.
+        run.board().manual &= !1;
+        run.board().write_busy = true;
+        run.board().fail_restores = true;
+        run.tick();
+        assert!(run.daemon.is_taken(0), "the earlier save is kept");
+        assert_eq!(run.board().recorded & 1, 1);
+        run.board().fail_restores = false;
+        assert_eq!(run.daemon.release_all(run.now()), 0);
+        assert!(run.ops().contains(&Op::Restore(0, 128)));
+        assert_eq!(run.board().recorded, 0, "every durable record cleared by a verified hand-back");
     }
 }

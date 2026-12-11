@@ -76,9 +76,9 @@ impl Board for RealBoard {
         Some(snapshot)
     }
 
-    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>) -> Result<(), String> {
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), String> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        if saved.is_none() {
+        if saved.is_none() || resave {
             let original = self.chip.save(channel)?;
             fanctl_core::ownership::mark_header(channel, true).map_err(|e| format!("arming recovery: {e}"))?;
             *saved = Some(original);

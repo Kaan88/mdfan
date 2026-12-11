@@ -107,9 +107,15 @@ impl Wizard {
             HeaderRole::Pump => "Pump",
             HeaderRole::System => CASE,
         };
-        let find = |name: &str| self.draft.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(name));
+        // Profile references are case-sensitive: an existing assignment matches exactly. Only
+        // the role suggestion for an unassigned header ignores case.
+        let exact = |name: &str| self.draft.profiles.iter().position(|p| p.name == name);
+        let suggested = |name: &str| self.draft.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(name));
         let existing = logic::channel_of(&self.draft, self.index).and_then(|c| c.profile.as_deref());
-        let default = existing.and_then(find).or_else(|| find(role)).map_or(0, |i| i + 1);
+        let default = match existing {
+            Some(name) => exact(name),
+            None => suggested(role),
+        }.map_or(0, |i| i + 1);
         let mut options = vec![(0, "BIOS control".into())];
         options.extend(self.draft.profiles.iter().enumerate().map(|(i, p)| (i + 1, p.name.clone())));
         if self.offers_case() {
@@ -223,6 +229,25 @@ mod tests {
         assert!(wizard.draft.validate_for_board(Some(board)).is_ok());
         assert_ne!(wizard.draft, saved);
         assert_eq!(saved.channels[2].profile, None);
+    }
+
+    #[test]
+    fn an_existing_assignment_is_offered_by_its_exact_case_sensitive_name() {
+        let board = MSI_MPG_Z790_CARBON_WIFI;
+        let mut config = Config::example();
+        let mut upper = config.profiles[2].clone();
+        upper.name = "Quiet".into();
+        let mut lower = config.profiles[2].clone();
+        lower.name = "quiet".into();
+        lower.speed_profile[0].1 = 15;
+        config.profiles.insert(0, upper);
+        config.profiles.insert(1, lower);
+        config.channels[0].profile = Some("quiet".into());
+        let mut wizard = Wizard::new(board.headers, config);
+        complete_test(&mut wizard, 500, 1100);
+        wizard.yes();
+        let (options, default) = wizard.profiles();
+        assert_eq!(options[default].1, "quiet");
     }
 
     #[test]

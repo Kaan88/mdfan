@@ -392,7 +392,7 @@ pub fn run() -> ExitCode {
         win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
         return ExitCode::FAILURE;
     }
-    let _writer = match fanctl_core::ownership::acquire() {
+    let _writer = match fanctl_core::ownership::acquire_writer() {
         Ok(lease) => lease,
         Err(error) => { log::write(&error.to_string()); return ExitCode::FAILURE; }
     };

@@ -5,12 +5,31 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 use windows_sys::w;
 
 /// The handle's lifetime is the lease. Opening an existing object never grants ownership.
 pub fn acquire() -> io::Result<OwnedHandle> {
     acquire_named(w!("Global\\mdfan-hardware-writer"))
+}
+
+/// A new writer checks the maintenance barrier after taking its lease. Setup holds the
+/// barrier from before requesting hand-back until every program file is in place.
+pub fn acquire_writer() -> io::Result<OwnedHandle> {
+    let lease = acquire()?;
+    check_maintenance(w!("Global\\mdfan-file-maintenance"))?;
+    Ok(lease)
+}
+
+fn check_maintenance(name: *const u16) -> io::Result<()> {
+    let handle = unsafe { OpenMutexW(0x0010_0000, 0, name) }; // SYNCHRONIZE
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(()); }
+        return Err(error);
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    Err(io::Error::other("mdfan installation or removal is in progress"))
 }
 
 fn acquire_named(name: *const u16) -> io::Result<OwnedHandle> {
@@ -58,6 +77,15 @@ pub fn mark_header(index: usize, pending_restore: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maintenance_blocks_new_writers_until_files_are_in_place() {
+        let name: Vec<u16> = format!("Local\\mdfan-test-gate-{}\0", std::process::id()).encode_utf16().collect();
+        let gate = acquire_named(name.as_ptr()).unwrap();
+        assert!(check_maintenance(name.as_ptr()).is_err());
+        drop(gate);
+        check_maintenance(name.as_ptr()).unwrap();
+    }
+
     #[test]
     fn another_writer_cannot_enter_until_the_lease_drops() {
         let name: Vec<u16> = format!("Local\\mdfan-test-{}\0", std::process::id()).encode_utf16().collect();

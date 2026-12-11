@@ -87,6 +87,31 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nm
 [Code]
 var
   StartupFailed: Boolean;
+  Maintenance: THandle;
+
+function CreateMaintenanceMutex(Attributes: THandle; InitialOwner: Integer; Name: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function CloseMaintenanceMutex(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function BeginMaintenance(): Boolean;
+begin
+  Maintenance := CreateMaintenanceMutex(0, 0, 'Global\mdfan-file-maintenance');
+  Result := Maintenance <> 0;
+  if Result and (DLLGetLastError = 183) then begin
+    CloseMaintenanceMutex(Maintenance);
+    Maintenance := 0;
+    Result := False;
+  end;
+end;
+
+procedure EndMaintenance();
+begin
+  if Maintenance <> 0 then begin
+    CloseMaintenanceMutex(Maintenance);
+    Maintenance := 0;
+  end;
+end;
 
 function GetCustomSetupExitCode(): Integer;
 begin
@@ -137,6 +162,16 @@ begin
   end;
 end;
 
+function TrustedInstallTree(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := (CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\\mdfan')) = 0)
+    and Exec(ExpandConstant('{sysnative}\\WindowsPowerShell\\v1.0\\powershell.exe'),
+             '-NoProfile -NonInteractive -EncodedCommand {#InstallCheck}', ExpandConstant('{sysnative}'),
+             SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -147,10 +182,12 @@ begin
     Result := 'mdfan requires the Program Files\mdfan installation folder.';
     Exit;
   end;
-  if (not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
-               '-NoProfile -NonInteractive -EncodedCommand {#InstallCheck}', ExpandConstant('{sysnative}'),
-               SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then begin
+  if not TrustedInstallTree() then begin
     Result := 'Setup could not verify that only administrators can change the installation files.';
+    Exit;
+  end;
+  if not BeginMaintenance() then begin
+    Result := 'Another maintenance operation is already active.';
     Exit;
   end;
   // An upgrade: stop the old engine (it hands the fans back to the BIOS and exits) before its
@@ -165,17 +202,20 @@ begin
   if RegValueExists(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders') and
      ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0)) then
     Result := 'Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.';
+  if Result <> '' then EndMaintenance();
 end;
 
 function InitializeUninstall(): Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
+  Result := TrustedInstallTree() and BeginMaintenance() and Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-  if not Result then
+  if not Result then begin
+    EndMaintenance();
     SuppressibleMsgBox('Uninstall stopped. The engine could not confirm hand-back and task removal. '
       + 'The recovery tools remain installed. See the engine log.', mbError, MB_OK, IDOK);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -183,6 +223,7 @@ var
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
+    EndMaintenance(); // All program files are now in place.
     // Register the "mdfan engine" logon task and start the engine: hidden and waited, no
     // prompts (Setup is elevated already). --quiet reports through the exit code.
     if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,

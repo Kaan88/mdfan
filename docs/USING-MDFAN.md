@@ -57,7 +57,7 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 ## Engine, tray and recovery
 
-Only one writer can take the headers across all Windows sessions. The diagnostic write and recovery commands share that machine-wide lease. Stop requests reach the engine across sessions. Before writing a header, the engine records its index under the machine registry key `SOFTWARE\mdfan`. Verified automatic-mode readback clears that header. An outstanding index blocks maintenance even if the engine was killed. The recovery command prints each header’s result.
+Only one writer can take the headers across all Windows sessions. The diagnostic write and recovery commands share that machine-wide lease. Stop requests reach the engine across sessions. Setup and uninstall verify the installation tree and block new writers while replacing or removing program files. Before writing a header, the engine records its index under the machine registry key `SOFTWARE\mdfan`. Verified automatic-mode readback clears that header. An outstanding index blocks maintenance even if the engine was killed. The recovery command prints each header’s result.
 
 The **mdfan engine** scheduled task starts `mdfan-engine.exe` elevated at the installing user’s interactive logon. The task allows battery operation and has no execution time limit. The window’s **Start the engine** runs this task. The tray can open the window, switch configurations, pause, resume or exit. Opening the window again normally raises the existing one. Demo and live windows have separate single-instance mutexes.
 

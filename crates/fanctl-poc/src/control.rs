@@ -311,7 +311,7 @@ impl Drop for RestoreGuard<'_> {
 
 /// `fanctl-poc set <idx> <percent> [--for <seconds>]`.
 pub fn run_set(chip: &dyn Chip, isa_mutex: &IsaBusMutex, board: &BoardDescription, request: SetRequest) -> Result<ExitCode, String> {
-    let _writer = fanctl_core::ownership::acquire().map_err(|e| e.to_string())?;
+    let _writer = fanctl_core::ownership::acquire_writer().map_err(|e| e.to_string())?;
     let header = board.headers[request.index].name;
 
     // Arm the restore before switching to manual mode.
@@ -379,7 +379,7 @@ pub fn run_release(
     board: &BoardDescription,
     selection: ChannelSelection,
 ) -> Result<ExitCode, String> {
-    let _writer = fanctl_core::ownership::acquire().map_err(|e| e.to_string())?;
+    let _writer = fanctl_core::ownership::acquire_writer().map_err(|e| e.to_string())?;
     let channels: Vec<usize> = match selection {
         ChannelSelection::All => (0..board.headers.len()).collect(),
         ChannelSelection::One(index) => vec![index],

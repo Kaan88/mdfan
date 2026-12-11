@@ -52,6 +52,7 @@ thread_local! {
     static QUIT_REASON: Cell<&'static str> = const { Cell::new("exit from the tray") };
 }
 
+static CONTROL_FAILED: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// The taskbar restarted while the tray was in use: the next tick adds the icon again.
 static TRAY_RECREATE: AtomicBool = AtomicBool::new(false);
@@ -225,8 +226,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         MSG_IDENTIFY => {
             request(Request::Identify(wparam));
             if TIMER_MS.get() > IDENTIFY_POLL_MS {
-                TIMER_MS.set(IDENTIFY_POLL_MS);
-                win::set_timer(hwnd, TICK_TIMER, IDENTIFY_POLL_MS);
+                arm_tick_timer(hwnd, IDENTIFY_POLL_MS);
             }
         }
         MSG_PAUSE => request(Request::Pause),
@@ -335,9 +335,9 @@ fn on_tick(hwnd: HWND) {
     if let Some(block) = published {
         publish(&block);
     }
-    if TIMER_MS.get() != interval_ms {
-        TIMER_MS.set(interval_ms);
-        win::set_timer(hwnd, TICK_TIMER, interval_ms);
+    if !arm_tick_timer(hwnd, interval_ms) {
+        IN_TICK.set(false);
+        return;
     }
     // Last: the shell calls may dispatch sent messages to the window procedure.
     if TRAY_RECREATE.swap(false, Ordering::SeqCst) {
@@ -424,10 +424,48 @@ pub fn run() -> ExitCode {
         tray.remove();
     }
     win::destroy_window(hwnd);
-    if outcome.is_err() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if outcome.is_err() || CONTROL_FAILED.load(Ordering::SeqCst) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
-/// Opens the hardware and the config, then ticks once, which also arms the timer.
+fn checked_interval(cached: &Cell<u32>, ms: u32, arm: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    if cached.get() != ms {
+        arm()?;
+        cached.set(ms);
+    }
+    Ok(())
+}
+
+fn timer_failed(error: std::io::Error) {
+    let reason = "the control timer could not be armed";
+    log::write(&format!("{reason}: {error}"));
+    CONTROL_FAILED.store(true, Ordering::SeqCst);
+    shutdown(reason);
+    quit(reason);
+}
+
+fn arm_tick_timer(hwnd: HWND, ms: u32) -> bool {
+    match TIMER_MS.with(|cache| checked_interval(cache, ms, || win::set_timer(hwnd, TICK_TIMER, ms))) {
+        Ok(()) => true,
+        Err(error) => { timer_failed(error); false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_failed_timer_arm_preserves_the_last_verified_interval_and_retries() {
+        for initial in [0, 5000] {
+            let cache = Cell::new(initial);
+            assert!(checked_interval(&cache, 500, || Err(std::io::Error::other("no timer"))).is_err());
+            assert_eq!(cache.get(), initial);
+            checked_interval(&cache, 500, || Ok(())).unwrap();
+            assert_eq!(cache.get(), 500);
+        }
+    }
+}
+
+/// Arm both recurring timers before allowing the first control transaction.
 fn start(hwnd: HWND) {
     let identity = BoardIdentity::read();
     let mut config_file = ConfigFile::new(identity.description);
@@ -436,7 +474,13 @@ fn start(hwnd: HWND) {
         log::write(&format!("config refused at start, using the built-in default: {error}"));
     }
     CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
-    win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS);
+    if let Err(error) = win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS) {
+        timer_failed(error);
+        return;
+    }
+    if !arm_tick_timer(hwnd, config.poll_interval_ms) {
+        return;
+    }
     match identity.supported().and_then(RealBoard::open) {
         Err(error) => {
             log::write(&format!("hardware: {error}"));

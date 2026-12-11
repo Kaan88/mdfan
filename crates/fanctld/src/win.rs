@@ -289,11 +289,12 @@ pub fn post(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
 
 /// (Re)arms the window's timer: `WM_TIMER` every `ms`. Timers are dispatched inside modal loops
 /// too (the tray menu, a message box), so the engine keeps ticking while one is open.
-pub fn set_timer(hwnd: HWND, id: usize, ms: u32) {
+pub fn set_timer(hwnd: HWND, id: usize, ms: u32) -> std::io::Result<()> {
     // SAFETY: our own window; no timer procedure, so WM_TIMER goes to the window procedure.
     if unsafe { SetTimer(hwnd, id, ms.max(10), None) } == 0 {
-        crate::log::write(&format!("the tick timer could not be set: {}", std::io::Error::last_os_error()));
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 pub fn kill_timer(hwnd: HWND, id: usize) {

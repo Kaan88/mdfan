@@ -47,6 +47,10 @@ fn open_with_stamp(path: &std::path::Path) -> io::Result<(File, FileStamp)> {
     Ok((file, stamp))
 }
 
+fn still_current(path: &std::path::Path, expected: FileStamp) -> bool {
+    open_with_stamp(path).is_ok_and(|(_, stamp)| stamp == expected)
+}
+
 pub struct ConfigFile {
     store: Result<Configurations, String>,
     board: Option<&'static BoardDescription>,
@@ -174,7 +178,13 @@ impl ConfigFile {
         }
         #[cfg(test)]
         { self.content_reads += 1; }
-        match read_config(file, self.board) {
+        let candidate = read_config(file, self.board);
+        // Recheck both names after parsing. Atomic replacements leave the earlier handles valid.
+        if !still_current(&store.selector(), selector_stamp) || !still_current(&store.path(name), stamp) {
+            self.seen = None;
+            return None; // retry the latest pair on the next poll
+        }
+        match candidate {
             Ok(config) => {
                 self.seen = Some((name.clone(), stamp));
                 self.accepted = Some(name.clone());
@@ -280,6 +290,19 @@ pub(crate) mod tests {
         set_modified(&path, modified);
         assert!(matches!(file.poll(), Some(Ok(_))));
         assert_eq!(file.accepted, Some(broken));
+    }
+
+    #[test]
+    fn a_replacement_during_validation_invalidates_the_candidate() {
+        let dir = TempStore::new("changed-during-parse");
+        let path = dir.0.join("selected");
+        std::fs::write(&path, "one").unwrap();
+        let (_held, before) = open_with_stamp(&path).unwrap();
+        assert!(still_current(&path, before));
+        let replacement = dir.0.join("new");
+        std::fs::write(&replacement, "two").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(!still_current(&path, before));
     }
 
     #[test]

@@ -115,10 +115,10 @@ impl Configurations {
         if !self.selector().try_exists()? {
             let name = Name::default();
             let path = self.path(&name);
+            if self.list()?.iter().any(|existing| existing != &name) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "active.txt is missing from an existing configuration store"));
+            }
             if !path.try_exists()? {
-                if !self.list()?.is_empty() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "active.txt is missing from an existing configuration store"));
-                }
                 let bytes = match File::open(self.root.join("config.toml")).and_then(|file| read_bounded(file, MAX_CONFIG_BYTES)) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => default.to_toml().into_bytes(),
@@ -342,6 +342,22 @@ mod tests {
     fn bounded_reads_check_the_actual_stream_length() {
         assert_eq!(read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
         assert_eq!(read_bounded(&b"12345"[..], 4).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn missing_selector_with_multiple_profiles_never_guesses_default() {
+        let test = TestStore::new();
+        let store = &test.0;
+        store.initialize(&Config::generic()).unwrap();
+        let custom = Name::parse("BIOS only").unwrap();
+        let mut config = Config::generic();
+        config.channels.clear();
+        store.create(&custom, &config).unwrap();
+        store.select(&custom, None).unwrap();
+        fs::remove_file(store.selector()).unwrap();
+        assert!(store.initialize(&Config::generic()).is_err());
+        assert!(!store.selector().exists());
+        assert_eq!(store.select(&custom, None).unwrap(), config);
     }
 
     #[test]

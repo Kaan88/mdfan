@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
@@ -172,7 +172,7 @@ pub fn is_fan_control_running() -> bool {
             dwFlags: 0,
             szExeFile: [0; 260],
         };
-        let mut running = false;
+        let mut running = true; // failure to start or finish enumeration refuses the command
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
                 let len = entry
@@ -186,6 +186,7 @@ pub fn is_fan_control_running() -> bool {
                     break;
                 }
                 if Process32NextW(snapshot, &mut entry) == 0 {
+                    running = GetLastError() != ERROR_NO_MORE_FILES;
                     break;
                 }
             }

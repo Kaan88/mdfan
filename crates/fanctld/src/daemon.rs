@@ -110,7 +110,7 @@ pub trait Board {
     /// Hand one header back to BIOS auto, using its saved state.
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
-    fn fan_control_running(&mut self) -> bool;
+    fn fan_control_running(&mut self) -> Option<bool>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,7 @@ pub enum Pause {
     User,
     /// Fan Control is running; control resumes by itself when it exits.
     FanControl,
+    ScanFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,9 +327,9 @@ impl<B: Board> Daemon<B> {
             }
             Request::Resume => {
                 if let Mode::Paused(_) = self.mode {
-                    if self.board.fan_control_running() {
-                        self.mode = Mode::Paused(Pause::FanControl);
-                        (self.log)("resume asked, but Fan Control is running: waiting for it to exit");
+                    let running = self.board.fan_control_running();
+                    if running != Some(false) {
+                        self.yield_to_fan_control(now, running);
                     } else {
                         self.take_control();
                         (self.log)("resumed");
@@ -353,16 +354,17 @@ impl<B: Board> Daemon<B> {
     /// happens with fresh sensor readings at the next control tick.
     pub fn check_between_ticks(&mut self, now: Instant) {
         if self.mode == Mode::Controlling && self.poll_interval() > Duration::from_secs(1)
-            && self.board.fan_control_running()
         {
-            self.yield_to_fan_control(now);
+            let running = self.board.fan_control_running();
+            if running != Some(false) { self.yield_to_fan_control(now, running); }
         }
     }
 
-    fn yield_to_fan_control(&mut self, now: Instant) {
+    fn yield_to_fan_control(&mut self, now: Instant, running: Option<bool>) {
         self.release_all(now);
-        self.mode = Mode::Paused(Pause::FanControl);
-        (self.log)("Fan Control is running: every fan is left to it until it exits");
+        self.mode = Mode::Paused(if running.is_some() { Pause::FanControl } else { Pause::ScanFailed });
+        (self.log)(if running.is_some() { "Fan Control detected: yielding the fans" }
+            else { "Process scan incomplete: yielding the fans until absence can be verified" });
     }
 
     /// One poll: Fan Control check, sensors, the engine, the writes, the status block.
@@ -377,10 +379,10 @@ impl<B: Board> Daemon<B> {
         // Every tick: the sooner mdfan lets go, the smaller the window for a fight.
         let fan_control = self.board.fan_control_running();
         match (self.mode, fan_control) {
-            (Mode::Starting | Mode::Controlling, true) => {
-                self.yield_to_fan_control(now);
+            (Mode::Starting | Mode::Controlling, Some(true) | None) => {
+                self.yield_to_fan_control(now, fan_control);
             }
-            (Mode::Paused(Pause::FanControl), false) => {
+            (Mode::Paused(Pause::FanControl | Pause::ScanFailed), Some(false)) => {
                 self.take_control();
                 (self.log)("Fan Control has exited: taking the fans again");
             }
@@ -479,6 +481,11 @@ impl<B: Board> Daemon<B> {
             if needs_write(force, self.last_raw[channel], raw, taken, manual) {
                 if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
                     (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
+                }
+                let running = self.board.fan_control_running();
+                if running != Some(false) {
+                    self.yield_to_fan_control(now, running);
+                    break;
                 }
                 if manual == Some(false) {
                     self.saved[channel] = None;
@@ -657,6 +664,7 @@ impl<B: Board> Daemon<B> {
                 (EngineState::Paused, format!("{} could not be given back to the BIOS yet ({why}); retrying", stuck.join(", ")))
             }
             Mode::Paused(Pause::User) => (EngineState::Paused, "Paused: every fan is on BIOS control until you resume".into()),
+            Mode::Paused(Pause::ScanFailed) => (EngineState::Paused, "Process enumeration failed. Waiting to verify Fan Control has exited.".into()),
             Mode::Paused(Pause::FanControl) => {
                 (EngineState::Paused, "Fan Control is running: mdfan leaves the fans to it until it exits".into())
             }
@@ -696,6 +704,7 @@ impl<B: Board> Daemon<B> {
             (Mode::Unsupported, _) => "mdfan · unsupported board".into(),
             (Mode::Starting, _) => "mdfan · starting".into(),
             (Mode::Paused(Pause::User), _) => "mdfan · paused, fans on BIOS control".into(),
+            (Mode::Paused(Pause::ScanFailed), _) => "mdfan · process scan failed".into(),
             (Mode::Paused(Pause::FanControl), _) => "mdfan · Fan Control is running".into(),
             (Mode::Controlling, Some(_)) => "mdfan · config error, see the window".into(),
             (Mode::Controlling, None) => format!(
@@ -725,6 +734,7 @@ mod tests {
         cpu: Option<f32>,
         gpu: Option<f32>,
         fan_control: bool,
+        scan_fails_after: Option<u32>,
         busy: bool,
         fail_writes: bool,
         fail_restores: bool,
@@ -783,12 +793,13 @@ mod tests {
             self.ops.push(Op::Restore(channel, *saved));
             Ok(())
         }
-        fn fan_control_running(&mut self) -> bool {
+        fn fan_control_running(&mut self) -> Option<bool> {
             self.calls.process_checks += 1;
             if let Some(list) = self.process_list.as_mut() {
                 return list.is_running("AbsentTest.exe");
             }
-            self.fan_control
+            if self.scan_fails_after.is_some_and(|limit| self.calls.process_checks > limit) { return None; }
+            Some(self.fan_control)
         }
     }
 
@@ -1225,6 +1236,20 @@ mod tests {
         let ops = run.ops();
         assert!(ops.contains(&Op::Take(0)));
         assert!(ops.iter().any(|op| matches!(op, Op::Write(1, raw) if *raw >= duty_to_raw(TEST_BOARD.headers[1], 60))));
+    }
+
+    #[test]
+    fn an_incomplete_scan_before_a_write_hands_back_and_blocks_resume() {
+        let mut run = Run::new(Fake { scan_fails_after: Some(2), ..warm() });
+        run.tick();
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::ScanFailed));
+        assert_eq!(run.board().manual, 0);
+        assert!(run.ops().contains(&Op::Restore(0, 128)));
+        run.tick();
+        assert!(run.ops().is_empty());
+        run.board().scan_fails_after = None;
+        run.tick();
+        assert!(run.daemon.is_taken(0));
     }
 
     #[test]

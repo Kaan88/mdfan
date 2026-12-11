@@ -4,7 +4,7 @@ use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
     STATUS_INVALID_INFO_CLASS, UNICODE_STRING,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -36,8 +36,8 @@ pub struct ProcessList {
 }
 
 impl ProcessList {
-    pub fn is_running(&mut self, exe: &str) -> bool {
-        self.query(exe).unwrap_or_else(|| {
+    pub fn is_running(&mut self, exe: &str) -> Option<bool> {
+        self.query(exe).or_else(|| {
             #[cfg(test)]
             {
                 self.snapshots += 1;
@@ -146,16 +146,16 @@ impl ProcessList {
 }
 
 /// Fall back to the previous scan if Windows refuses the system query.
-fn toolhelp(exe: &str) -> bool {
+fn toolhelp(exe: &str) -> Option<bool> {
     // SAFETY: the snapshot handle is closed below; the entry is a plain struct with its size set.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return false;
+            return None;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = false;
+        let mut found = None;
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
                 let len = entry
@@ -164,10 +164,11 @@ fn toolhelp(exe: &str) -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(exe) {
-                    found = true;
+                    found = Some(true);
                     break;
                 }
                 if Process32NextW(snapshot, &mut entry) == 0 {
+                    found = completed_scan(GetLastError());
                     break;
                 }
             }
@@ -177,9 +178,20 @@ fn toolhelp(exe: &str) -> bool {
     }
 }
 
+fn completed_scan(error: u32) -> Option<bool> {
+    (error == ERROR_NO_MORE_FILES).then_some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_enumeration_is_unknown() {
+        assert_eq!(completed_scan(ERROR_NO_MORE_FILES), Some(false));
+        assert_eq!(completed_scan(5), None);
+        assert_eq!(completed_scan(0), None);
+    }
 
     #[test]
     fn both_process_lists_find_this_test_executable_by_name() {

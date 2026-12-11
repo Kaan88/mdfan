@@ -93,7 +93,7 @@ impl Board for RealBoard {
         fanctl_core::ownership::mark_header(channel, false).map_err(|e| format!("recording hand-back: {e}"))
     }
 
-    fn fan_control_running(&mut self) -> bool {
+    fn fan_control_running(&mut self) -> Option<bool> {
         self.processes.is_running(FAN_CONTROL_EXE)
     }
 }

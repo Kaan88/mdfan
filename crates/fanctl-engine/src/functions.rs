@@ -263,7 +263,6 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
             // Re-apply the last applied temp, which keeps the hysteresis thresholds.
             data.temp = Some(last);
         }
-
     } else if should_continue_stepping(state, data) {
         // Replay the accepted temp so the step limiter can take its
         // next step. The stack and last_applied_temp stay untouched,
@@ -1035,6 +1034,20 @@ mod tests {
     /// The curve is linear from 20C/20% to 80C/100%, so 50C interpolates to 60%.
     fn linear_curve() -> Vec<(f64, u8)> {
         vec![(20.0, 20), (80.0, 100)]
+    }
+
+    #[test]
+    fn hopping_on_a_brief_downward_dip_keeps_the_accepted_level() {
+        let profile = bypass_profile(5, linear_curve());
+        let mut state = StandardState::new(5);
+        state.temp_hist_stack.extend([50.0; 5]);
+        state.last_applied_temp = 50.0;
+        state.last_applied_duty = Some(60);
+        let mut data = bypass_test_data(&profile);
+        data.safety_latch_triggered = true;
+        super::standard_pre_process(&mut state, &mut data, Some(49.0));
+        assert_eq!(data.temp, Some(50.0));
+        assert_eq!(state.last_applied_temp, 50.0);
     }
 
     #[test]

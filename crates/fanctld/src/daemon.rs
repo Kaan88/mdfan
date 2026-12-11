@@ -317,7 +317,7 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn request(&mut self, request: Request, now: Instant) {
-        if matches!(self.mode, Mode::Unsupported | Mode::AwaitingConfig) {
+        if self.mode == Mode::Unsupported || (self.mode == Mode::AwaitingConfig && matches!(request, Request::Identify(_) | Request::Resume | Request::Pause)) {
             return;
         }
         if self.suspended && !matches!(request, Request::ResumedFromSleep | Request::Suspending) { return; }
@@ -759,6 +759,7 @@ mod tests {
         fail_restores: bool,
         panic_restoring: Option<usize>,
         manual: u16,
+        firmware_command: Option<u8>,
         stopped: u16,
         ops: Vec<Op>,
     }
@@ -796,7 +797,7 @@ mod tests {
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>) -> Result<(), String> {
             if saved.is_none() {
                 self.ops.push(Op::Take(channel));
-                *saved = Some(128 + channel as u8);
+                *saved = Some(self.firmware_command.unwrap_or(128 + channel as u8));
             }
             self.manual |= 1 << channel;
             if self.fail_writes {
@@ -1312,9 +1313,12 @@ mod tests {
         run.tick();
         run.ops();
         run.board().manual &= !(1 << 2); // the BIOS has SYS_FAN1 again
+        run.board().firmware_command = Some(211);
         run.tick();
         let ops = run.ops();
         assert!(matches!(&ops[..], [Op::Take(2), Op::Write(2, _)]));
+        run.daemon.request(Request::Pause, run.now());
+        assert!(run.ops().contains(&Op::Restore(2, 211)));
     }
 
     #[test]
@@ -1454,6 +1458,19 @@ mod tests {
         assert_eq!(run.ops(), vec![Op::Restore(4, 132)]);
         assert_eq!(status.config_mtime, 7);
         assert!(!run.daemon.is_taken(4));
+    }
+
+    #[test]
+    fn repairing_a_startup_config_during_suspend_cannot_acquire_a_header() {
+        let mut run = Run::new(warm());
+        run.daemon.mode = Mode::AwaitingConfig;
+        run.daemon.request(Request::Suspending, run.now());
+        run.daemon.apply_config(Ok((Config::example(), 7)));
+        run.tick();
+        assert!(run.ops().is_empty());
+        run.daemon.request(Request::ResumedFromSleep, run.now());
+        run.tick();
+        assert!(run.daemon.is_taken(0));
     }
 
     #[test]

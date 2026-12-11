@@ -61,17 +61,4 @@ jobs:
               Accept = 'application/vnd.github+json'
               'X-GitHub-Api-Version' = '2022-11-28'
           }
-          $body = @{
-              tag_name = $env:GITHUB_REF_NAME
-              name = $env:GITHUB_REF_NAME
-              body = "mdfan $version for Windows."
-              draft = $true
-              prerelease = $version.Contains('-')
-          } | ConvertTo-Json
-          $release = Invoke-RestMethod -Method Post -Uri $releases -Headers $headers -ContentType 'application/json' -Body $body
-          $upload = $release.upload_url -replace '\{.*$', ''
-          foreach ($asset in @("mdfan-setup-$version.exe", 'mdfan-update.txt', 'hub.txt')) {
-              $uri = "${upload}?name=$([uri]::EscapeDataString($asset))"
-              Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/octet-stream' -InFile "installer/dist/$asset" | Out-Null
-          }
-          Invoke-RestMethod -Method Patch -Uri "$releases/$($release.id)" -Headers $headers -ContentType 'application/json' -Body '{"draft":false}' | Out-Null
+          ./tools/publish-release.ps1 -Version $version -Tag $env:GITHUB_REF_NAME -Releases $releases -Headers $headers

@@ -130,7 +130,7 @@ impl StandardState {
     /// Separate up and down windows, from [`calc_window_sizes`].
     pub(crate) fn with_windows((up_window, down_window): (usize, usize)) -> Self {
         let ideal_stack_size = up_window.max(down_window).max(1);
-        // One slot more than the stack: `fill_temp_stack` pushes before the pop that trims the
+        // One slot more than the stack: the preprocessor pushes before the pop that trims the
         // stack back to `ideal_stack_size`, so the transient length reaches size + 1 at most
         // and the deque never reallocates after construction (no allocation per tick).
         Self {
@@ -1440,7 +1440,7 @@ mod tests {
             ..Default::default()
         };
         let size = calc_ideal_stack_size(&function, 1.0);
-        assert_eq!(size, usize::from(MIN_TEMP_HIST_STACK_SIZE));
+        assert_eq!(size, MIN_TEMP_HIST_STACK_SIZE);
     }
 
     #[test]

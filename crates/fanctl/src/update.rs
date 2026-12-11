@@ -44,10 +44,8 @@ pub fn managed_by_hub() -> bool {
 }
 
 fn hub_manages(hub_dir: &Path) -> bool {
-    match fs::symlink_metadata(hub_dir.join("managed").join("mdfan")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        _ => true,
-    }
+    !matches!(fs::symlink_metadata(hub_dir.join("managed").join("mdfan")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 pub fn check() -> Event {

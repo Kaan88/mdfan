@@ -129,7 +129,7 @@ impl Gpu {
             return Some(value as f32);
         }
         let since = *self.failing_since.get_or_insert_with(|| {
-            crate::log::write("GPU temperature missing; it counts as 100 °C until it is back");
+            crate::log::write("GPU temperature missing; dependent fans use the three-second last-good grace");
             now
         });
         let gap = gpu_retry_gap(now.duration_since(since));

@@ -13,23 +13,6 @@ struct Update {
     menu: Option<Menu>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_can_poll_while_the_file_worker_has_no_result() {
-        let (select, requests) = mpsc::sync_channel(1);
-        let (replies, updates) = mpsc::sync_channel(1);
-        let mut worker = ConfigWorker { select, updates, menu: Menu::default(), disconnected: false };
-        assert!(worker.poll().is_none());
-        worker.switch(&Name::default()).unwrap();
-        assert!(worker.switch(&Name::default()).is_err());
-        assert_eq!(requests.recv().unwrap(), Name::default());
-        replies.send(Update { config: Some(Err("read failed".into())), menu: None }).unwrap();
-        assert!(matches!(worker.poll(), Some(Err(e)) if e == "read failed"));
-    }
-}
 pub struct ConfigWorker {
     select: SyncSender<Name>,
     updates: Receiver<Update>,
@@ -92,5 +75,23 @@ impl ConfigWorker {
                 Err(_) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_can_poll_while_the_file_worker_has_no_result() {
+        let (select, requests) = mpsc::sync_channel(1);
+        let (replies, updates) = mpsc::sync_channel(1);
+        let mut worker = ConfigWorker { select, updates, menu: Menu::default(), disconnected: false };
+        assert!(worker.poll().is_none());
+        worker.switch(&Name::default()).unwrap();
+        assert!(worker.switch(&Name::default()).is_err());
+        assert_eq!(requests.recv().unwrap(), Name::default());
+        replies.send(Update { config: Some(Err("read failed".into())), menu: None }).unwrap();
+        assert!(matches!(worker.poll(), Some(Err(e)) if e == "read failed"));
     }
 }

@@ -317,10 +317,10 @@ impl<'a> Registers<'a> {
             return Err(WriteError::NotNuvotonVendor); // :683-686
         }
         self.request_pwm(|| {
-        let mode = self.ec_read_byte(FAN_CONTROL_MODE_REGISTER)?; // :726
-        self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_set(mode, index))?; // :727-729
-        self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, value)?; // :730 2600+idx
-        Ok(())
+            let mode = self.ec_read_byte(FAN_CONTROL_MODE_REGISTER)?; // :726
+            self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_set(mode, index))?; // :727-729
+            self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, value)?; // :730 2600+idx
+            Ok(())
         })
     }
 

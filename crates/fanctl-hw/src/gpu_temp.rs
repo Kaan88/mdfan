@@ -36,15 +36,6 @@ fn nvml_path() -> std::io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])).join("nvml.dll"))
 }
 
-#[cfg(test)]
-mod path_tests {
-    #[test]
-    fn nvml_uses_the_system_library_path_without_loading_it() {
-        let path = super::nvml_path().unwrap();
-        assert!(path.is_absolute());
-        assert!(path.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\nvml.dll"));
-    }
-}
 
 pub struct GpuTemp {
     nvml: Option<Nvml>,
@@ -82,5 +73,15 @@ impl GpuTemp {
 impl Default for GpuTemp {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn nvml_uses_the_system_library_path_without_loading_it() {
+        let path = super::nvml_path().unwrap();
+        assert!(path.is_absolute());
+        assert!(path.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\nvml.dll"));
     }
 }

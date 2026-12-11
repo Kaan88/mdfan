@@ -465,20 +465,6 @@ fn arm_tick_timer(hwnd: HWND, ms: u32) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_failed_timer_arm_preserves_the_last_verified_interval_and_retries() {
-        for initial in [0, 5000] {
-            let cache = Cell::new(initial);
-            assert!(checked_interval(&cache, 500, || Err(std::io::Error::other("no timer"))).is_err());
-            assert_eq!(cache.get(), initial);
-            checked_interval(&cache, 500, || Ok(())).unwrap();
-            assert_eq!(cache.get(), 500);
-        }
-    }
-}
 
 /// Arm both recurring timers before allowing the first control transaction.
 fn start(hwnd: HWND) {
@@ -522,4 +508,19 @@ fn start(hwnd: HWND) {
         }
     }
     on_tick(hwnd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_failed_timer_arm_preserves_the_last_verified_interval_and_retries() {
+        for initial in [0, 5000] {
+            let cache = Cell::new(initial);
+            assert!(checked_interval(&cache, 500, || Err(std::io::Error::other("no timer"))).is_err());
+            assert_eq!(cache.get(), initial);
+            checked_interval(&cache, 500, || Ok(())).unwrap();
+            assert_eq!(cache.get(), 500);
+        }
+    }
 }

@@ -83,6 +83,11 @@ pub fn confirm_auto(manual: Option<bool>) -> Result<(), String> {
     }
 }
 
+
+pub fn pwm_percent(raw: u8) -> f64 {
+    f64::from(raw) * 100.0 / 255.0
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -91,8 +96,4 @@ mod tests {
         assert!(super::confirm_auto(Some(true)).is_err());
         assert!(super::confirm_auto(None).is_err());
     }
-}
-
-pub fn pwm_percent(raw: u8) -> f64 {
-    f64::from(raw) * 100.0 / 255.0
 }

@@ -9,7 +9,7 @@
 
 mdfan controls motherboard fan headers from temperature curves. A small elevated Rust engine reads sensors, sets fan duty, and owns the tray icon. Open the separate window to see readings and edit settings. Closing the window keeps the engine running.
 
-**Hardware verification before the first release.** Diagnostic temperature, RPM, PWM and mode reads have been compared with HWiNFO. Manual writes, BIOS hand-back and the engine driving fans are **built and unit-tested, not run on hardware**. The board owner’s first control and restoration checks are still pending. [Board evidence](docs/boards/msi-mpg-z790-carbon-wifi.md) · [Pre-release review](docs/review/REVIEW-2026-12-12.md)
+**Hardware verification before the first release.** Diagnostic temperature, RPM, PWM and mode reads have been compared with HWiNFO. Manual writes, BIOS hand-back and the engine driving fans are **built and unit-tested, not run on hardware**. The board owner’s first control and restoration checks are still pending. [Board evidence](docs/boards/msi-mpg-z790-carbon-wifi.md) · [First review and fixes](docs/review/REVIEW-2026-12-12.md) · [GPT Pro review and fixes](docs/review/GPT-PRO-2026-12-12.md)
 
 ## Supported hardware
 

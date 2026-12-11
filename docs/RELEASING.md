@@ -31,6 +31,6 @@ Use the [manifest generator](../tools/make-update-manifest.ps1) and [Hub writer]
 
 ## Consumer behavior
 
-The standalone window reads `mdfan-update.txt` from the latest release. After size and hash verification it launches the setup with `runas` and fixed arguments `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE`. The setup mutex covers installation. Update mode suppresses the ordinary finish-page launch and requests a window reopen through the desktop Explorer session.
+The standalone window reads `mdfan-update.txt` from the latest release. It elevates the protected installed window. That helper fetches the selected release, verifies the staged installer under Program Files and launches it with fixed arguments `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE`. The setup mutex covers installation. Update mode suppresses the ordinary finish-page launch and requests a window reopen through the desktop Explorer session.
 
 Hub supplies `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and manages its own wait/launch behavior. Its per-user `managed\mdfan` marker disables the standalone updater. Confirm that both manifests describe the published installer itself, including its extension and exact case.

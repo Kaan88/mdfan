@@ -16,7 +16,7 @@ For example, two system fans share a profile with points at 60 °C / 40% and 70 
 
 ## Speed up, slow down and skip small changes
 
-A Smoothed profile tracks the last temperature it accepted. To speed up normally, every reading in the up window must exceed that temperature **plus** the up threshold. It accepts the **lowest** reading in that window. To slow down, every reading in the down window must fall below the accepted temperature **minus** the down threshold. It accepts the **highest** reading in that window. Equality with the threshold holds the previous target. The startup reading can establish an initial duty immediately.
+A Smoothed profile tracks the last temperature it accepted. To speed up normally, every reading in the up window must exceed that temperature **plus** the up threshold. It accepts the **lowest** reading in that window. To slow down, every reading in the down window must fall below the accepted temperature **minus** the down threshold. It accepts the **highest** reading in that window. Equality with the threshold holds the previous target. The first valid reading establishes the initial response, including when it is zero. Changing a sensor source resets every dependent average and profile response.
 
 For example, start at an accepted 60 °C / 40%, with a 2 °C up threshold, 3-second up delay and 4-point up step at the normal one-second poll. Readings of 65, 67 and 66 °C sustain at least 65 °C. On the third sample the curve above targets 50%. The fan advances through 44%, 48%, then 50% if the target holds and the minimum step is one point. A single 67 °C spike surrounded by 60 °C readings does not meet that window. For a fall from an accepted 65 °C with a 4 °C threshold and eight-sample delay, eight readings at 60 °C qualify. A 2-point down limit then takes 50% through 48%, 46%, 44%, 42% and 40%.
 
@@ -39,10 +39,6 @@ Direct skips the temperature threshold and delay. Switching to Direct removes th
 
 The engine remembers the last finite CPU and GPU readings separately. A missing reading uses that source’s last good value for up to **three seconds**, measured from the successful sample. A good reading within the grace period continues the normal response. Poll frequency changes when the engine next checks the source.
 
-On the first poll beyond three seconds, every controlled profile depending on the failed source commands **100% immediately**. A source with no good sample enters this state on its first control tick. The failure propagates through averages, EMA and every mix. A healthy 45 °C input in a minimum mix cannot mask a failed input. Unaffected profiles keep their normal response. When valid readings return, normal filtering and downward step limits resume from full duty.
+On the first poll beyond three seconds, every controlled profile depending on the failed source commands **100% immediately**. A source with no good sample enters this state on its first control tick, including at logon while a GPU driver is starting. The failure propagates through averages, EMA and every mix. A healthy 45 °C input in a minimum mix cannot mask a failed input. Unaffected profiles keep their normal response. When valid readings return, normal filtering and downward step limits resume from full duty.
 
 The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.
-
-Response windows start with the first valid temperature, including zero. At a 500 ms poll, a 255-second delay spans 510 polls. Changing a sensor source resets every dependent average and profile response.
-
-The same rule applies at logon. A source with no good sample has no grace period, including when the GPU driver is still starting.

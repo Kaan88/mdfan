@@ -1,6 +1,6 @@
 # Engine configuration reference
 
-One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the board default. The defaults below apply when **individual TOML keys are omitted**. An empty document parses as an empty configuration and releases assigned headers.
+One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the board default. The defaults below apply when **individual TOML keys are omitted**. A complete document includes its channel list. To release all assigned headers, use `channel = []`.
 
 ## Top level
 
@@ -9,7 +9,7 @@ One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it 
 | `poll_interval_ms` | Integer, 1000 | Normal engine poll period, 500–5000 ms inclusive |
 | `[[sensor]]` | Array of tables, empty | Derived sensors, evaluated in order |
 | `[[profile]]` | Array of tables, empty | Named curves and response functions |
-| `[[channel]]` | Array of tables, empty | Assignments by zero-based chip channel index. Omitted physical headers use BIOS control |
+| `[[channel]]` | Required array of tables | Assignments by zero-based chip channel index. Omitted physical headers use BIOS control |
 
 Sensor, profile and channel names must contain a non-whitespace character and fit in 31 UTF-8 bytes. References use exact, case-sensitive names. Sensor names must be unique among all sensors and built-ins. Profile names must be unique among profiles. Channel indices must be unique. Duplicate channel display names pass validation.
 
@@ -43,10 +43,10 @@ A single point is valid. The runtime normalizes the curve to nondecreasing duty 
 | `step_size_min_decreasing` | 0 | Downward minimum, 0–100. Zero reuses both upward sizes |
 | `step_size_max_decreasing` | 0 | Downward maximum per tick, 0–100. With a separate downward minimum, zero sets the maximum equal to that minimum |
 | `threshold_hopping` | true | Allows the inactivity latch to cross the temperature band and minimum duty difference |
-| `bypass_min_at_extremes` | false | Allows a sub-minimum duty change to a target of exactly 0% or 100%. Use a nonzero maximum at least as large as the minimum to keep latch changes within it |
+| `bypass_min_at_extremes` | false | Allows a sub-minimum duty change to a target of exactly 0% or 100%. The maximum still applies |
 | `kind` | Identity | Nested table described below |
 
-The validator checks each size independently. If a nonzero maximum is smaller than its minimum, the latch can admit a sub-minimum change larger than that maximum. Choose matching bounds or use zero for a fixed step. Put the kind discriminator in its own table.
+Validation rejects a directional minimum above a positive maximum. A zero maximum selects a fixed step. Put the kind discriminator in its own table.
 
 ```toml
 [profile.function.kind]
@@ -64,7 +64,7 @@ ignore_hysteresis_at_limits = true
 | `f_type` | Required when the table is present | `identity` (Direct) or `standard` (Smoothed) |
 | `deviance` | Supply for Standard | Upward temperature band in °C, 0–20 |
 | `response_delay` | Supply for Standard | Upward delay in seconds, integer 0–255 |
-| `only_downward` | Supply for Standard | Boolean. When true, a rise bypasses temperature filtering. The engine also accepts the newest reading when its curve duty would stay within the downward minimum of the last applied duty |
+| `only_downward` | Supply for Standard | Boolean. When true, a rise bypasses temperature filtering. A fall that would lower the current duty still has to satisfy the downward window |
 | `deviance_decreasing` | Inherits `deviance` | Downward band in °C, 0–20 |
 | `response_delay_decreasing` | Inherits `response_delay` | Downward delay in seconds, integer 0–255 |
 | `ignore_hysteresis_at_limits` | false | Bypass the temperature band after a sustained rise to the configured top end or fall to the bottom end |
@@ -87,6 +87,6 @@ The supported board’s generated Default lists every header. CPU headers start 
 
 ## Saving and migration
 
-Window and tray writers lock `configurations.lock` during store operations. Saved TOML and the selector use a newly created temporary file, sync and rename. If replacing a configuration that the window initially failed to load, Apply also attempts a sibling backup named `<name>.toml.bad-<pid>-<id>`. Hand edits to an active file should be saved as a complete replacement. Close and reopen the window before editing a hand-modified configuration. For initialization, rejected reloads and file naming see [Using mdfan](USING-MDFAN.md).
+Window and tray writers lock `configurations.lock` during store operations. Saved TOML and the selector use a newly created temporary file, sync and rename. If replacing a configuration that the window initially failed to load, Apply also attempts a sibling backup named `<name>.toml.bad-<pid>-<id>`. Hand edits to an active file should be saved as a complete replacement. For initialization, rejected reloads and file naming see [Using mdfan](USING-MDFAN.md).
 
 The window reloads an externally changed file while the draft is clean. Apply compares the original bytes under the configuration lock. If the file changed, the draft stays open. Revert loads the external version. The footer distinguishes a disk save from the engine acknowledging the saved settings.

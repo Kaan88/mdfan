@@ -127,7 +127,12 @@ fn version_error(version: u32) -> String {
 fn open_mapping(name: &str) -> HANDLE {
     let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: name is terminated and the returned handle is closed by the caller.
-    unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) }
+    let map = unsafe { OpenFileMappingW(FILE_MAP_READ | fanctl_core::section_security::READ_CONTROL_ACCESS, 0, name.as_ptr()) };
+    if !map.is_null() && !unsafe { fanctl_core::section_security::trusted(map) } {
+        unsafe { CloseHandle(map) };
+        return std::ptr::null_mut();
+    }
+    map
 }
 
 fn mapping_header(map: HANDLE) -> Option<(u32, u32)> {
@@ -203,10 +208,9 @@ struct HistoryView {
 
 impl HistoryView {
     fn open(pid: u32) -> Option<Self> {
-        let name: Vec<u16> = history::SHM_NAME.encode_utf16().chain([0]).collect();
         // SAFETY: name is NUL-terminated. The mapped view remains valid after closing its handle.
         let view = unsafe {
-            let map = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+            let map = open_mapping(history::SHM_NAME);
             if map.is_null() {
                 return None;
             }

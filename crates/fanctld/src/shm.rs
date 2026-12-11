@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// SYSTEM and Administrators: all; interactive users: read.
-const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)";
+const SDDL: &str = "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -72,6 +72,10 @@ impl Section {
         if map.is_null() {
             return Err(format!("{name} could not be created: {create_error}"));
         }
+        if !unsafe { fanctl_core::section_security::trusted(map) } {
+            unsafe { CloseHandle(map) };
+            return Err(format!("Untrusted owner or write permissions on {name}"));
+        }
         if name == SHM_NAME && create_error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
             // An older writer or a window holding a stale view can leave a section behind.
             // Reuse it only if its layout is ours and it has the full expected size.
@@ -80,8 +84,9 @@ impl Section {
                 false
             } else {
                 unsafe {
-                    let words = view.Value.cast::<u32>();
-                    let compatible = words.read_volatile() == fanctl_core::status::MAGIC && words.add(1).read_volatile() == VERSION;
+                    let words = view.Value.cast::<std::sync::atomic::AtomicU32>();
+                    let order = std::sync::atomic::Ordering::Relaxed;
+                    let compatible = (*words).load(order) == fanctl_core::status::MAGIC && (*words.add(1)).load(order) == VERSION;
                     UnmapViewOfFile(view);
                     compatible
                 }

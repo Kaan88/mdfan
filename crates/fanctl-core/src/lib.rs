@@ -8,6 +8,8 @@ pub mod fancontrol_import;
 pub mod history;
 #[cfg(windows)]
 pub mod ownership;
+#[cfg(windows)]
+pub mod section_security;
 pub mod status;
 
 pub mod board;

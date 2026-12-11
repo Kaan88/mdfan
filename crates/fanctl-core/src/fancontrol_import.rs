@@ -282,9 +282,13 @@ fn control_header(identifier: &str, board: Option<&BoardDescription>) -> Result<
     Ok((index as u8, board.headers[index]))
 }
 
+fn minimum_percent(value: f64) -> Option<u8> {
+    (0.0..=100.0).contains(&value).then(|| value.ceil() as u8)
+}
+
 fn control_minimum(control: &Control, header: Header) -> Result<u8, String> {
     let original = control.minimum_percent.unwrap_or(0.0);
-    let minimum = whole_percent(original).ok_or("Minimum duty is outside 0–100%.")?;
+    let minimum = minimum_percent(original).ok_or("Minimum duty is outside 0–100%.")?;
     let floor = header.min_duty();
     if minimum < floor {
         return Err(format!("Minimum duty {original}% is below the pump floor of {floor}%."));
@@ -345,13 +349,13 @@ fn import_controls(
         let mut channel = Channel {
             index,
             name: header_name.into(),
-            min_duty: whole_percent(control.minimum_percent.unwrap_or(0.0)).unwrap_or(0),
+            min_duty: minimum_percent(control.minimum_percent.unwrap_or(0.0)).unwrap_or(0),
             profile: None,
             tach: true,
         };
         let assignment = (|| {
-            let (curve, leader, follows) = resolve_curve(control, curves, &curve_ids, follow_target)?;
-            let minimum = control_minimum(control, header)?;
+            let (curve, leader, follows, inherited) = resolve_curve(control, curves, &curve_ids, follow_target)?;
+            let minimum = control_minimum(control, header)?.max(inherited);
             let rates = rates(leader, notes)?;
             let profile = profiles.assign(curve, rates, curves, notes)?;
             if !follows.is_empty() {
@@ -429,9 +433,10 @@ fn resolve_curve<'a>(
     curves: &[Curve],
     curve_ids: &HashMap<&str, Option<usize>>,
     follow_target: impl Fn(&Source) -> Result<&'a Control, String>,
-) -> Result<(usize, &'a Control, Vec<usize>), String> {
+) -> Result<(usize, &'a Control, Vec<usize>, u8), String> {
     let mut visited = HashSet::new();
     let mut follows = Vec::new();
+    let mut floor = 0;
     loop {
         if !visited.insert(control.identifier.as_str()) {
             return Err(format!("Follow cycle through ‘{}’.", control.name()));
@@ -442,6 +447,10 @@ fn resolve_curve<'a>(
         if control.manual_control == Some(true) {
             return Err(format!("Manual duty on ‘{}’ is unsupported.", control.name()));
         }
+        floor = floor.max(minimum_percent(control.minimum_percent.unwrap_or(0.0)).ok_or("Invalid minimum duty.")?);
+        if control.selected_offset.unwrap_or(0.0) != 0.0 {
+            return Err(format!("Offset on ‘{}’ is unsupported.", control.name()));
+        }
         let selected = control
             .selected_fan_curve
             .as_ref()
@@ -449,10 +458,13 @@ fn resolve_curve<'a>(
         let curve = lookup(curve_ids, &selected.name)
             .ok_or_else(|| format!("Curve ‘{}’ is missing or ambiguous.", selected.name))?;
         let Some(target) = &curves[curve].selected_control else {
-            return Ok((curve, control, follows));
+            return Ok((curve, control, follows, floor));
         };
         if curves[curve].command_mode.unwrap_or(0) != 0 {
             return Err(format!("‘{}’ uses RPM instead of percent duty.", selected.name));
+        }
+        if curves[curve].selected_offset.unwrap_or(0.0) != 0.0 || curves[curve].proportional == Some(true) {
+            return Err(format!("Unsupported offset or proportional Follow on ‘{}’.", selected.name));
         }
         follows.push(curve);
         control = follow_target(target)?;

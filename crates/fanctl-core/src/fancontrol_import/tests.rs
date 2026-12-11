@@ -69,6 +69,18 @@ fn noted(notes: &[Note], name: &str, detail: &str) -> bool {
 }
 
 #[test]
+fn a_follower_inherits_the_rounded_up_floor_and_rejects_transforms() {
+    let json = std::str::from_utf8(EXAMPLE).unwrap().replace("\"MinimumPercent\":28", "\"MinimumPercent\":70.2");
+    let imported = from_json(json.as_bytes(), Some(TEST_BOARD)).unwrap();
+    assert_eq!(imported.config.channels[3].min_duty, 71);
+    for flag in ["\"Proportional\":true", "\"SelectedOffset\":10"] {
+        let json = json.replace("\"Name\":\"Follow\",", &format!("\"Name\":\"Follow\",{flag},"));
+        let imported = from_json(json.as_bytes(), Some(TEST_BOARD)).unwrap();
+        assert!(imported.config.channels[3].profile.is_none());
+    }
+}
+
+#[test]
 fn imports_curves_channels_and_shared_followers() {
     let Import { config, notes } = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap();
     let channels = &config.channels;

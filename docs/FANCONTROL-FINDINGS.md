@@ -56,13 +56,13 @@ expected for a fan controller.
 
 | Header | PWM % | Mode |
 |---|---|---|
-| CPU_FAN (Radiator) | 20.0 | manual |
+| CPU_FAN | 20.0 | manual |
 | PUMP_FAN | 100.0 | auto |
-| SYS_FAN1 (Back) | 24.7 | manual |
-| SYS_FAN2 (Bottom) | 29.8 | manual |
+| SYS_FAN1 | 24.7 | manual |
+| SYS_FAN2 | 29.8 | manual |
 | SYS_FAN3 (empty) | 0.0 | manual |
-| SYS_FAN4 (Side Middle) | 27.8 | manual |
-| SYS_FAN5 (Side) | 29.8 | manual |
+| SYS_FAN4 | 27.8 | manual |
+| SYS_FAN5 | 29.8 | manual |
 | SYS_FAN6 (empty) | 50.2 | auto |
 
 Every controlled case header stayed in **manual**, at a fixed duty, with nothing adjusting it any more; an empty header
@@ -82,8 +82,10 @@ values updating each second **0.07 % and 12 MB**, minimised 0.001 % (process cyc
 
 ## How Fan Control's settings map to mdfan
 
-mdfan's engine is CoolerControl's, so the config uses CoolerControl's names. This is how the `balanced` profile was
-translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
+mdfan's engine is CoolerControl's, so the config uses CoolerControl's names. This is how the owner's Fan Control
+profile was translated — it survives as `Config::example()` in `crates/fanctl-core/src/config.rs`, the fuller
+example the demo and the tests run on. It is **not** a default: a new install starts from `Config::generic()`, the
+safe CPU-only config in the same file:
 
 | Fan Control | Help text | mdfan |
 |---|---|---|
@@ -91,7 +93,7 @@ translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
 | Control **Step up / Step down** (%/s) | "Rate at which the control can change its percentage per second (%/sec)" | `step_size_max` / `step_size_max_decreasing` (per tick; with the 1 s poll that is %/s) |
 | Curve **Hysteresis up / down** (°C) | | `deviance` / `deviance_decreasing` (mdfan addition; CoolerControl has one value) |
 | Curve **Response time up / down** (s) | | `response_delay` / `response_delay_decreasing` (mdfan addition) |
-| Curve "Ignore hysteresis at limits" | | not the same thing as `bypass_min_at_extremes`; not mapped |
+| Curve "Ignore hysteresis at limits" | | **ported** as `ignore_hysteresis_at_limits` (below) |
 | Control **Minimum %** | | channel `min_duty` (the pump also never goes below 50 %) |
 | Control **Start % / Stop %** | "threshold for the fan to start / stop spinning" | **not ported** (finding 1) |
 | Control **Offset** | "Offset applied to the selected fan curve in percentage (%)" | not ported |
@@ -99,12 +101,31 @@ translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
 | **Time Average** sensor (s) | "averages the selected sensor over a set amount of time" | `TimeAverage`, `time_window_seconds` |
 | **Mix** sensor: average, max | "applies a function to the selected temperature sensors" | `Mix`, `mix_function = "Avg"` / `"Max"` (also Min, Sum, Delta) |
 
-**Separate up and down values.** The `balanced` profile has hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
+**Separate up and down values.** The owner's profile has hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
 response time 3 s up / **8 s down** (pump 10 s): the slow way down is what keeps it calm. CoolerControl's function has
 one deviance and one response delay, so mdfan adds `deviance_decreasing` and `response_delay_decreasing`; left out,
 they fall back to `deviance` and `response_delay`, so CoolerControl-style configs behave as before. This is the one
-Fan Control feature adopted, as an improvement rather than for parity. The rest of its timing (see the plugin run
+Fan Control feature adopted as an improvement rather than for parity. The rest of its timing (see the plugin run
 below) is not copied.
+
+**"Ignore hysteresis at limits" (ported).** Fan Control's curves have an `IgnoreHysteresisAtLimits` switch,
+default **on**, and the owner's profile keeps it on. Its behaviour, from the decompiled notes kept outside this
+repository (`03-engine.md` §2.2 and §4.1 of `Domain/Utilities/Hysteresis.cs` and `GraphFanCurve.cs`):
+
+- "Limits" are the curve's own ends, read off the **input** temperature: at or below the first point's temperature,
+  or at or above the last point's, `GetCommandFromTemperature` reports *outside limits* (and returns that end's
+  output).
+- At a limit, the hysteresis **band** is skipped: the temperature counts as "moved" no matter how small the change
+  against the last applied one. The **response time is not skipped** — its counters tick every tick the reading
+  sits at a limit, and the change applies when one runs out (a dip below the limit resets them, as inside the band
+  always did).
+
+mdfan ports this as `ignore_hysteresis_at_limits` on a Standard function. At either end of the configured curve,
+a reading that held there for a whole response window of its direction applies within that delay (up window on the
+way up, down window on the way down), regardless of the deviance band. Step limits still apply. One deliberate
+deviation, the same one mdfan makes everywhere: a spike that ends within the window is never applied, where Fan
+Control's counters would fire and ramp at a temperature already gone. A sustained reading at the limit is still
+applied within the up response delay, which is the behaviour the switch exists for.
 
 **How the delay decides (mdfan change).** CoolerControl accepts a change when the *oldest* reading in the delay window
 is outside the band. A spike nearly as long as the window reaches that slot after it has already ended, and is applied

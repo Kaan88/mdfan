@@ -1,8 +1,9 @@
-//! The sample data the mockups show: the owner's machine, made up but realistic.
+//! The sample data the mockups show: the example config (`Config::example()`), made up but
+//! realistic.
 //!
-//! MSI MPG Z790 Carbon WiFi, NCT6687D Super I/O. Eight fan headers, six used; the derived
-//! sensors of `docs/config.example.toml`. Every history series is a seeded walk, so the
-//! pictures are the same on every run.
+//! The supported board (MSI MPG Z790 Carbon WiFi, NCT6687D Super I/O), eight fan headers, five
+//! used; the derived sensors of `Config::example()`. Every history series is a seeded walk, so
+//! the pictures are the same on every run.
 
 /// The window's size (logical px), and the host's minimum.
 pub const W: f32 = 1100.0;
@@ -31,11 +32,11 @@ pub const PUMP_NOTE: &str = "never below 50 %";
 pub const FANS: [Fan; 8] = [
     Fan {
         header: "CPU_FAN",
-        name: "Radiator",
-        profile: Some("Radiator"),
+        name: "CPU fan",
+        profile: Some("CPU"),
         pct: Some(26.0),
         rpm: Some(948),
-        min_pct: Some(25.0),
+        min_pct: Some(30.0),
     },
     Fan {
         header: "PUMP_FAN",
@@ -43,11 +44,11 @@ pub const FANS: [Fan; 8] = [
         profile: Some("Pump"),
         pct: Some(60.0),
         rpm: Some(1327),
-        min_pct: Some(58.0),
+        min_pct: Some(60.0),
     },
     Fan {
         header: "SYS_FAN1",
-        name: "Back",
+        name: "Rear",
         profile: Some("Case"),
         pct: Some(44.0),
         rpm: Some(1110),
@@ -55,37 +56,37 @@ pub const FANS: [Fan; 8] = [
     },
     Fan {
         header: "SYS_FAN2",
-        name: "Bottom",
+        name: "Front",
         profile: Some("Case"),
         pct: Some(44.0),
-        // SYS_FAN2 has no tach line on this board.
+        // This header has no tach line in the sample.
         rpm: None,
         min_pct: Some(30.0),
     },
     Fan {
         header: "SYS_FAN3",
-        name: "SYS_FAN3",
+        name: "Top",
+        profile: Some("Case"),
+        pct: Some(44.0),
+        // This header has no tach line in the sample.
+        rpm: None,
+        min_pct: Some(30.0),
+    },
+    Fan {
+        header: "SYS_FAN4",
+        name: "SYS_FAN4",
         profile: None,
         pct: None,
         rpm: Some(0),
         min_pct: None,
     },
     Fan {
-        header: "SYS_FAN4",
-        name: "Side Middle",
-        profile: Some("Case"),
-        pct: Some(44.0),
-        // SYS_FAN4 has no tach line on this board.
-        rpm: None,
-        min_pct: Some(30.0),
-    },
-    Fan {
         header: "SYS_FAN5",
-        name: "Side",
-        profile: Some("Case"),
-        pct: Some(44.0),
-        rpm: None,
-        min_pct: Some(30.0),
+        name: "SYS_FAN5",
+        profile: None,
+        pct: None,
+        rpm: Some(0),
+        min_pct: None,
     },
     Fan {
         header: "SYS_FAN6",
@@ -112,7 +113,7 @@ pub struct Sensor {
     pub mix_sources: &'static [&'static str],
 }
 
-pub const SENSORS: [Sensor; 4] = [
+pub const SENSORS: [Sensor; 3] = [
     Sensor {
         name: "CPU Avg",
         kind: "Time average · 20 s",
@@ -132,22 +133,13 @@ pub const SENSORS: [Sensor; 4] = [
         mix_sources: &[],
     },
     Sensor {
-        name: "CPU+GPU Avg",
-        kind: "Mix · average",
-        value: 62.4,
-        source: None,
-        window: None,
-        mix_fn: Some("Average"),
-        mix_sources: &["CPU Avg", "GPU Avg"],
-    },
-    Sensor {
         name: "Case Temp",
         kind: "Mix · maximum",
         value: 68.7,
         source: None,
         window: None,
         mix_fn: Some("Maximum"),
-        mix_sources: &["CPU+GPU Avg", "GPU Avg"],
+        mix_sources: &["CPU Avg", "GPU Avg"],
     },
 ];
 
@@ -183,9 +175,9 @@ pub struct Profile {
 
 pub const PROFILES: [Profile; 3] = [
     Profile {
-        name: "Radiator",
+        name: "CPU",
         sensor: "CPU Avg",
-        points: &[(20.0, 25.0), (55.0, 25.0), (70.0, 35.0), (80.0, 45.0), (88.0, 55.0), (93.0, 70.0), (98.0, 100.0)],
+        points: &[(20.0, 30.0), (50.0, 30.0), (65.0, 40.0), (75.0, 55.0), (85.0, 80.0), (92.0, 100.0)],
         raise_by: 2.0,
         fall_by: 4.0,
         rise_after: 3,
@@ -197,19 +189,19 @@ pub const PROFILES: [Profile; 3] = [
     Profile {
         name: "Pump",
         sensor: "CPU Avg",
-        points: &[(20.0, 60.0), (65.0, 60.0), (85.0, 75.0), (95.0, 100.0)],
+        points: &[(20.0, 70.0), (60.0, 70.0), (80.0, 85.0), (90.0, 100.0)],
         raise_by: 2.0,
-        fall_by: 5.0,
+        fall_by: 4.0,
         rise_after: 3,
-        fall_after: 10,
-        rise_step: 5,
-        fall_step: 3,
+        fall_after: 8,
+        rise_step: 4,
+        fall_step: 2,
         least_step: 1,
     },
     Profile {
         name: "Case",
         sensor: "Case Temp",
-        points: &[(20.0, 30.0), (50.0, 30.0), (60.0, 35.0), (70.0, 45.0), (78.0, 58.0), (85.0, 75.0), (92.0, 100.0)],
+        points: &[(20.0, 30.0), (55.0, 30.0), (70.0, 40.0), (80.0, 55.0), (88.0, 75.0), (95.0, 100.0)],
         raise_by: 2.0,
         fall_by: 4.0,
         rise_after: 3,
@@ -295,5 +287,5 @@ pub fn used_by(profile: &str) -> Vec<&'static str> {
 }
 
 /// The sensors that stop reporting when GPU core goes missing, after their windows run out:
-/// the GPU's own average and every mix that reads it.
-pub const GPU_DEPENDENT: [&str; 3] = ["GPU Avg", "CPU+GPU Avg", "Case Temp"];
+/// the GPU's own average and the mix that reads it.
+pub const GPU_DEPENDENT: [&str; 2] = ["GPU Avg", "Case Temp"];

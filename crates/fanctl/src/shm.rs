@@ -41,15 +41,23 @@ pub struct ShmStatus {
     last_good: Option<StatusBlock>,
     /// The last attempt to open the section; `None` before the first.
     last_open: Option<Instant>,
+    /// The section's name: [`SHM_NAME`], or one nothing creates in the tests, so they don't
+    /// depend on whether an engine happens to be running on the machine.
+    name: &'static str,
 }
 
 impl ShmStatus {
     pub fn new() -> Self {
+        Self::named(SHM_NAME)
+    }
+
+    fn named(name: &'static str) -> Self {
         ShmStatus {
             map: std::ptr::null_mut(),
             view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS::default(),
             last_good: None,
             last_open: None,
+            name,
         }
     }
 
@@ -57,7 +65,7 @@ impl ShmStatus {
     /// failed another way, which is retried on the same clock).
     fn open(&mut self) -> bool {
         self.last_open = Some(Instant::now());
-        let mut name: Vec<u16> = SHM_NAME.encode_utf16().collect();
+        let mut name: Vec<u16> = self.name.encode_utf16().collect();
         name.push(0);
         // SAFETY: `name` is a NUL-terminated UTF-16 string; a read-only file mapping needs no
         // security descriptor. The handle and view are kept in `self` and released in `Drop`.
@@ -139,10 +147,11 @@ mod tests {
     use super::*;
 
     /// A missing engine: the open is refused, the retry clock holds it off for OPEN_RETRY, and
-    /// polling stays `None` without crashing. (Nothing creates the section in the test.)
+    /// polling stays `None` without crashing. The test opens a name nothing creates, so an
+    /// engine running on the machine does not change the outcome.
     #[test]
     fn a_missing_engine_polls_none_and_paces_its_retries() {
-        let mut shm = ShmStatus::new();
+        let mut shm = ShmStatus::named("Local\\mdfan-status-test-never-created");
         assert!(shm.poll().is_none());
         assert!(shm.last_open.is_some());
         // Inside the retry window: no second attempt.

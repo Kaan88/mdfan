@@ -185,6 +185,12 @@ pub enum FunctionKind {
         /// the highest reading in the window. mdfan addition.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response_delay_decreasing: Option<u8>,
+        /// Fan Control's `IgnoreHysteresisAtLimits`: while the input temperature sits at or
+        /// beyond one of the curve's end temperatures, the hysteresis band no longer holds the
+        /// duty, so a sustained reading at an end applies within the response delay of its
+        /// direction. The response delay itself still applies. `None` = false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_hysteresis_at_limits: Option<bool>,
     },
 }
 
@@ -206,6 +212,29 @@ pub struct Channel {
 /// Lowest duty the engine will ever write to the pump (channel 1).
 pub const PUMP_CHANNEL: u8 = 1;
 pub const PUMP_MIN_DUTY: u8 = 50;
+
+/// The Standard function both built-in configs share: Fan Control's hysteresis up/down (°C)
+/// and response time up/down (s) map to `deviance` / `deviance_decreasing` and
+/// `response_delay` / `response_delay_decreasing`, the curve's "Ignore hysteresis at limits"
+/// is on (as in every Fan Control profile that keeps the default).
+fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8) -> Function {
+    Function {
+        step_size_min: 1,
+        step_size_max: step_up,
+        step_size_min_decreasing: 1,
+        step_size_max_decreasing: step_down,
+        threshold_hopping: true,
+        bypass_min_at_extremes: false,
+        kind: FunctionKind::Standard {
+            deviance: Some(2.0),
+            only_downward: Some(false),
+            response_delay: Some(3),
+            deviance_decreasing: Some(hysteresis_down),
+            response_delay_decreasing: Some(response_down),
+            ignore_hysteresis_at_limits: Some(true),
+        },
+    }
+}
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -331,32 +360,23 @@ impl Config {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    /// The translation of the Fan Control profile `balanced.json` in use on this machine.
-    pub fn balanced() -> Self {
-        /// Fan Control's hysteresis up/down (°C) and response time up/down (s) map to
-        /// `deviance` / `deviance_decreasing` and `response_delay` / `response_delay_decreasing`.
-        fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8) -> Function {
-            Function {
-                step_size_min: 1,
-                step_size_max: step_up,
-                step_size_min_decreasing: 1,
-                step_size_max_decreasing: step_down,
-                threshold_hopping: true,
-                bypass_min_at_extremes: false,
-                kind: FunctionKind::Standard {
-                    deviance: Some(2.0),
-                    only_downward: Some(false),
-                    response_delay: Some(3),
-                    deviance_decreasing: Some(hysteresis_down),
-                    response_delay_decreasing: Some(response_down),
-                },
-            }
-        }
+    /// A fuller example for the demo, the screenshots and the tests; not a default. It shows
+    /// what a working config looks like: a CPU average and a GPU average, a case sensor that
+    /// takes the warmer of the two, three curves on them and five assigned headers (every
+    /// remaining system header stays with the BIOS). The curves and functions are
+    /// [`Config::generic()`]'s.
+    pub fn example() -> Self {
         let channel = |index: u8, name: &str, profile: Option<&str>, min_duty: u8| Channel {
             index,
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
+        };
+        let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
+            name: name.to_string(),
+            sensor: sensor.into(),
+            speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),
+            function: standard(4, 2, 4.0, 8),
         };
         Config {
             poll_interval_ms: 1000,
@@ -370,51 +390,85 @@ impl Config {
                     kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
                 },
                 CustomSensor {
-                    name: "CPU+GPU Avg".into(),
-                    kind: SensorKind::Mix {
-                        mix_function: MixFunction::Avg,
-                        sources: vec!["CPU Avg".into(), "GPU Avg".into()],
-                    },
-                },
-                CustomSensor {
                     name: "Case Temp".into(),
                     kind: SensorKind::Mix {
                         mix_function: MixFunction::Max,
-                        sources: vec!["CPU+GPU Avg".into(), "GPU Avg".into()],
+                        sources: vec!["CPU Avg".into(), "GPU Avg".into()],
                     },
                 },
             ],
             profiles: vec![
-                Profile {
-                    name: "Radiator".into(),
-                    sensor: "CPU Avg".into(),
-                    speed_profile: vec![(20.0, 25), (55.0, 25), (70.0, 35), (80.0, 45), (88.0, 55), (93.0, 70), (98.0, 100)],
-                    function: standard(4, 2, 4.0, 8),
-                },
-                Profile {
-                    name: "Pump".into(),
-                    sensor: "CPU Avg".into(),
-                    speed_profile: vec![(20.0, 60), (65.0, 60), (85.0, 75), (95.0, 100)],
-                    function: standard(5, 3, 5.0, 10),
-                },
-                Profile {
-                    name: "Case".into(),
-                    sensor: "Case Temp".into(),
-                    speed_profile: vec![(20.0, 30), (50.0, 30), (60.0, 35), (70.0, 45), (78.0, 58), (85.0, 75), (92.0, 100)],
-                    function: standard(4, 2, 4.0, 8),
-                },
+                profile("CPU", "CPU Avg", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
+                profile("Pump", "CPU Avg", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
+                profile("Case", "Case Temp", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
             ],
             channels: vec![
-                channel(0, "Radiator", Some("Radiator"), 25),
-                channel(1, "Pump", Some("Pump"), 58),
-                channel(2, "Back", Some("Case"), 30),
-                channel(3, "Bottom", Some("Case"), 30),
-                channel(4, "SYS_FAN3", None, 0),
-                channel(5, "Side Middle", Some("Case"), 30),
-                channel(6, "Side", Some("Case"), 30),
+                channel(0, "CPU fan", Some("CPU"), 30),
+                channel(1, "Pump", Some("Pump"), 60),
+                channel(2, "Rear", Some("Case"), 30),
+                channel(3, "Front", Some("Case"), 30),
+                channel(4, "Top", Some("Case"), 30),
+                channel(5, "SYS_FAN4", None, 0),
+                channel(6, "SYS_FAN5", None, 0),
                 channel(7, "SYS_FAN6", None, 0),
             ],
         }
+    }
+
+    /// The built-in default for a new install, used while there is no config file: one CPU
+    /// average sensor, three curves on it, the CPU header and the pump driven, every system
+    /// header left to the BIOS. Deliberately says nothing about the rest of the machine:
+    ///
+    /// - No GPU sensor. The GPU reading needs an NVIDIA card (NVML), and a missing reading
+    ///   counts as 100 °C, which would send every fan to full speed on machines without one.
+    /// - The system headers stay on BIOS control. What is plugged into them is unknown, and on
+    ///   this board three of them have no working tach; the user assigns them on the Fans page.
+    pub fn generic() -> Self {
+        let channel = |index: u8, name: &str, profile: Option<&str>, min_duty: u8| Channel {
+            index,
+            name: name.to_string(),
+            profile: profile.map(str::to_string),
+            min_duty,
+        };
+        let profile = |name: &str, points: &[(f64, u8)]| Profile {
+            name: name.to_string(),
+            sensor: "CPU Avg".into(),
+            speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),
+            function: standard(4, 2, 4.0, 8),
+        };
+        Config {
+            poll_interval_ms: 1000,
+            sensors: vec![CustomSensor {
+                name: "CPU Avg".into(),
+                kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 20 },
+            }],
+            profiles: vec![
+                profile("CPU", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
+                profile("Pump", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
+                profile("Case", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
+            ],
+            channels: vec![
+                channel(0, "CPU_FAN", Some("CPU"), 30),
+                channel(1, "PUMP_FAN", Some("Pump"), 60),
+                channel(2, "SYS_FAN1", None, 0),
+                channel(3, "SYS_FAN2", None, 0),
+                channel(4, "SYS_FAN3", None, 0),
+                channel(5, "SYS_FAN4", None, 0),
+                channel(6, "SYS_FAN5", None, 0),
+                channel(7, "SYS_FAN6", None, 0),
+            ],
+        }
+    }
+
+    /// Whether anything in this config ends up reading the built-in `source`: a profile reading
+    /// it directly, or a custom sensor naming it (possibly through a mix that takes that
+    /// sensor). The daemon uses this to skip a wait for a reading nothing uses.
+    pub fn reads_source(&self, source: &str) -> bool {
+        // A custom sensor's sources reach a built-in only through some sensor that names the
+        // built-in directly (sensors read built-ins or earlier sensors), so one flat pass is
+        // enough.
+        self.profiles.iter().any(|profile| profile.sensor == source)
+            || self.sensors.iter().any(|sensor| sensor.kind.sources().contains(&source))
     }
 }
 
@@ -444,8 +498,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn balanced_is_valid_and_round_trips_through_toml() {
-        let config = Config::balanced();
+    fn example_is_valid_and_round_trips_through_toml() {
+        let config = Config::example();
         config.validate().unwrap();
         let text = config.to_toml();
         let back = Config::from_toml(&text).unwrap();
@@ -453,9 +507,56 @@ mod tests {
     }
 
     #[test]
-    fn the_example_config_is_the_balanced_profile() {
+    fn generic_is_valid_and_round_trips_through_toml() {
+        let config = Config::generic();
+        config.validate().unwrap();
+        let back = Config::from_toml(&config.to_toml()).unwrap();
+        assert_eq!(config, back);
+        // The whole point of the generic default: nothing reads the GPU, so a machine without
+        // an NVIDIA card never sees the 100 °C failsafe.
+        assert!(!config.reads_source(SOURCE_GPU_CORE));
+        assert!(config.reads_source(SOURCE_CPU_PACKAGE));
+    }
+
+    #[test]
+    fn the_example_config_is_the_generic_default() {
         let text = include_str!("../../../docs/config.example.toml");
-        assert_eq!(Config::from_toml(text).unwrap(), Config::balanced());
+        assert_eq!(Config::from_toml(text).unwrap(), Config::generic());
+    }
+
+    #[test]
+    fn reads_source_follows_profiles_and_sensors() {
+        let mut config = Config::generic();
+        assert!(!config.reads_source(SOURCE_GPU_CORE));
+        // A profile reading it directly.
+        config.profiles[0].sensor = SOURCE_GPU_CORE.into();
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A time-average sensor naming it.
+        let mut config = Config::generic();
+        config.sensors.push(CustomSensor {
+            name: "GPU Avg".into(),
+            kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
+        });
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A mix taking that sensor, without naming the built-in itself.
+        let mut config = Config::generic();
+        config.sensors.extend([
+            CustomSensor {
+                name: "GPU Avg".into(),
+                kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
+            },
+            CustomSensor {
+                name: "Max".into(),
+                kind: SensorKind::Mix { mix_function: MixFunction::Max, sources: vec!["GPU Avg".into()] },
+            },
+        ]);
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A sensor nothing reads still counts: it is in the config, so the engine evaluates it.
+        let mut config = Config::generic();
+        config.sensors[0].kind =
+            SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 20 };
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        assert!(!Config { sensors: vec![], ..Config::generic() }.reads_source(SOURCE_CPU_PACKAGE));
     }
 
     #[test]
@@ -475,7 +576,7 @@ mod tests {
 
     #[test]
     fn rejects_a_decreasing_deviance_out_of_range() {
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         if let FunctionKind::Standard { deviance_decreasing, .. } = &mut config.profiles[0].function.kind {
             *deviance_decreasing = Some(25.0);
         }
@@ -485,22 +586,22 @@ mod tests {
 
     #[test]
     fn rejects_unknown_and_forward_references() {
-        let mut config = Config::balanced();
-        config.sensors.swap(0, 2); // "CPU+GPU Avg" now reads sensors listed after it
+        let mut config = Config::example();
+        config.sensors.swap(0, 2); // the mix sensor now reads sensors listed after it
         assert!(config.validate().is_err());
 
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.channels[0].profile = Some("Nope".into());
         assert!(config.validate().is_err());
     }
 
     #[test]
     fn enforces_pump_floor_and_point_order() {
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.channels[1].min_duty = 40;
         assert!(config.validate().is_err());
 
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.profiles[0].speed_profile = vec![(50.0, 30), (40.0, 40)];
         assert!(config.validate().is_err());
     }
@@ -515,7 +616,7 @@ mod tests {
 
             [[channel]]
             index = 2
-            name = "Back"
+            name = "Rear"
             profile = "P"
         "#;
         let config = Config::from_toml(text).unwrap();

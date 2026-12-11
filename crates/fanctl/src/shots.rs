@@ -27,10 +27,10 @@ mod render {
 
     fn fresh_app() -> FanApp {
         FanApp::new(
-            Config::balanced(),
+            Config::example(),
             false,
             None,
-            Box::new(DemoStatus::new(Config::balanced())),
+            Box::new(DemoStatus::new(Config::example())),
             None,
         )
     }
@@ -71,7 +71,7 @@ mod render {
                 // 1. Overview (running, with a full minute of history for the drift caption).
                 let now = logic::unix_now_ms();
                 let mut a = fresh_app();
-                let mut demo = DemoStatus::new(Config::balanced());
+                let mut demo = DemoStatus::new(Config::example());
                 prime(&mut a, &mut demo, 65, now);
                 render(&mut a, Page::Overview, &format!("overview{tag}"), dark, &dir, size);
 
@@ -84,7 +84,7 @@ mod render {
                 // 3. Overview (paused).
                 let now = logic::unix_now_ms();
                 let mut paused = fresh_app();
-                let mut demo_p = DemoStatus::new(Config::balanced());
+                let mut demo_p = DemoStatus::new(Config::example());
                 prime(&mut paused, &mut demo_p, 62, now - 2000);
                 demo_p.command(Command::Pause).unwrap();
                 prime(&mut paused, &mut demo_p, 2, now);
@@ -93,7 +93,7 @@ mod render {
                 // 4. Overview (sensor missing: GPU core stopped 42 s ago).
                 let now = logic::unix_now_ms();
                 let mut missing = fresh_app();
-                let mut demo_m = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 21);
+                let mut demo_m = DemoStatus::losing(Config::example(), Some(BuiltIn::Gpu), 21);
                 prime(&mut missing, &mut demo_m, 62, now);
                 render(
                     &mut missing,
@@ -107,7 +107,7 @@ mod render {
                 // 5. Curves (Case profile with 2 unsaved changes).
                 let now = logic::unix_now_ms();
                 let mut curves = fresh_app();
-                let mut demo_c = DemoStatus::new(Config::balanced());
+                let mut demo_c = DemoStatus::new(Config::example());
                 prime(&mut curves, &mut demo_c, 65, now);
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
@@ -121,7 +121,7 @@ mod render {
                 // 7. Fans (with an active Identify countdown on Back).
                 let now = logic::unix_now_ms();
                 let mut fans = fresh_app();
-                let mut demo_f = DemoStatus::new(Config::balanced());
+                let mut demo_f = DemoStatus::new(Config::example());
                 prime(&mut fans, &mut demo_f, 12, now - 2000);
                 demo_f.command(Command::Identify(2)).unwrap();
                 prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s

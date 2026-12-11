@@ -49,13 +49,13 @@ Source: `reference/coolercontrol-src/coolercontrold/daemon/src` (commit 0d73fb9,
 | Graph curve | `engine/utils.rs` `normalize_profile`, `interpolate_profile`; `engine/commanders/graph.rs` |
 | Hysteresis, response time, step limits | `engine/processors/functions.rs`: `FunctionStandardPreProcessor` (deviance, response delay, only downward), the duty-threshold post-processor (step size min/max, separate decreasing sizes, threshold hopping), the safety latch |
 | Missing sensor | CoolerControl treats a missing temperature as 100 °C (`EMERGENCY_MISSING_TEMP`), so fans go up, never down |
-| Sync to Back | not needed: one profile assigned to Back, Bottom, Side and Side Middle |
+| Sync to another fan | not needed: several headers can share one profile |
 
 Not ported: overlay and mix profiles, LCD, file sensors, Fan Control's start/stop kick logic (the cause of the 100% bug).
 
 ## The config (TOML, `%APPDATA%\fanctl\config.toml`)
 
-The default config is the current `balanced.json`, translated: sensors CPU Avg (time average 20 s), GPU Avg (10 s), CPU+GPU Avg (mix avg) and Case Temp (mix max); graph profiles Radiator, Pump and Case with the same points; channels 0 Radiator, 1 Pump, 2/3/5/6 Case, 4 and 7 left to the BIOS. Floors: radiator 25, pump 58, case fans 30.
+The built-in default is generic (`Config::generic()`, written out in `docs/config.example.toml`): CPU temperature only, CPU_FAN on a CPU curve (at least 30 %), PUMP_FAN on a pump curve (at least 60 %), SYS_FAN1-6 left to the BIOS until the user assigns them.
 
 ## The UI (only what is used today)
 

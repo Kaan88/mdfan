@@ -78,7 +78,7 @@ Today the code assumes the one board. These are the places (paths from the repos
 | The engine process's board access: PawnIO, the chip, the CPU/GPU temperature sources | `crates/fanctld/src/board.rs` (`RealBoard`) |
 | 8 channels, pump on channel 1, pump floor 50 % | `CHANNEL_COUNT`, `PUMP_CHANNEL`, `PUMP_MIN_DUTY` in `crates/fanctl-core/src/config.rs`; the status block's arrays in `status.rs` |
 | Header names and labels | `crates/fanctl-poc/src/main.rs` (the table near the top and in its tests), `crates/fanctld/src/daemon.rs` (`header_name`), `crates/fanctl/src/logic.rs`, `control.rs` messages |
-| The default profile is this machine's | `Config::balanced()` in `crates/fanctl-core/src/config.rs` |
+| The example config is the test machine's old profile | `Config::example()` in `crates/fanctl-core/src/config.rs`; the built-in default is `Config::generic()` |
 | The UI's demo data | `crates/fanctl/src/demo.rs` |
 
 The first port to another board should introduce the abstraction, not a second copy:

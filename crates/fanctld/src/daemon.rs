@@ -11,6 +11,9 @@
 //!   handshake on this chip, so writing every header every tick is not an option.
 //! - At start the engine waits up to [`STARTUP_GPU_WAIT`] for a first GPU reading before it takes
 //!   any fan: a missing reading counts as 100 °C, and at logon the GPU driver may not be ready.
+//!   The wait applies only when the config actually reads the GPU temperature
+//!   (`Config::reads_source`); on the built-in default nothing does, so the fans are taken on
+//!   the first tick.
 //! - While Fan Control runs, every fan stays with it: two controllers on one chip fight. It is
 //!   looked for every tick, but a race remains: if Fan Control's first write lands within that
 //!   tick, its library saves mdfan's manual state as the "BIOS default" and may leave that header
@@ -65,7 +68,7 @@ pub enum Pause {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Waiting for the first GPU reading; no fan taken yet.
+    /// Waiting for the first GPU reading when the config reads it; no fan taken yet.
     Starting,
     Controlling,
     /// No fan taken; the engine still computes, so its values stay live.
@@ -262,9 +265,15 @@ impl<B: Board> Daemon<B> {
         let inputs = Inputs { cpu_package: self.board.cpu_temp(), gpu_core: self.board.gpu_temp(now) };
         if self.mode == Mode::Starting {
             let waited = now.duration_since(self.started);
-            if inputs.gpu_core.is_some() || waited >= STARTUP_GPU_WAIT {
-                if inputs.gpu_core.is_none() {
+            // The wait exists for configs that read the GPU: a missing reading counts as
+            // 100 °C, and at logon the GPU driver may not be ready yet. Nothing on the
+            // built-in default reads the GPU, so there the fans are taken on the first tick.
+            let gpu_wanted = self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE);
+            if !gpu_wanted || inputs.gpu_core.is_some() || waited >= STARTUP_GPU_WAIT {
+                if gpu_wanted && inputs.gpu_core.is_none() {
                     (self.log)("no GPU temperature after 30 s; taking the fans anyway (a missing reading counts as 100 °C)");
+                } else if !gpu_wanted {
+                    (self.log)("the config reads no GPU temperature; taking the fans at once");
                 }
                 // A fresh engine: while it waited, the missing GPU counted as 100 °C, and its
                 // functions would carry that (fans near 100 %, then a slow step-limited fall)
@@ -558,8 +567,11 @@ mod tests {
 
     impl Run {
         fn new(fake: Fake) -> Self {
+            Self::with_config(Config::example(), fake)
+        }
+        fn with_config(config: Config, fake: Fake) -> Self {
             let t0 = Instant::now();
-            Run { daemon: Daemon::new(fake, Config::balanced(), 0, None, t0, quiet), t0, secs: 0 }
+            Run { daemon: Daemon::new(fake, config, 0, None, t0, quiet), t0, secs: 0 }
         }
         fn now(&self) -> Instant {
             self.t0 + Duration::from_secs(self.secs)
@@ -586,8 +598,8 @@ mod tests {
         Fake { cpu: Some(50.0), gpu: Some(45.0), ..Fake::default() }
     }
 
-    /// The balanced config controls 0, 1, 2, 3, 5, 6; 4 and 7 stay with the BIOS.
-    const CONTROLLED: [usize; 6] = [0, 1, 2, 3, 5, 6];
+    /// The example config controls 0, 1, 2, 3 and 4; 5, 6 and 7 stay with the BIOS.
+    const CONTROLLED: [usize; 5] = [0, 1, 2, 3, 4];
 
     #[test]
     fn percent_and_pump_floor() {
@@ -619,7 +631,7 @@ mod tests {
             assert!(ops.contains(&Op::Take(channel)), "{channel} taken");
             assert!(ops.iter().any(|op| matches!(op, Op::Write(c, _) if *c == channel)), "{channel} written");
         }
-        assert!(!ops.iter().any(|op| matches!(op, Op::Take(4) | Op::Take(7) | Op::Write(4, _) | Op::Write(7, _))));
+        assert!(!ops.iter().any(|op| matches!(op, Op::Take(5) | Op::Take(7) | Op::Write(5, _) | Op::Write(7, _))));
         // Steady temperatures: nothing more to write.
         run.ticks(10);
         assert_eq!(run.ops(), vec![]);
@@ -646,6 +658,21 @@ mod tests {
         assert_eq!(run.daemon.mode(), Mode::Starting);
         run.ticks(1);
         assert_eq!(run.daemon.mode(), Mode::Controlling);
+    }
+
+    #[test]
+    fn a_config_that_reads_no_gpu_takes_the_fans_on_the_first_tick() {
+        // The built-in default reads no GPU, so there is nothing to wait for: the CPU header
+        // and the pump are taken and written right away.
+        let mut run = Run::with_config(Config::generic(), Fake { cpu: Some(50.0), gpu: None, ..Fake::default() });
+        let status = run.tick();
+        assert_eq!(status.state(), EngineState::Running);
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+        let ops = run.ops();
+        assert!(ops.contains(&Op::Take(0)), "CPU_FAN taken on the first tick");
+        assert!(ops.contains(&Op::Take(1)), "PUMP_FAN taken on the first tick");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Take(2) | Op::Take(7))), "the system headers stay with the BIOS");
+        assert!(logged("reads no GPU temperature") == 1, "said once in the log");
     }
 
     #[test]
@@ -693,7 +720,7 @@ mod tests {
         run.tick();
         let ops = run.ops();
         assert!(ops.contains(&Op::Take(0)));
-        assert!(ops.iter().any(|op| matches!(op, Op::Write(1, raw) if *raw >= duty_to_raw(1, 58))));
+        assert!(ops.iter().any(|op| matches!(op, Op::Write(1, raw) if *raw >= duty_to_raw(1, 60))));
     }
 
     #[test]
@@ -764,7 +791,7 @@ mod tests {
         run.tick();
         run.ops();
         let now = run.now();
-        run.daemon.request(Request::Identify(4), now);
+        run.daemon.request(Request::Identify(6), now);
         run.daemon.request(Request::Identify(99), now);
         run.tick();
         assert_eq!(run.ops(), vec![]);
@@ -780,13 +807,13 @@ mod tests {
         let mut run = Run::new(warm());
         run.tick();
         run.ops();
-        let mut config = Config::balanced();
-        config.channels.retain(|channel| channel.index != 6);
+        let mut config = Config::example();
+        config.channels.retain(|channel| channel.index != 4);
         run.daemon.apply_config(Ok((config, 7)));
         let status = run.tick();
-        assert_eq!(run.ops(), vec![Op::Restore(6, 134)]);
+        assert_eq!(run.ops(), vec![Op::Restore(4, 132)]);
         assert_eq!(status.config_mtime, 7);
-        assert!(!run.daemon.is_taken(6));
+        assert!(!run.daemon.is_taken(4));
     }
 
     #[test]
@@ -798,7 +825,7 @@ mod tests {
         assert_eq!(status.state(), EngineState::ConfigError);
         assert!(status.message().contains("line 3"));
         assert_eq!(run.daemon.mode(), Mode::Controlling);
-        run.daemon.apply_config(Ok((Config::balanced(), 9)));
+        run.daemon.apply_config(Ok((Config::example(), 9)));
         assert_eq!(run.tick().state(), EngineState::Running);
     }
 

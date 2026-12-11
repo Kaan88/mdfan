@@ -1,7 +1,12 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 //! `mdfan`: the fan control window. One host window over the config in
 //! `%APPDATA%\mdfan\config.toml` and the engine's shared status block. `--demo` feeds the same
-//! window from an in-process fake engine, so it runs without the engine. `--seconds N` closes the
-//! window after N seconds (a smoke run). The process exits when the window closes.
+//! window from an in-process fake engine, so it runs without the engine. `--seconds N` closes
+//! the window after N seconds (a smoke run). The process exits when the window closes.
+//!
+//! A Windows GUI program (no console): anything the user must hear comes up as a message box,
+//! not on stdout. One main window per kind: a second start raises the one that is open
+//! (`single`) and exits; the demo has a mutex of its own and may run beside the real window.
 //!
 //! Nothing here touches hardware: the window reads the engine's status block and posts it three
 //! messages; reading the sensors and writing the fans is the engine's.
@@ -10,12 +15,18 @@ mod app;
 mod demo;
 mod engine;
 mod logic;
-#[cfg(test)]
 mod shots;
 mod shm;
+mod single;
+
+use std::ptr;
 
 use fanctl_core::config::{Config, config_path};
+use fanctl_core::control::{DEMO_WINDOW_MUTEX, WINDOW_MUTEX, WINDOW_TITLE};
 use mdshared_ui::host;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+};
 
 use crate::app::{FanApp, host_config};
 use crate::logic::{BuiltIn, expand_channels};
@@ -28,32 +39,41 @@ struct Loaded {
     error: Option<String>,
 }
 
-/// `config_path()`, read: a missing file is the built-in balanced default ("not saved yet"); a
-/// file that does not parse is the default too, with the error shown, and the file itself is
-/// left alone.
+/// `config_path()`, read: a missing file is the built-in generic default ("not saved yet"; the
+/// same `Config::generic()` the engine starts from); a file that does not parse is the default
+/// too, with the error shown, and the file itself is left alone.
 fn load() -> Loaded {
-    let balanced = || Config::balanced();
+    let default = || Config::generic();
     let Some(path) = config_path() else {
-        return Loaded { config: balanced(), fresh: true, error: None };
+        return Loaded { config: default(), fresh: true, error: None };
     };
     match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Loaded { config: balanced(), fresh: true, error: None }
+            Loaded { config: default(), fresh: true, error: None }
         }
         Err(e) => Loaded {
-            config: balanced(),
+            config: default(),
             fresh: false,
             error: Some(format!("reading {} failed: {e}", path.display())),
         },
         Ok(text) => match Config::from_toml(&text) {
             Ok(config) => Loaded { config, fresh: false, error: None },
             Err(e) => Loaded {
-                config: balanced(),
+                config: default(),
                 fresh: false,
                 error: Some(format!("{} did not parse: {e}", path.display())),
             },
         },
     }
+}
+
+/// Tells the user something without a console (a GUI program has none): a message box.
+fn tell(text: &str, error: bool) {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = WINDOW_TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+    let style = MB_OK | MB_SETFOREGROUND | if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    // SAFETY: both strings are NUL-terminated.
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style) };
 }
 
 /// The command line: `--demo`, `--demo-missing cpu|gpu` (the demo loses that reading), and
@@ -73,10 +93,13 @@ fn parse_args() -> Args {
             "--demo-missing" => match iter.next().as_deref() {
                 Some("cpu") => args.missing = Some(BuiltIn::Cpu),
                 Some("gpu") => args.missing = Some(BuiltIn::Gpu),
-                other => eprintln!("mdfan: --demo-missing takes cpu or gpu, not {other:?}"),
+                other => tell(&format!("mdfan: --demo-missing takes cpu or gpu, not {other:?}"), true),
             },
             "--seconds" => args.seconds = iter.next().and_then(|s| s.parse().ok()),
-            other => eprintln!("mdfan: unknown argument {other:?} (use --demo, --demo-missing <cpu|gpu>, --seconds N)"),
+            other => tell(
+                &format!("mdfan: unknown argument {other:?} (use --demo, --demo-missing <cpu|gpu>, --seconds N)"),
+                true,
+            ),
         }
     }
     args
@@ -84,10 +107,21 @@ fn parse_args() -> Args {
 
 fn main() {
     let args = parse_args();
+    // One window per kind: claim the mutex before anything else. When another window of this
+    // kind is open already, it was raised and this one exits. A failed mutex is no reason to
+    // refuse to open.
+    let claim = match single::claim(if args.demo { DEMO_WINDOW_MUTEX } else { WINDOW_MUTEX }) {
+        single::Claim::Other => return,
+        single::Claim::Held(guard) => Some(guard),
+        single::Claim::Failed => None,
+    };
     let loaded = load();
+    // The demo shows the fuller example config; without it, what was loaded (the built-in
+    // default when there is no file yet).
+    let base = if args.demo { Config::example() } else { loaded.config };
     let config = Config {
-        channels: expand_channels(loaded.config.channels),
-        ..loaded.config
+        channels: expand_channels(base.channels),
+        ..base
     };
     let missing = args.missing.filter(|_| args.demo);
 
@@ -102,9 +136,10 @@ fn main() {
     let app = FanApp::new(config, loaded.fresh, loaded.error, source, args.seconds)
         .with_place(mdshared_app::settings::default_settings_path("mdfan"));
 
-    let title = if args.demo { "mdfan (demo)" } else { "mdfan" };
-    if let Err(e) = host::run(host_config(title), app) {
-        eprintln!("mdfan: {e}");
+    let title = if args.demo { format!("{WINDOW_TITLE} (demo)") } else { WINDOW_TITLE.to_string() };
+    if let Err(e) = host::run(host_config(&title), app) {
+        tell(&format!("mdfan: {e}"), true);
         std::process::exit(1);
     }
+    drop(claim);
 }

@@ -1,3 +1,13 @@
+# The config mdfan starts from when there is no %APPDATA%\mdfan\config.toml yet
+# (Config::generic() in crates/fanctl-core/src/config.rs): the CPU header and the pump follow
+# their curves, every system header stays on BIOS control until you assign it on the Fans page,
+# and nothing reads the GPU (a missing GPU reading counts as 100 °C, which would send fans to
+# full speed on machines without an NVIDIA card).
+#
+# Copy this file to %APPDATA%\mdfan\config.toml and edit it (the window's Apply writes the same
+# format). A fuller example config lives in the code as Config::example(); the demo and the
+# screenshots run on it.
+
 poll_interval_ms = 1000
 
 [[sensor]]
@@ -6,28 +16,10 @@ kind = "time_average"
 source = "cpu_package"
 time_window_seconds = 20
 
-[[sensor]]
-name = "GPU Avg"
-kind = "time_average"
-source = "gpu_core"
-time_window_seconds = 10
-
-[[sensor]]
-name = "CPU+GPU Avg"
-kind = "mix"
-mix_function = "avg"
-sources = ["CPU Avg", "GPU Avg"]
-
-[[sensor]]
-name = "Case Temp"
-kind = "mix"
-mix_function = "max"
-sources = ["CPU+GPU Avg", "GPU Avg"]
-
 [[profile]]
-name = "Radiator"
+name = "CPU"
 sensor = "CPU Avg"
-speed_profile = [[20.0, 25], [55.0, 25], [70.0, 35], [80.0, 45], [88.0, 55], [93.0, 70], [98.0, 100]]
+speed_profile = [[20.0, 30], [50.0, 30], [65.0, 40], [75.0, 55], [85.0, 80], [92.0, 100]]
 
 [profile.function]
 step_size_min = 1
@@ -44,17 +36,18 @@ only_downward = false
 response_delay = 3
 deviance_decreasing = 4.0
 response_delay_decreasing = 8
+ignore_hysteresis_at_limits = true
 
 [[profile]]
 name = "Pump"
 sensor = "CPU Avg"
-speed_profile = [[20.0, 60], [65.0, 60], [85.0, 75], [95.0, 100]]
+speed_profile = [[20.0, 70], [60.0, 70], [80.0, 85], [90.0, 100]]
 
 [profile.function]
 step_size_min = 1
-step_size_max = 5
+step_size_max = 4
 step_size_min_decreasing = 1
-step_size_max_decreasing = 3
+step_size_max_decreasing = 2
 threshold_hopping = true
 bypass_min_at_extremes = false
 
@@ -63,13 +56,14 @@ f_type = "standard"
 deviance = 2.0
 only_downward = false
 response_delay = 3
-deviance_decreasing = 5.0
-response_delay_decreasing = 10
+deviance_decreasing = 4.0
+response_delay_decreasing = 8
+ignore_hysteresis_at_limits = true
 
 [[profile]]
 name = "Case"
-sensor = "Case Temp"
-speed_profile = [[20.0, 30], [50.0, 30], [60.0, 35], [70.0, 45], [78.0, 58], [85.0, 75], [92.0, 100]]
+sensor = "CPU Avg"
+speed_profile = [[20.0, 30], [55.0, 30], [70.0, 40], [80.0, 55], [88.0, 75], [95.0, 100]]
 
 [profile.function]
 step_size_min = 1
@@ -86,30 +80,29 @@ only_downward = false
 response_delay = 3
 deviance_decreasing = 4.0
 response_delay_decreasing = 8
+ignore_hysteresis_at_limits = true
 
 [[channel]]
 index = 0
-name = "Radiator"
-profile = "Radiator"
-min_duty = 25
+name = "CPU_FAN"
+profile = "CPU"
+min_duty = 30
 
 [[channel]]
 index = 1
-name = "Pump"
+name = "PUMP_FAN"
 profile = "Pump"
-min_duty = 58
+min_duty = 60
 
 [[channel]]
 index = 2
-name = "Back"
-profile = "Case"
-min_duty = 30
+name = "SYS_FAN1"
+min_duty = 0
 
 [[channel]]
 index = 3
-name = "Bottom"
-profile = "Case"
-min_duty = 30
+name = "SYS_FAN2"
+min_duty = 0
 
 [[channel]]
 index = 4
@@ -118,15 +111,13 @@ min_duty = 0
 
 [[channel]]
 index = 5
-name = "Side Middle"
-profile = "Case"
-min_duty = 30
+name = "SYS_FAN4"
+min_duty = 0
 
 [[channel]]
 index = 6
-name = "Side"
-profile = "Case"
-min_duty = 30
+name = "SYS_FAN5"
+min_duty = 0
 
 [[channel]]
 index = 7

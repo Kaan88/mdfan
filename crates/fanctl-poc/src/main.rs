@@ -32,16 +32,17 @@ use fanctl_hw::nct6687d::{Nct6687D, Snapshot, decode_mode, pwm_percent};
 use fanctl_hw::pawnio::{self, PawnDll, PawnError};
 use fanctl_hw::superio::{DetectedChip, LpcPort, detect_nct6687d};
 
-/// Fan headers and labels for this board (PLAN.md channel table).
+/// Fan headers and neutral labels for this board's NCT6687D channels (what is plugged into
+/// each header is the user's business, not the tool's).
 pub(crate) const CHANNELS: [(&str, &str); 8] = [
-    ("CPU_FAN", "Radiator"),
+    ("CPU_FAN", "CPU cooler"),
     ("PUMP_FAN", "Pump"),
-    ("SYS_FAN1", "Back"),
-    ("SYS_FAN2", "Bottom"),
-    ("SYS_FAN3", "(empty)"),
-    ("SYS_FAN4", "Side Middle"),
-    ("SYS_FAN5", "Side"),
-    ("SYS_FAN6", "(empty)"),
+    ("SYS_FAN1", "System 1"),
+    ("SYS_FAN2", "System 2"),
+    ("SYS_FAN3", "System 3"),
+    ("SYS_FAN4", "System 4"),
+    ("SYS_FAN5", "System 5"),
+    ("SYS_FAN6", "System 6"),
 ];
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -358,19 +359,19 @@ mod tests {
     use fanctl_hw::nct6687d::FanMode;
 
     #[test]
-    fn channel_table_matches_plan() {
+    fn channel_table_matches_the_board() {
         let expected = [
-            ("CPU_FAN", "Radiator"),
+            ("CPU_FAN", "CPU cooler"),
             ("PUMP_FAN", "Pump"),
-            ("SYS_FAN1", "Back"),
-            ("SYS_FAN2", "Bottom"),
-            ("SYS_FAN3", "(empty)"),
-            ("SYS_FAN4", "Side Middle"),
-            ("SYS_FAN5", "Side"),
-            ("SYS_FAN6", "(empty)"),
+            ("SYS_FAN1", "System 1"),
+            ("SYS_FAN2", "System 2"),
+            ("SYS_FAN3", "System 3"),
+            ("SYS_FAN4", "System 4"),
+            ("SYS_FAN5", "System 5"),
+            ("SYS_FAN6", "System 6"),
         ];
         assert_eq!(CHANNELS, expected);
-        // Table indices match the NCT6687D fan/control indices (PLAN.md).
+        // Table indices match the NCT6687D fan/control indices.
         for (index, _) in CHANNELS.iter().enumerate() {
             assert_eq!(decode_mode(1 << index, index), FanMode::Manual);
         }

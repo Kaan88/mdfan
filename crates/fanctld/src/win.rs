@@ -10,16 +10,20 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_Q
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, OpenProcessToken, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetClassNameW, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, KillTimer, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow,
+    TranslateMessage, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
+
+use fanctl_core::control::{ENGINE_WINDOW_CLASS, image_path_is_window_exe, is_window_title};
 
 pub type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -207,6 +211,75 @@ pub fn find_engine_window(class: &str) -> Option<HWND> {
     // SAFETY: NUL-terminated class name; no title filter.
     let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     (!hwnd.is_null()).then_some(hwnd)
+}
+
+/// How much of a title or a class name is enough to tell a window by.
+const TEXT_CCH: usize = 128;
+/// A full image path is at most this many UTF-16 units (the room `GetModuleFileNameW`
+/// documents for its own buffer).
+const PATH_CCH: usize = 1024;
+
+/// The first top-level window of another `mdfan.exe` process whose title names the mdfan
+/// window (`fanctl_core::control::is_window_title`); the engine's own hidden window, whose
+/// title starts with "mdfan" too, is excluded by its class. `Some` even when it is minimised.
+pub fn find_mdfan_window() -> Option<HWND> {
+    let mut found: Option<HWND> = None;
+    let lparam: LPARAM = &mut found as *mut Option<HWND> as isize;
+    // SAFETY: the callback runs before the call returns and only touches `found`.
+    unsafe { EnumWindows(Some(enum_proc), lparam) };
+    found
+}
+
+/// Restores and brings to the front a minimised window, then gives it the focus.
+pub fn raise_window(hwnd: HWND) {
+    // SAFETY: a window handle is safe to use even if it has gone away meanwhile.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Whether `pid` runs `mdfan.exe` (whatever folder it lives in).
+fn process_is_window_exe(pid: u32) -> bool {
+    // SAFETY: the handle is closed below; the query right is the least that works here.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut path = [0u16; PATH_CCH];
+        let mut len = PATH_CCH as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        ok != 0 && image_path_is_window_exe(&path[..(len as usize).min(PATH_CCH)])
+    }
+}
+
+/// SAFETY: each call reads into buffers of the length given and reports what it wrote, and
+/// `lparam` is the `Option<HWND>` the caller passed, alive for the whole enumeration.
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    unsafe {
+        let found = &mut *(lparam as *mut Option<HWND>);
+        let mut title = [0u16; TEXT_CCH];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), TEXT_CCH as i32) as usize;
+        if !is_window_title(&String::from_utf16_lossy(&title[..len.min(TEXT_CCH)])) {
+            return 1; // keep enumerating
+        }
+        let mut class = [0u16; TEXT_CCH];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), TEXT_CCH as i32) as usize;
+        if String::from_utf16_lossy(&class[..len.min(TEXT_CCH)]) == ENGINE_WINDOW_CLASS {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() || !process_is_window_exe(pid) {
+            return 1;
+        }
+        *found = Some(hwnd);
+        0 // found: stop
+    }
 }
 
 pub fn post(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {

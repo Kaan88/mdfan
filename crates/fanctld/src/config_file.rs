@@ -57,13 +57,13 @@ impl ConfigFile {
         })
     }
 
-    /// The config to start with: the file, or the built-in default when there is none. A file
-    /// that is refused also starts the default, with the error to show.
+    /// The config to start with: the file, or the built-in default (`Config::generic()`) when
+    /// there is none. A file that is refused also starts the default, with the error to show.
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
             Some(Ok((config, mtime))) => (config, mtime, None),
-            Some(Err(error)) => (Config::balanced(), 0, Some(error)),
-            None => (Config::balanced(), 0, None),
+            Some(Err(error)) => (Config::generic(), 0, Some(error)),
+            None => (Config::generic(), 0, None),
         }
     }
 
@@ -88,7 +88,7 @@ impl ConfigFile {
         self.io_failures = 0;
         let Some(text) = text else {
             self.seen = 0;
-            return Some(Ok((Config::balanced(), 0)));
+            return Some(Ok((Config::generic(), 0)));
         };
         self.seen = mtime;
         Some(Config::from_toml(&text).map(|config| (config, mtime)).map_err(|error| format!("config.toml: {error}")))
@@ -117,7 +117,7 @@ mod tests {
         assert!(matches!(file.poll(), Some(Ok((_, 0)))));
         assert!(file.poll().is_none());
 
-        std::fs::write(&path, Config::balanced().to_toml()).unwrap();
+        std::fs::write(&path, Config::example().to_toml()).unwrap();
         assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
         assert!(file.poll().is_none());
 
@@ -147,7 +147,7 @@ mod tests {
 
         // It becomes readable: applied at once.
         std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, Config::balanced().to_toml()).unwrap();
+        std::fs::write(&path, Config::example().to_toml()).unwrap();
         assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }

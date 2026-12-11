@@ -74,6 +74,17 @@ pub(crate) fn response_delay_decreasing(function: &Function) -> Option<u8> {
     }
 }
 
+/// Fan Control's `IgnoreHysteresisAtLimits`: at the curve's ends the hysteresis band is
+/// skipped, while the response delay still applies. False when unset.
+pub(crate) fn ignore_hysteresis_at_limits(function: &Function) -> bool {
+    match &function.kind {
+        FunctionKind::Standard { ignore_hysteresis_at_limits, .. } => {
+            ignore_hysteresis_at_limits.unwrap_or(false)
+        }
+        FunctionKind::Identity => false,
+    }
+}
+
 fn window_len(response_delay_secs: u8, poll_rate: f64) -> usize {
     let len = (f64::from(response_delay_secs) / poll_rate).ceil() as u8;
     usize::from(MIN_TEMP_HIST_STACK_SIZE.max(len))
@@ -282,6 +293,7 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
     }
     let last = state.last_applied_temp;
     let held = held_temp(state);
+    let at_curve_limit = held_at_curve_limit(state, data);
     if data.safety_latch_triggered {
         if data.profile.config.function.threshold_hopping {
             // Hop over the band: apply whatever level has held, however small the change.
@@ -291,7 +303,7 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
             // Re-apply the last applied temp, which keeps the hysteresis thresholds.
             data.temp = Some(last);
         }
-    } else if held > last + deviance_up || held < last - deviance_down {
+    } else if at_curve_limit.is_some() || held > last + deviance_up || held < last - deviance_down {
         data.temp = Some(held);
         state.last_applied_temp = held;
     } else if should_continue_stepping(state, data) {
@@ -302,6 +314,17 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
     }
 }
 
+/// The lowest (or highest) of the `n` newest readings; `None` when the stack does not fill the
+/// window yet, which has not held.
+fn window_extreme(stack: &VecDeque<f64>, n: usize, lowest: bool) -> Option<f64> {
+    let window = (stack.len() >= n).then(|| stack.iter().skip(stack.len() - n).copied())?;
+    Some(if lowest {
+        window.fold(f64::INFINITY, f64::min)
+    } else {
+        window.fold(f64::NEG_INFINITY, f64::max)
+    })
+}
+
 /// mdfan: the temperature that has held on one side of `last_applied_temp` for a whole response
 /// window. When every reading of the up window is above it, the lowest of them (the level that
 /// held throughout); when every reading of the down window is below it, the highest of them;
@@ -310,18 +333,50 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
 fn held_temp(state: &StandardState) -> f64 {
     let last = state.last_applied_temp;
     let stack = &state.temp_hist_stack;
-    let newest = |n: usize| (stack.len() >= n).then(|| stack.iter().skip(stack.len() - n).copied());
-    if let Some(lowest) = newest(state.up_window).map(|w| w.fold(f64::INFINITY, f64::min))
+    if let Some(lowest) = window_extreme(stack, state.up_window, true)
         && lowest > last
     {
         return lowest;
     }
-    if let Some(highest) = newest(state.down_window).map(|w| w.fold(f64::NEG_INFINITY, f64::max))
+    if let Some(highest) = window_extreme(stack, state.down_window, false)
         && highest < last
     {
         return highest;
     }
     last
+}
+
+/// Fan Control's `IgnoreHysteresisAtLimits` (docs/FANCONTROL-FINDINGS.md, `docs/03-engine.md`
+/// §2.2 of the decompiled notes): while the input temperature sits at or beyond one of the
+/// curve's end temperatures, the deviance band no longer holds the duty — but the response
+/// delay still does. Fan Control implements that by ticking its response-time counters every
+/// tick the reading is at a limit and firing when one runs out; here the same rule reads as
+/// "every reading of the direction's window is at that end", so a reading that held at the end
+/// for a whole window applies within the response delay (`up_window` on the way up,
+/// `down_window` on the way down), and a spike that ended inside the window never does —
+/// mdfan's held-window filter, kept on purpose (see `apply_hysteresis`).
+///
+/// `Some(level)` only for an actual change (the level past `last_applied_temp`): once the
+/// applied duty sits on the end of the curve, re-applying it would write the same duty every
+/// tick. The step limits apply downstream, as always.
+fn held_at_curve_limit(state: &StandardState, data: &ChainData) -> Option<f64> {
+    if !ignore_hysteresis_at_limits(&data.profile.config.function) {
+        return None;
+    }
+    let (_, top) = data.profile.limits?;
+    let newest = *state.temp_hist_stack.back()?;
+    let stack = &state.temp_hist_stack;
+    let level = if newest >= top {
+        // At the top end: the level that held for the whole up window, at or above the end.
+        let lowest = window_extreme(stack, state.up_window, true)?;
+        (lowest >= top && lowest > state.last_applied_temp).then_some(lowest)
+    } else {
+        let (bottom, _) = data.profile.limits?;
+        // At the bottom end: the level that held for the whole down window, at or below it.
+        let highest = window_extreme(stack, state.down_window, false)?;
+        (highest <= bottom && highest < state.last_applied_temp).then_some(highest)
+    };
+    level.filter(|&level| level != state.last_applied_temp)
 }
 
 /// CoolerControl's `should_bypass_for_upward_temp`: bypasses the hysteresis stack when
@@ -1021,6 +1076,7 @@ mod tests {
                 response_delay: Some(5),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };
@@ -1149,6 +1205,7 @@ mod tests {
                 response_delay: Some(5),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };
@@ -1226,6 +1283,7 @@ mod tests {
                 response_delay: Some(5),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };
@@ -1428,6 +1486,7 @@ mod tests {
                 response_delay: Some(0),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };
@@ -1446,6 +1505,7 @@ mod tests {
                 response_delay: Some(5),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };
@@ -1463,6 +1523,7 @@ mod tests {
                 response_delay: Some(3),
                 deviance_decreasing: None,
                 response_delay_decreasing: None,
+                ignore_hysteresis_at_limits: None,
             },
             ..Default::default()
         };

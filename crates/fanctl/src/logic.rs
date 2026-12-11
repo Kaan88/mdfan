@@ -131,7 +131,7 @@ pub enum EngineView {
     ConfigError(String),
     /// Running, but the fans are with the BIOS until it resumes. The message says why.
     Paused(String),
-    /// Waiting for the first GPU reading; no fan is taken yet.
+    /// Waiting for the first control tick.
     Starting,
     /// The engine runs but could not read the hardware: nothing is controlled.
     Failed(String),
@@ -670,7 +670,7 @@ pub fn fan_rows(
             } else {
                 Duty::None
             };
-            let speed = if reading { fan_speed(header, channel, live().map(|c| c.rpm)) } else { Speed::None };
+            let speed = if reading { fan_speed(header, channel, live().filter(|c| c.rpm_valid == 1).map(|c| c.rpm)) } else { Speed::None };
             FanRow {
                 name: channel.map_or_else(|| spare_name(i), |c| c.name.clone()),
                 header: header.name.to_owned(),
@@ -689,7 +689,9 @@ pub fn fan_rows(
 /// "6 of 8 on mdfan control", or "all 8 on BIOS control".
 pub fn fan_summary(rows: &[FanRow]) -> String {
     let driven = rows.iter().filter(|r| r.clickable).count();
-    if driven == 0 {
+    if driven == 0 && rows.iter().any(|row| !matches!(row.duty, Duty::Bios(_))) {
+        "Header ownership unconfirmed".into()
+    } else if driven == 0 {
         format!("all {} on BIOS control", rows.len())
     } else {
         format!("{driven} of {} on mdfan control", rows.len())
@@ -839,7 +841,7 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
         EngineView::Starting => Banner {
             severity: Severity::Info,
             title: "The engine is starting".into(),
-            message: "Waiting for the first GPU reading; no fan is taken until there is one.".into(),
+            message: "Waiting for the first control tick.".into(),
             action: None,
         },
         EngineView::Running => return None,

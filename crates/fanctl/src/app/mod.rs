@@ -2244,6 +2244,9 @@ impl FanApp {
             cx.request_redraw_all();
             return;
         };
+        if old_status.as_ref().map(|s| s.config_revision) != self.status.as_ref().map(|s| s.config_revision) {
+            cx.request_redraw(layout.footer_text);
+        }
         // A state that changed the banner's presence or height moves the whole Overview.
         if self.page == Page::Overview {
             let banner_moved = old_overview.banner.as_ref().map(|b| (&b.title, &b.message, &b.action))

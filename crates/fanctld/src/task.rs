@@ -151,6 +151,7 @@ fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32
     use fanctl_core::status::EngineState;
     if block.tick == 0 || block.pid == 0 || Some(block.pid) == previous || block.unix_ms < since { return None; }
     match block.state() {
+        EngineState::Running if !block.message().is_empty() => Some(Err(format!("Engine reported a startup error: {}", block.message()))),
         EngineState::Running | EngineState::Paused => Some(Ok(())),
         EngineState::Starting => None,
         EngineState::Failed if block.message().contains("Waiting for the selected configuration.") => None,
@@ -175,6 +176,8 @@ mod tests {
         assert!(startup_result(&b, Some(42), 1).is_none());
         assert!(startup_result(&b, None, 51).is_none());
         assert_eq!(startup_result(&b, Some(41), 50), Some(Ok(())));
+        b.set_message("writing CPU_FAN failed");
+        assert!(startup_result(&b, None, 50).unwrap().is_err());
         b.state = EngineState::Failed as u32;
         b.set_message("Unsupported board");
         assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));

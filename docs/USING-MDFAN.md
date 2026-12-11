@@ -82,3 +82,5 @@ Fan Control imports round each minimum up and give a follower the highest minimu
 History uses matching line patterns in the plot and legend. High contrast uses the theme text color for every trace.
 
 Opening the window again raises the existing editor. A second launch waits up to three seconds for an editor that is starting and reports an error if it cannot confirm the editor lock or locate its window.
+
+Overview reports unconfirmed ownership when any header lacks a verified BIOS reading and no mdfan duty is known. Missing tach samples leave the speed cell empty. Setup treats a new engine reporting a write failure as a failed startup.

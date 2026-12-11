@@ -756,6 +756,7 @@ mod tests {
         busy: bool,
         fail_writes: bool,
         fail_restores: bool,
+        panic_restoring: Option<usize>,
         manual: u16,
         stopped: u16,
         ops: Vec<Op>,
@@ -804,6 +805,7 @@ mod tests {
             Ok(())
         }
         fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {
+            assert_ne!(self.panic_restoring, Some(channel), "injected restore panic");
             if self.fail_restores {
                 return Err("bus busy".into());
             }
@@ -1502,6 +1504,17 @@ mod tests {
         assert_eq!(run.daemon.mode(), Mode::Controlling);
         run.daemon.apply_config(Ok((Config::example(), 9)));
         assert_eq!(run.tick().state(), EngineState::Running);
+    }
+
+    #[test]
+    fn one_panicking_restore_does_not_skip_other_headers() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.board().panic_restoring = Some(0);
+        let block = *run.daemon.shutdown("test");
+        assert_eq!(run.board().manual, 1);
+        assert_eq!(block.channels[0].manual, 1);
+        assert!(block.message().contains("could not be given back"));
     }
 
     #[test]

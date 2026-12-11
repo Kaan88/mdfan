@@ -687,7 +687,7 @@ fn with_no_engine_the_rows_say_their_profile_is_off() {
         assert_eq!(rows[0].tone, RowTone::Outline);
         assert_eq!((rows[0].duty, rows[0].speed), (Duty::None, Speed::None));
         assert!(!rows[0].clickable);
-        assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
+        assert_eq!(fan_summary(&rows), "Header ownership unconfirmed");
     }
 }
 
@@ -716,6 +716,12 @@ fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     assert_eq!(rows[5].duty, Duty::Bios(0.0));
     assert_eq!(rows[5].speed, Speed::None);
     assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
+    block.channels[0].manual = 1;
+    block.channels[0].rpm_valid = 0;
+    let uncertain = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
+    assert_eq!(uncertain[0].chip, "Manual");
+    assert_eq!((uncertain[0].duty, uncertain[0].speed), (Duty::None, Speed::None));
+    assert_eq!(fan_summary(&uncertain), "Header ownership unconfirmed");
     // A stale block is an engine off: the cells go empty again.
     let mut stale = block;
     stale.unix_ms = NOW - STALE_MS - 1;

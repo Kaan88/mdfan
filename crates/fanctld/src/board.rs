@@ -10,7 +10,7 @@ use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
 use fanctl_hw::pawnio::{PawnDll, PawnError};
 
-use crate::daemon::{Board, Reconciled};
+use crate::daemon::{Board, Reconciled, WriteFailure};
 use crate::procs;
 
 /// LHM holds the ISA bus mutex 100 ms around detection.
@@ -76,14 +76,19 @@ impl Board for RealBoard {
         Some(snapshot)
     }
 
-    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), String> {
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
         if saved.is_none() || resave {
+            // Fan Control may have started while this waited for the bus.
+            let running = self.processes.is_running(FAN_CONTROL_EXE);
+            if running != Some(false) {
+                return Err(WriteFailure::FanControl(running));
+            }
             let original = self.chip.save(channel)?;
             fanctl_core::ownership::mark_header(channel, true).map_err(|e| format!("arming recovery: {e}"))?;
             *saved = Some(original);
         }
-        self.chip.write(channel, raw)
+        Ok(self.chip.write(channel, raw)?)
     }
 
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {

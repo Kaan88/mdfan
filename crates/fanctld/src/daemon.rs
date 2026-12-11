@@ -104,7 +104,9 @@ pub trait Board {
     /// after the firmware took the header back), then issue the manual command. The slot changes
     /// only once a fresh save succeeded, so a failure before that keeps the earlier save and
     /// with it the hand-back that clears the durable record.
-    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), String>;
+    /// Taking a header (an empty slot or `resave`) checks for Fan Control again once the bus
+    /// lock is held, right before the first manual write: the lock wait can last 250 ms.
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure>;
     /// Hand one header back to BIOS auto, using its saved state.
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
@@ -113,6 +115,21 @@ pub trait Board {
     /// pending mask: release it to automatic mode, confirm that by readback, then clear its
     /// record. One outcome per recorded index; `Err` when the mask or the bus was unavailable.
     fn reconcile_recorded(&mut self) -> Result<Reconciled, String>;
+}
+
+/// Why a manual write did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteFailure {
+    /// Fan Control is running, or the process scan was incomplete, under the bus lock before
+    /// the header was taken. Nothing was saved or written.
+    FanControl(Option<bool>),
+    Hardware(String),
+}
+
+impl From<String> for WriteFailure {
+    fn from(error: String) -> Self {
+        WriteFailure::Hardware(error)
+    }
 }
 
 /// One outcome per header index found in the durable pending mask.
@@ -603,7 +620,11 @@ impl<B: Board> Daemon<B> {
                         self.stalls[channel].taken_at.get_or_insert(now);
                         self.recovered(channel);
                     }
-                    Err(error) => {
+                    Err(WriteFailure::FanControl(running)) => {
+                        self.yield_to_fan_control(now, running);
+                        break;
+                    }
+                    Err(WriteFailure::Hardware(error)) => {
                         self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel)));
                         continue;
                     }
@@ -647,22 +668,23 @@ impl<B: Board> Daemon<B> {
         std::mem::take(&mut self.alerts)
     }
 
-    fn write(&mut self, channel: usize, raw: u8, resave: bool) -> Result<(), String> {
+    fn write(&mut self, channel: usize, raw: u8, resave: bool) -> Result<(), WriteFailure> {
         match self.board.write(channel, raw, &mut self.saved[channel], resave) {
             Ok(()) => {
                 self.last_raw[channel] = Some(raw);
                 Ok(())
             }
-            Err(error) => {
+            Err(refused @ WriteFailure::FanControl(_)) => Err(refused),
+            Err(WriteFailure::Hardware(error)) => {
                 self.last_raw[channel] = None;
                 if let Some(saved) = self.saved[channel].as_ref() {
                     if let Err(rollback) = self.board.restore(channel, saved) {
-                        return Err(format!("{error}; rollback failed: {rollback}"));
+                        return Err(WriteFailure::Hardware(format!("{error}; rollback failed: {rollback}")));
                     }
                     self.saved[channel] = None;
                     self.stalls[channel] = StallWatch::default();
                 }
-                Err(error)
+                Err(WriteFailure::Hardware(error))
             }
         }
     }
@@ -876,6 +898,8 @@ mod tests {
         records_unreadable: bool,
         /// A write fails before saving anything (a bus lock timeout).
         write_busy: bool,
+        /// Fan Control starts while the write waits for the bus.
+        fan_control_starts_on_lock: bool,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -908,9 +932,13 @@ mod tests {
                 error: None,
             })
         }
-        fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), String> {
+        fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), WriteFailure> {
             if self.write_busy {
-                return Err("the bus is busy".into());
+                return Err("the bus is busy".to_string().into());
+            }
+            if (saved.is_none() || resave) && self.fan_control_starts_on_lock {
+                self.fan_control = true;
+                return Err(WriteFailure::FanControl(Some(true)));
             }
             if saved.is_none() || resave {
                 self.recorded |= 1 << channel;
@@ -919,7 +947,7 @@ mod tests {
             }
             self.manual |= 1 << channel;
             if self.fail_writes {
-                return Err("command failed after setting manual mode".into());
+                return Err("command failed after setting manual mode".to_string().into());
             }
             self.ops.push(Op::Write(channel, raw));
             Ok(())
@@ -1828,5 +1856,14 @@ mod tests {
         assert_eq!(run.daemon.release_all(run.now()), 0);
         assert!(run.ops().contains(&Op::Restore(0, 128)));
         assert_eq!(run.board().recorded, 0, "every durable record cleared by a verified hand-back");
+    }
+
+    #[test]
+    fn fan_control_starting_during_the_bus_wait_prevents_the_first_manual_write() {
+        let mut run = Run::new(Fake { fan_control_starts_on_lock: true, ..warm() });
+        let status = run.tick();
+        assert!(run.ops().is_empty(), "nothing saved or written");
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
+        assert_eq!(status.state(), EngineState::Paused);
     }
 }

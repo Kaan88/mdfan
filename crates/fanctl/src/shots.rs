@@ -11,6 +11,7 @@ mod render {
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
     use fanctl_core::config::{Config, FunctionKind};
+    use fanctl_core::configurations::{Configurations, Name};
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
@@ -32,11 +33,13 @@ mod render {
             None,
             Box::new(DemoStatus::new(Config::example())),
             None,
-        )
+        ).with_configurations(None, Name::default())
     }
 
     fn render(app: &mut FanApp, page: Page, name: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
-        app.go_to_page(page);
+        if app.page != page {
+            app.go_to_page(page);
+        }
         app.set_theme_for_test(dark);
         let (w, h) = size;
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);
@@ -60,7 +63,8 @@ mod render {
     fn setup_shots(tag: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
         let mut config = Config::generic();
         config.profiles.retain(|profile| profile.name != "Case");
-        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None)
+            .with_configurations(None, Name::default());
         let now = std::time::Instant::now();
         let press = |app: &mut FanApp, target| app.setup_press_for_test(target, now);
         app.setup_poll_for_test(now);
@@ -96,11 +100,37 @@ mod render {
         assert_eq!(app.edit.channels[5].profile.as_deref(), Some("Case"));
     }
 
+    struct ShotStore(std::path::PathBuf);
+
+    impl Drop for ShotStore {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn configuration_shots(store: &Configurations, tag: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
+        let mut app = fresh_app().with_configurations(Some(store.clone()), Name::default());
+        app.open_configurations_for_test();
+        render(&mut app, Page::Overview, &format!("configurations{tag}"), dark, dir, size);
+        app.configuration_action_for_test(T::ConfigNew, 0);
+        render(&mut app, Page::Overview, &format!("configuration-new{tag}"), dark, dir, size);
+        app.configuration_action_for_test(T::ConfigCancel, 0);
+        app.edit.channels[0].name = "CPU cooler".into();
+        app.refresh_edits_for_test(logic::unix_now_ms());
+        app.configuration_action_for_test(T::ConfigSwitch, 1);
+        render(&mut app, Page::Overview, &format!("configuration-switch-pending{tag}"), dark, dir, size);
+    }
+
     #[test]
     #[ignore = "writes every screen's PNGs for visual review"]
     fn shots() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
         std::fs::create_dir_all(&dir).unwrap();
+        let scratch = ShotStore(dir.with_file_name(format!(".config-shots-{}", std::process::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let store = Configurations::new(scratch.0.clone());
+        store.initialize(&Config::example()).unwrap();
+        store.create(&Name::parse("Night").unwrap(), &Config::generic()).unwrap();
         let sizes = [("", (W, H)), ("-min", (MIN_W, MIN_H))];
 
         for (dark, theme) in [(false, ""), (true, "-dark")] {
@@ -176,6 +206,7 @@ mod render {
                 render(&mut fans, Page::Overview, &format!("overview-stalled{tag}"), dark, &dir, size);
                 render(&mut fans, Page::Fans, &format!("fans-stalled{tag}"), dark, &dir, size);
                 setup_shots(&tag, dark, &dir, size);
+                configuration_shots(&store, &tag, dark, &dir, size);
             }
         }
     }

@@ -2,11 +2,9 @@
 //! assignments. Field names follow CoolerControl's `setting.rs` (commit 0d73fb9) where the concept
 //! is the same, so the engine port reads naturally.
 //!
-//! Stored as TOML at `%APPDATA%\mdfan\config.toml` (see [`config_path`]). The engine re-reads it
-//! when its modification time changes; the UI writes it atomically (temp file, then rename).
+//! Named TOML files are stored and selected through [`crate::configurations`].
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -490,21 +488,6 @@ fn check_name(errors: &mut Vec<String>, what: &str, name: &str) {
     if name.trim().is_empty() || name.len() > MAX_NAME_LEN {
         errors.push(format!("{what} name \"{name}\" must be 1..={MAX_NAME_LEN} bytes"));
     }
-}
-
-/// `%APPDATA%\mdfan\config.toml`.
-pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("mdfan").join("config.toml"))
-}
-
-/// Write the config atomically: a temp file next to it, then a rename over it.
-pub fn save_atomic(path: &std::path::Path, config: &Config) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, config.to_toml())?;
-    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

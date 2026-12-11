@@ -1,5 +1,6 @@
 //! The tray icon and its menu.
 
+use fanctl_core::configurations::Name;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -7,7 +8,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
-    HICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow,
+    HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow,
     SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 
@@ -132,11 +133,15 @@ impl Tray {
     }
 
     pub fn stall_alert(&self, alert: &StallAlert) {
+        self.balloon(alert.title(), &alert.fan, alert.pump);
+    }
+
+    pub fn balloon(&self, title: &str, message: &str, urgent: bool) {
         let mut data = self.data("");
         data.uFlags = NIF_INFO;
-        data.dwInfoFlags = if alert.pump { NIIF_ERROR } else { NIIF_WARNING };
-        copy_tip(&mut data.szInfoTitle, alert.title());
-        copy_tip(&mut data.szInfo, &alert.fan);
+        data.dwInfoFlags = if urgent { NIIF_ERROR } else { NIIF_WARNING };
+        copy_tip(&mut data.szInfoTitle, title);
+        copy_tip(&mut data.szInfo, message);
         // SAFETY: the structure is fully initialized for our tray icon.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
@@ -158,21 +163,23 @@ impl Drop for Tray {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     Open,
     Pause,
     Resume,
     Exit,
+    Configuration(Name),
 }
 
 const ID_OPEN: usize = 1;
 const ID_PAUSE: usize = 2;
 const ID_RESUME: usize = 3;
 const ID_EXIT: usize = 4;
+const ID_CONFIGURATION: usize = 16;
 
 /// The right-click menu, at the pointer. `paused` picks Pause or Resume.
-pub fn show_menu(hwnd: HWND, paused: bool) -> Option<Choice> {
+pub fn show_menu(hwnd: HWND, paused: bool, names: &[Name], active: Option<&Name>, pending_edits: bool) -> Option<Choice> {
     let open = wide("Open mdfan");
     let pause = wide("Pause control (fans back to BIOS)");
     let resume = wide("Resume control");
@@ -189,6 +196,26 @@ pub fn show_menu(hwnd: HWND, paused: bool) -> Option<Choice> {
         } else {
             AppendMenuW(menu, MF_STRING, ID_PAUSE, pause.as_ptr());
         }
+        if !names.is_empty() {
+            let submenu = CreatePopupMenu();
+            if !submenu.is_null() {
+                if pending_edits {
+                    let pending = wide("Apply or discard pending edits in mdfan");
+                    AppendMenuW(submenu, MF_STRING | MF_GRAYED, 0, pending.as_ptr());
+                    AppendMenuW(submenu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                for (index, name) in names.iter().enumerate() {
+                    let label = wide(name.as_str());
+                    let checked = if active == Some(name) { MF_CHECKED } else { 0 };
+                    let disabled = if pending_edits || checked != 0 { MF_GRAYED } else { 0 };
+                    AppendMenuW(submenu, MF_STRING | checked | disabled, ID_CONFIGURATION + index, label.as_ptr());
+                }
+                let label = wide("Configuration");
+                if AppendMenuW(menu, MF_POPUP, submenu as usize, label.as_ptr()) == 0 {
+                    DestroyMenu(submenu);
+                }
+            }
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_EXIT, exit.as_ptr());
         SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
@@ -204,6 +231,7 @@ pub fn show_menu(hwnd: HWND, paused: bool) -> Option<Choice> {
             ID_PAUSE => Some(Choice::Pause),
             ID_RESUME => Some(Choice::Resume),
             ID_EXIT => Some(Choice::Exit),
+            id if id >= ID_CONFIGURATION => names.get(id - ID_CONFIGURATION).cloned().map(Choice::Configuration),
             _ => None,
         }
     }

@@ -15,6 +15,7 @@
 //! Deliberately not here: the engine (it is another process: `engine` names its window and its
 //! task), the rules of what is shown (`logic`), and a tray icon (the engine's own).
 
+mod configurations;
 mod curves;
 mod fans;
 mod icon;
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use fanctl_core::board::{BoardDescription, BoardIdentity, Header, by_name, unsupported_board};
 use fanctl_core::config::{
     CHANNEL_COUNT, Config, CustomSensor, FunctionKind, MixFunction, SensorKind, SOURCE_CPU_PACKAGE,
-    SOURCE_GPU_CORE, config_path, save_atomic,
+    SOURCE_GPU_CORE,
 };
 use fanctl_core::status::StatusBlock;
 use mdshared_ui::controls::button::{self, Kind, Look as ButtonLook};
@@ -140,6 +141,15 @@ pub enum T {
     SetupName,
     SetupProfile,
     SetupTach,
+    ConfigList,
+    ConfigName,
+    ConfigNew,
+    ConfigRename,
+    ConfigDelete,
+    ConfigSwitch,
+    ConfigConfirm,
+    ConfigDiscard,
+    ConfigCancel,
     // The footer
     Apply,
     Revert,
@@ -178,7 +188,7 @@ const NUMBERS: [T; 11 + CHANNEL_COUNT] = {
 };
 /// Every drop-down: the curve's input, the kind of response, the sensor editor's, and each
 /// header's profile.
-const DROPDOWNS: [T; 7 + CHANNEL_COUNT] = {
+const DROPDOWNS: [T; 8 + CHANNEL_COUNT] = {
     let fixed = [
         T::InputDd,
         T::ResponseKind,
@@ -187,35 +197,37 @@ const DROPDOWNS: [T; 7 + CHANNEL_COUNT] = {
         T::MixFn,
         T::AddSource,
     ];
-    let mut targets = [T::ChanProfile(0); 7 + CHANNEL_COUNT];
+    let mut targets = [T::ChanProfile(0); 8 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
         i += 1;
     }
-    while i < targets.len() - 1 {
+    while i < targets.len() - 2 {
         targets[i] = T::ChanProfile((i - fixed.len()) as u8);
         i += 1;
     }
     targets[i] = T::SetupProfile;
+    targets[i + 1] = T::ConfigList;
     targets
 };
 /// Every text field: the sensor's name and each header's.
-const TEXTS: [T; 2 + CHANNEL_COUNT] = {
+const TEXTS: [T; 3 + CHANNEL_COUNT] = {
     let fixed = [
         T::SensorName,
     ];
-    let mut targets = [T::ChanName(0); 2 + CHANNEL_COUNT];
+    let mut targets = [T::ChanName(0); 3 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
         i += 1;
     }
-    while i < targets.len() - 1 {
+    while i < targets.len() - 2 {
         targets[i] = T::ChanName((i - fixed.len()) as u8);
         i += 1;
     }
     targets[i] = T::SetupName;
+    targets[i + 1] = T::ConfigName;
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
@@ -248,7 +260,7 @@ const NUM_TIMERS: [&str; 11 + CHANNEL_COUNT] = [
     "chan-min-14",
     "chan-min-15",
 ];
-const TXT_TIMERS: [&str; 2 + CHANNEL_COUNT] = [
+const TXT_TIMERS: [&str; 3 + CHANNEL_COUNT] = [
     "sensor-name",
     "chan-name-0",
     "chan-name-1",
@@ -267,6 +279,7 @@ const TXT_TIMERS: [&str; 2 + CHANNEL_COUNT] = [
     "chan-name-14",
     "chan-name-15",
     "setup-name",
+    "configuration-name",
 ];
 
 impl T {
@@ -303,7 +316,9 @@ impl T {
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
-            T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans => return None,
+            T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
+            | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => return None,
         })
     }
 
@@ -335,6 +350,7 @@ impl T {
             T::AddSource => 5,
             T::ChanProfile(i) => 6 + usize::from(i),
             T::SetupProfile => 6 + CHANNEL_COUNT,
+            T::ConfigList => 7 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -344,6 +360,7 @@ impl T {
             T::SensorName => 0,
             T::ChanName(i) => 1 + usize::from(i),
             T::SetupName => 1 + CHANNEL_COUNT,
+            T::ConfigName => 2 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -378,6 +395,8 @@ impl T {
                 | T::SetupNo
                 | T::SetupCancel
                 | T::SetupTach
+                | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+                | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
                 | T::Revert
         )
@@ -411,6 +430,7 @@ pub struct FanApp {
     errors: Vec<String>,
     pub pending: Pending,
     wizard: Option<crate::wizard::Wizard>,
+    configurations: Option<configurations::Manager>,
     // Selections.
     pub cur_profile: usize,
     /// The Standard responses switched to Direct this session, by profile, so going back to
@@ -520,6 +540,7 @@ impl FanApp {
             errors: Vec::new(),
             pending: Pending::default(),
             wizard: None,
+            configurations: None,
             cur_profile: 0,
             response_memory: logic::ResponseMemory::default(),
             cur_sensor: None,
@@ -609,7 +630,7 @@ impl FanApp {
     /// lost from sight on another page.
     fn sync_rail(&mut self) {
         let focused = self.rail.focused();
-        let items = PAGES
+        let mut items: Vec<_> = PAGES
             .iter()
             .enumerate()
             .map(|(i, (icon, label))| {
@@ -620,8 +641,11 @@ impl FanApp {
                 item
             })
             .collect();
+        if self.configurations.is_some() {
+            items.insert(0, rail::Item::new(configurations::RAIL_ID, glyph::FOLDER, "Configurations"));
+        }
         self.rail = Rail::new(items);
-        self.rail.set_selected(self.page.index() as u32);
+        self.rail.set_selected(if self.configurations_open() { configurations::RAIL_ID } else { self.page.index() as u32 });
         self.rail.focus(focused);
     }
 
@@ -930,7 +954,7 @@ impl FanApp {
                     channel.name = name;
                 }
             }
-            T::SetupName => return,
+            T::SetupName | T::ConfigName => return,
             _ => {}
         }
         self.after_edit();
@@ -978,7 +1002,7 @@ impl FanApp {
                 }
             }
             T::SensorKind | T::SensorSource | T::MixFn | T::AddSource => self.choose_sensor(t, choice),
-            T::SetupProfile => return,
+            T::SetupProfile | T::ConfigList => return,
             _ => {}
         }
         self.after_edit();
@@ -1133,6 +1157,7 @@ impl FanApp {
 
     /// Goes to a page, committing the number fields of the one it leaves.
     pub fn go_to_page(&mut self, page: Page) {
+        self.close_configurations();
         if page == self.page {
             return;
         }
@@ -1355,17 +1380,7 @@ impl FanApp {
         }
         match self.edit.validate_for_board(self.description()) {
             Ok(()) => {
-                let result = config_path()
-                    .ok_or_else(|| std::io::Error::other("no %APPDATA% directory"))
-                    .and_then(|path| {
-                        // The first save over a file that did not load keeps the original
-                        // beside it: it did not parse, but it is the user's hand at work.
-                        if self.load_error.is_some() && path.exists() {
-                            let backup = path.with_extension(format!("toml.bad-{}", logic::unix_now_ms() / 1000));
-                            let _ = std::fs::copy(&path, &backup);
-                        }
-                        save_atomic(&path, &self.edit)
-                    });
+                let result = self.save_configuration();
                 match result {
                     Ok(()) => {
                         self.saved = self.edit.clone();
@@ -1475,6 +1490,7 @@ impl FanApp {
         }
         match t {
             T::Pause => !self.overview.pausing,
+            T::ConfigList => !self.dds[T::ConfigList.dd_slot().unwrap()].options().is_empty(),
             T::BannerAction => !self.starting && self.resume_sent.is_none(),
             T::FanRow(i) => self.overview.rows.get(i).is_some_and(|row| row.clickable),
             T::RemovePoint => self.cur_points().len() > 2,
@@ -1492,6 +1508,7 @@ impl FanApp {
             T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
                 || (self.identify_enabled() && !self.identify_busy()),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
+            T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
             T::Apply | T::Revert => !self.pending.is_empty(),
             _ => true,
         }
@@ -1507,7 +1524,7 @@ impl FanApp {
         // An open drop-down takes the event before anything else, so a press or wheel over its
         // list never reaches a control under it (rule 5).
         for t in DROPDOWNS {
-            if t.page() != Some(self.page) {
+            if !self.widget_on_page(t) {
                 continue;
             }
             let Some(slot) = t.dd_slot() else { continue };
@@ -1550,7 +1567,7 @@ impl FanApp {
         }
         // The visible text fields.
         for t in TEXTS {
-            if t.page() != Some(self.page) || !self.enabled(t, layout) {
+            if !self.widget_on_page(t) || !self.enabled(t, layout) {
                 continue;
             }
             let Some(slot) = t.text_slot() else { continue };
@@ -1864,6 +1881,9 @@ impl FanApp {
             }
         }
         let check = |t: T| (self.enabled(t, layout) && layout.rect_of(t).is_some_and(|r| r.contains(x, y))).then_some(t);
+        if self.configurations_open() {
+            return configurations::BUTTONS.into_iter().find_map(check);
+        }
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach].into_iter().find_map(check);
         }
@@ -1954,7 +1974,7 @@ impl FanApp {
             return if hit == number::Hit::Text { Cursor::Text } else { Cursor::Hand };
         }
         for t in TEXTS {
-            if t.page() == Some(self.page)
+            if self.widget_on_page(t)
                 && self.enabled(t, layout)
                 && let Some(r) = layout.rect_of(t)
                 && r.contains(x, y)
@@ -2035,6 +2055,11 @@ impl FanApp {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
+            T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+            | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => {
+                self.configuration_action(t);
+                cx.request_redraw_all();
+            }
             T::Apply => {
                 self.commit_numbers(|_| true);
                 self.do_apply();
@@ -2067,6 +2092,7 @@ impl FanApp {
 
         let old_headers = self.headers();
         self.status = self.source.poll();
+        let configuration_changed = self.poll_configurations();
         let headers = self.headers();
         let headers_changed = headers.len() != old_headers.len() || !std::ptr::eq(headers.as_ptr(), old_headers.as_ptr());
         if headers_changed {
@@ -2079,6 +2105,13 @@ impl FanApp {
         }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
+
+        if configuration_changed || self.configurations_open() {
+            if configuration_changed || old_overview.banner != self.overview.banner {
+                cx.request_redraw_all();
+            }
+            return;
+        }
 
         if self.wizard.is_some() {
             if headers_changed {
@@ -2250,20 +2283,24 @@ impl FanApp {
                 );
             }
         }
-        match self.page {
-            Page::Overview => overview::draw(self, p, &layout, window_focused),
-            Page::Curves => curves::draw(self, p, &layout, caret_on, window_focused),
-            Page::Sensors => sensors::draw(self, p, &layout, caret_on, window_focused),
-            Page::Fans if self.wizard.is_some() => setup::draw(self, p, &layout, caret_on, window_focused),
-            Page::Fans => fans::draw(self, p, &layout, caret_on, window_focused),
-        }
-        if self.page.edits() && self.wizard.is_none() {
-            self.draw_footer(p, &layout, window_focused);
+        if self.configurations_open() {
+            configurations::draw(self, p, &layout, caret_on, window_focused);
+        } else {
+            match self.page {
+                Page::Overview => overview::draw(self, p, &layout, window_focused),
+                Page::Curves => curves::draw(self, p, &layout, caret_on, window_focused),
+                Page::Sensors => sensors::draw(self, p, &layout, caret_on, window_focused),
+                Page::Fans if self.wizard.is_some() => setup::draw(self, p, &layout, caret_on, window_focused),
+                Page::Fans => fans::draw(self, p, &layout, caret_on, window_focused),
+            }
+            if self.page.edits() && self.wizard.is_none() {
+                self.draw_footer(p, &layout, window_focused);
+            }
         }
         // Open drop-down lists and field edit menus, over everything, last (rules 3 and 5).
         let page = Rect::new(0.0, 0.0, w, h);
         for t in DROPDOWNS {
-            if t.page() == Some(self.page)
+            if self.widget_on_page(t)
                 && let Some(slot) = t.dd_slot()
             {
                 dropdown::draw_dropdown_menu(p, &self.pal, &mut self.dds[slot], page);
@@ -2284,6 +2321,14 @@ impl FanApp {
         self.focus.begin_frame();
         self.focus.add(T::Rail);
         let mut stops: Vec<T> = Vec::new();
+        if self.configurations_open() {
+            for t in [T::ConfigList, T::ConfigName].into_iter().chain(configurations::BUTTONS) {
+                if self.enabled(t, layout) {
+                    self.focus.add(t);
+                }
+            }
+            return;
+        }
         if self.page == Page::Fans && self.wizard.is_some() {
             for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
                 if self.enabled(t, layout) {
@@ -2542,6 +2587,7 @@ impl App for FanApp {
         let mut layout = self.layout.take();
         self.handle_event(cx, e, &mut layout);
         self.layout = layout;
+        self.mark_pending_configuration();
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Message>, name: &str) {
@@ -2555,6 +2601,7 @@ impl App for FanApp {
                 } else {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());
+                    self.mark_pending_configuration();
                     self.arm_tick(cx);
                 }
             }
@@ -2719,9 +2766,7 @@ impl FanApp {
                 if button == MouseButton::Left {
                     match self.rail.release(layout.rail, &ui::rail_look(&self.pal, self.high_contrast), x, y) {
                         rail::Outcome::Chose(id) => {
-                            if let Some(&page) = Page::ALL.get(id as usize) {
-                                self.go_to_page(page);
-                            }
+                            self.choose_rail(id);
                             cx.request_redraw_all();
                             return;
                         }
@@ -2801,6 +2846,12 @@ impl FanApp {
                     return;
                 }
                 if k.name == Some(KeyName::Escape) && !k.repeat {
+                    if self.configurations_open() {
+                        self.configuration_action(T::ConfigCancel);
+                        self.set_focus(cx, None);
+                        cx.request_redraw_all();
+                        return;
+                    }
                     if self.wizard.is_some() {
                         self.setup_action(T::SetupCancel, cx.now());
                         self.set_focus(cx, None);
@@ -2818,9 +2869,7 @@ impl FanApp {
                 match t {
                     T::Rail => match self.rail.key(name) {
                         rail::Outcome::Chose(id) => {
-                            if let Some(&page) = Page::ALL.get(id as usize) {
-                                self.go_to_page(page);
-                            }
+                            self.choose_rail(id);
                             cx.request_redraw_all();
                         }
                         rail::Outcome::Moved => cx.request_redraw_all(),
@@ -2968,6 +3017,15 @@ pub fn host_config(title: &str) -> HostConfig {
 
 #[cfg(test)]
 impl FanApp {
+    pub fn open_configurations_for_test(&mut self) {
+        self.choose_rail(configurations::RAIL_ID);
+    }
+
+    pub fn configuration_action_for_test(&mut self, t: T, option: usize) {
+        self.dds[T::ConfigList.dd_slot().unwrap()].select(option);
+        self.configuration_action(t);
+    }
+
     pub fn setup_press_for_test(&mut self, t: T, now: Instant) {
         self.setup_action(t, now);
     }

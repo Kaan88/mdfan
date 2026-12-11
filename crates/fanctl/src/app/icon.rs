@@ -7,14 +7,17 @@
 //! nothing at all after that. The host calls it at `start` and from the one-second tick, so it
 //! works whether or not the window was shown yet at `start`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+use fanctl_core::control::CONFIG_EDITS_PROPERTY;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, LoadImageW, SendMessageW, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+    IsWindowVisible, LoadImageW, RemovePropW, SendMessageW, SetPropW, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
     SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON, WS_EX_TOOLWINDOW,
 };
 
@@ -23,6 +26,28 @@ const RESOURCE: usize = 1;
 
 /// The icon has landed (or been given up on): nothing left to do this run.
 static APPLIED: AtomicBool = AtomicBool::new(false);
+static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_config_pending(pending: bool) {
+    let hwnd = WINDOW.load(Ordering::Relaxed);
+    if hwnd.is_null() || PENDING.load(Ordering::Relaxed) == pending {
+        return;
+    }
+    let property: Vec<u16> = CONFIG_EDITS_PROPERTY.encode_utf16().chain([0]).collect();
+    // SAFETY: this is our own window and the property value is an opaque non-null flag.
+    let changed = unsafe {
+        if pending {
+            SetPropW(hwnd, property.as_ptr(), std::ptr::dangling_mut::<c_void>()) != 0
+        } else {
+            RemovePropW(hwnd, property.as_ptr());
+            true
+        }
+    };
+    if changed {
+        PENDING.store(pending, Ordering::Relaxed);
+    }
+}
 
 /// Puts the brand icon on the process's top-level window, once per run. If the window is not up
 /// yet the next call looks again; once a window has been found it stops trying, so a missing
@@ -41,6 +66,7 @@ pub fn apply() {
         if found.is_null() {
             return; // no window up yet: the next tick tries once more
         }
+        WINDOW.store(found, Ordering::Relaxed);
         let module = GetModuleHandleW(std::ptr::null());
         let name = RESOURCE as windows_sys::core::PCWSTR; // MAKEINTRESOURCEW(1)
         let small = LoadImageW(

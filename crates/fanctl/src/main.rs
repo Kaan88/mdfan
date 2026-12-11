@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 //! `mdfan`: the fan control window. One host window over the config in
-//! `%APPDATA%\mdfan\config.toml` and the engine's shared status block. `--demo` feeds the same
+//! `%APPDATA%\mdfan\configs` and the engine's shared status block. `--demo` feeds the same
 //! window from an in-process fake engine, so it runs without the engine. `--seconds N` closes
 //! the window after N seconds (a smoke run). The process exits when the window closes.
 //!
@@ -23,7 +23,8 @@ mod wizard;
 use std::ptr;
 
 use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
-use fanctl_core::config::{Config, config_path};
+use fanctl_core::config::Config;
+use fanctl_core::configurations::{Configurations, Name};
 use fanctl_core::control::{DEMO_WINDOW_MUTEX, WINDOW_MUTEX, WINDOW_TITLE};
 use mdshared_ui::host;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -37,36 +38,26 @@ use crate::shm::{ShmStatus, StatusSource};
 /// What the startup found, shown in the footer.
 struct Loaded {
     config: Config,
-    fresh: bool,
+    name: Name,
     error: Option<String>,
 }
 
 /// Read and validate the saved config for this board, falling back to the same default as the engine.
-fn load(board: &BoardIdentity) -> Loaded {
-    let default = || board.description.map_or_else(
+fn load(board: &BoardIdentity, store: &std::io::Result<Configurations>) -> Loaded {
+    let default = board.description.map_or_else(
         || Config { channels: Vec::new(), ..Config::generic() },
         Config::generic_for,
     );
-    let Some(path) = config_path() else {
-        return Loaded { config: default(), fresh: true, error: None };
-    };
-    match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Loaded { config: default(), fresh: true, error: None }
-        }
-        Err(e) => Loaded {
-            config: default(),
-            fresh: false,
-            error: Some(format!("reading {} failed: {e}", path.display())),
-        },
-        Ok(text) => match Config::from_toml_for_board(&text, board.description) {
-            Ok(config) => Loaded { config, fresh: false, error: None },
-            Err(e) => Loaded {
-                config: default(),
-                fresh: false,
-                error: Some(format!("{} did not parse: {e}", path.display())),
-            },
-        },
+    let mut name = Name::default();
+    let loaded = store.as_ref().map_err(|e| e.to_string()).and_then(|store| {
+        store.initialize(&default).map_err(|e| format!("Could not initialize configurations: {e}"))?;
+        name = store.active().map_err(|e| format!("active.txt: {e}"))?;
+        store.load(&name, board.description)
+            .map_err(|e| format!("{name}.toml: {e}"))
+    });
+    match loaded {
+        Ok(config) => Loaded { config, name, error: None },
+        Err(error) => Loaded { config: default, name, error: Some(error) },
     }
 }
 
@@ -123,8 +114,13 @@ fn main() {
     } else {
         BoardIdentity::read()
     };
-    let loaded = load(&board);
-    let config = if args.demo { Config::example() } else { loaded.config };
+    let (loaded, store) = if args.demo {
+        (Loaded { config: Config::example(), name: Name::default(), error: None }, None)
+    } else {
+        let store = Configurations::for_user();
+        (load(&board, &store), Some(store))
+    };
+    let config = loaded.config;
     let missing = args.missing.filter(|_| args.demo);
 
     let source: Box<dyn StatusSource> = if args.demo {
@@ -135,8 +131,11 @@ fn main() {
     } else {
         Box::new(ShmStatus::new(board))
     };
-    let app = FanApp::new(config, loaded.fresh, loaded.error, source, args.seconds)
+    let mut app = FanApp::new(config, false, loaded.error, source, args.seconds)
         .with_place(mdshared_app::settings::default_settings_path("mdfan"));
+    if let Some(store) = store {
+        app = app.with_configurations(store.ok(), loaded.name);
+    }
 
     let title = if args.demo { format!("{WINDOW_TITLE} (demo)") } else { WINDOW_TITLE.to_string() };
     if let Err(e) = host::run(host_config(&title), app) {

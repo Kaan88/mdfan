@@ -52,19 +52,17 @@ impl Wizard {
             self.interrupted("The engine did not confirm Identify. Try again when it is ready.");
             return;
         }
-        if let Some(reading) = reading {
-            if reading.identify > 0 || seconds.is_some() {
-                let rpm = (reading.rpm_valid == 1).then_some(reading.rpm);
-                let peak = peak.max(rpm);
-                if reading.identify == 0 {
-                    let tach = self.headers[self.index].has_tach
-                        && baseline.zip(peak).is_some_and(|(before, during)| during.saturating_sub(before) >= 50);
-                    self.step = Step::Answer { tach };
-                } else {
-                    self.step = Step::Testing { until, baseline, peak, seconds: Some(reading.identify) };
-                    return;
-                }
-                return;
+        if let Some(reading) = reading
+            && (reading.identify > 0 || seconds.is_some())
+        {
+            let rpm = (reading.rpm_valid == 1).then_some(reading.rpm);
+            let peak = peak.max(rpm);
+            if reading.identify == 0 {
+                let tach = self.headers[self.index].has_tach
+                    && baseline.zip(peak).is_some_and(|(before, during)| during.saturating_sub(before) >= 50);
+                self.step = Step::Answer { tach };
+            } else {
+                self.step = Step::Testing { until, baseline, peak, seconds: Some(reading.identify) };
             }
         }
     }

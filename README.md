@@ -35,7 +35,7 @@ unit-tested, and the first hardware run is still the owner's.
 
 | Curves | Fans |
 |---|---|
-| ![The curve editor with the live temperature and duty markers](crates/fanctl/screenshots/curves-dark.png) | ![Per-header profile and floor](crates/fanctl/screenshots/channels.png) |
+| ![The curve editor with the live temperature and duty markers](crates/fanctl/screenshots/curves-dark.png) | ![Per-header profile and floor](crates/fanctl/screenshots/fans.png) |
 
 ## Why
 
@@ -49,7 +49,7 @@ once a second:
 | `fanctl` UI, window open, live values updating each second | 0.07 % | 12 MB |
 | `fanctl` UI, minimised | 0.001 % | 12 MB |
 
-The design keeps it that way: the engine has no UI toolkit, no fonts and no per-tick allocation, and the UI only
+The engine has no UI toolkit or fonts, and the UI only
 exists while its window is open. See [APP-PLAN.md](APP-PLAN.md).
 
 ## What is in the repository
@@ -88,12 +88,12 @@ mdfan. Uninstalling runs `mdfan-engine uninstall --quiet`: the fans go back to t
 Your config in `%APPDATA%\mdfan` is kept. The logon task is registered for the user who runs the setup: run it from
 your own account, not by entering a different administrator's password at the UAC prompt.
 
-**What a new install controls.** The engine and window start from the detected board's built-in
-default when there is no config file. The CPU and pump headers follow curves on a 20-second
+**What a new install controls.** The engine and window seed the Default configuration from the
+detected board's built-in settings. The CPU and pump headers follow curves on a 20-second
 CPU average, and system headers stay on BIOS control. The default uses only CPU temperature,
 so it works without an NVIDIA GPU. Assign other headers on the Fans page and check **No tach**
 for any connected fan without a speed signal. Shape the curves on Curves, then click **Apply**
-to save `%APPDATA%\mdfan\config.toml`. The engine reloads the file on its next poll.
+to save the configuration you're editing.
 `docs/config.example.toml` contains the Z790 Carbon default.
 
 **Stall alerts.** After a header has been under mdfan control for 15 seconds, a tach-enabled
@@ -109,6 +109,19 @@ choose a name and a profile. If you need a Case profile, the guide can add the e
 curve using CPU package temperature. Review the summary, then load the results as pending
 edits and click **Apply** on Fans to save.
 
+**Configurations.** Use the top item in the navigation rail to choose a saved configuration.
+Each holds the full set of fan assignments, profiles, and sensors. **New** copies the current
+saved configuration. You can rename a saved configuration and delete inactive ones. Apply
+or discard pending edits before switching. The engine's tray menu has a **Configuration**
+submenu that checks the one the engine has loaded.
+
+The TOML files live at `%APPDATA%\mdfan\configs\<name>.toml`. The selector
+`%APPDATA%\mdfan\active.txt` contains the configuration name without the extension.
+On first start, mdfan copies any old `config.toml` to `configs\Default.toml` and keeps the
+original as a backup. Names can use letters A–Z, digits, spaces, hyphens, and underscores.
+The engine checks the selector and selected file every half-second. If a file is invalid,
+the engine reports the error and keeps using its last accepted configuration.
+
 Without the installer:
 
 1. `cargo build --release`.
@@ -120,9 +133,7 @@ Without the installer:
 4. To stop or remove: Exit in the tray's menu hands the fans back to the BIOS for this session; `mdfan-engine
    uninstall` (administrator) also removes the logon task.
 
-Where things live: the config at `%APPDATA%\mdfan\config.toml` (while there is no file, the built-in default —
-`Config::generic()`, a safe CPU-only start — is used by the engine and the window alike),
-and the engine log at `%LOCALAPPDATA%\mdfan\engine.log` (moved to `engine.old.log` once it passes 1 MB).
+The engine log is at `%LOCALAPPDATA%\mdfan\engine.log`. It moves to `engine.old.log` once it passes 1 MB.
 
 **Fan Control:** mdfan checks for `FanControl.exe` every tick and pauses itself while it runs — every fan is left to
 Fan Control, and mdfan takes over again when it exits. So exit Fan Control and remove it from your startup; do not let

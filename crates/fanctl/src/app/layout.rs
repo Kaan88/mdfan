@@ -62,6 +62,7 @@ pub struct Layout {
     pub setup_banner: Rect,
     pub find_fans: Rect,
     pub(super) setup: super::setup::SetupLayout,
+    pub(super) configurations: super::configurations::ConfigLayout,
     pub plan: logic::TilePlan,
     pub tiles: Vec<Rect>,
     pub fan_card: Rect,
@@ -146,15 +147,19 @@ impl Layout {
         l.rail = super::ui::rail_area(h);
         l.rail_rows = app.rail.layout(l.rail, &super::ui::rail_look(&app.pal, app.high_contrast));
         l.head = Rect::new(l.left, content.y, l.width, 50.0);
-        match app.page {
-            Page::Overview => l.overview(p, app),
-            Page::Curves => l.curves(p, app),
-            Page::Sensors => l.sensors(p, app),
-            Page::Fans if app.wizard.is_some() => l.setup = super::setup::SetupLayout::new(&l, app),
-            Page::Fans => l.fans(p, app),
-        }
-        if app.page.edits() {
-            l.footer_of(p, app);
+        if app.configurations_open() {
+            l.configurations = super::configurations::ConfigLayout::new(&l, app);
+        } else {
+            match app.page {
+                Page::Overview => l.overview(p, app),
+                Page::Curves => l.curves(p, app),
+                Page::Sensors => l.sensors(p, app),
+                Page::Fans if app.wizard.is_some() => l.setup = super::setup::SetupLayout::new(&l, app),
+                Page::Fans => l.fans(p, app),
+            }
+            if app.page.edits() && app.wizard.is_none() {
+                l.footer_of(p, app);
+            }
         }
         l
     }
@@ -181,6 +186,7 @@ impl Layout {
             setup_banner: Rect::default(),
             find_fans: Rect::default(),
             setup: super::setup::SetupLayout::default(),
+            configurations: super::configurations::ConfigLayout::default(),
             plan: logic::tile_plan(0.0, 0.0, 0, 0),
             tiles: Vec::new(),
             fan_card: Rect::default(),
@@ -617,6 +623,8 @@ impl Layout {
             T::SetupName => self.setup.name,
             T::SetupProfile => self.setup.profile,
             T::SetupTach => self.setup.tach,
+            T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
             T::Graph => self.plot,

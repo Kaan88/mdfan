@@ -1,157 +1,251 @@
-//! The config file, `%APPDATA%\mdfan\config.toml`, checked once per tick by its modification
-//! time (one metadata call, no watcher thread). The window writes it atomically (temp file,
-//! then rename), so a changed time always means a whole new file.
+//! Reload the selected TOML when it is edited, replaced or selected.
 
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs::File;
+use std::io;
+use std::os::windows::io::AsRawHandle;
 
 use fanctl_core::board::BoardDescription;
-use fanctl_core::config::{Config, config_path};
+use fanctl_core::config::Config;
+use fanctl_core::configurations::{Configurations, Name, read_config};
+use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 use crate::daemon::ConfigLoad;
 
-/// Seconds between 1601-01-01 (Windows file times) and 1970-01-01, in 100 ns units.
-const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
-
-/// A modification time in Windows file-time units (100 ns since 1601), as the status block
-/// carries it; 0 means "no file".
-pub fn filetime(time: SystemTime) -> u64 {
-    let since_unix = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    UNIX_EPOCH_AS_FILETIME + (since_unix.as_nanos() / 100) as u64
-}
-
-/// After this many polls in a row that hit an I/O error (not "no file"), the error is reported
-/// once as a refused config, so a file that stays unreadable does not go unnoticed.
 const REPORT_IO_ERROR_AFTER: u32 = 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    // Use the file ID as well as the timestamp: a temp file renamed over the previous
+    // version can have the same timestamp on Windows.
+    volume: u32,
+    file_id: u64,
+    modified: u64,
+    len: u64,
+}
+
+fn open_with_stamp(path: &std::path::Path) -> io::Result<(File, FileStamp)> {
+    let file = File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is owned by `file` and the output structure is valid and writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let join = |high, low| (u64::from(high) << 32) | u64::from(low);
+    let stamp = FileStamp {
+        volume: info.dwVolumeSerialNumber,
+        file_id: join(info.nFileIndexHigh, info.nFileIndexLow),
+        modified: join(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+        len: join(info.nFileSizeHigh, info.nFileSizeLow),
+    };
+    Ok((file, stamp))
+}
+
 pub struct ConfigFile {
-    path: Option<PathBuf>,
-    board: &'static BoardDescription,
-    /// The modification time last read (accepted or not); 0 when the file was missing.
-    seen: u64,
-    /// Polls in a row that hit an I/O error; the file is retried each time.
+    store: Result<Configurations, String>,
+    board: Option<&'static BoardDescription>,
+    initialized: bool,
+    seen: Option<(Name, FileStamp)>,
+    accepted: Option<Name>,
     io_failures: u32,
+    reported: Option<String>,
 }
 
 impl ConfigFile {
-    pub fn new(board: &'static BoardDescription) -> Self {
-        ConfigFile { path: config_path(), board, seen: u64::MAX, io_failures: 0 }
+    pub fn new(board: Option<&'static BoardDescription>) -> Self {
+        Self::with_store(board, Configurations::for_user().map_err(|e| e.to_string()))
     }
 
-    /// The file's modification time; `Ok(0)` only when there is no file.
-    fn mtime(&self) -> std::io::Result<u64> {
-        let Some(path) = &self.path else { return Ok(0) };
-        match std::fs::metadata(path).and_then(|meta| meta.modified()) {
-            Ok(time) => Ok(filetime(time)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error),
+    fn with_store(board: Option<&'static BoardDescription>, store: Result<Configurations, String>) -> Self {
+        Self {
+            store,
+            board,
+            initialized: false,
+            seen: None,
+            accepted: None,
+            io_failures: 0,
+            reported: None,
         }
     }
 
-    /// An I/O error other than "no file": nothing changes and the next poll tries again (a
-    /// scanner or sync tool holding the file for a moment), until it has lasted long enough to
-    /// report.
-    fn io_error(&mut self, error: &std::io::Error) -> Option<ConfigLoad> {
-        self.io_failures = self.io_failures.saturating_add(1);
-        (self.io_failures == REPORT_IO_ERROR_AFTER).then(|| {
-            let path = self.path.as_ref().map_or_else(String::new, |path| path.display().to_string());
-            Err(format!("{path} could not be read: {error}"))
-        })
+    fn defaults(&self) -> Config {
+        self.board.map_or_else(
+            || Config {
+                channels: Vec::new(),
+                ..Config::generic()
+            },
+            Config::generic_for,
+        )
     }
 
-    /// The config to start with: the file, or the built-in default for the board when
-    /// there is none. A file that is refused also starts the default, with the error to show.
+    pub fn menu_entries(&self) -> io::Result<(Vec<Name>, Option<Name>)> {
+        let store = self.store.as_ref().map_err(|e| io::Error::other(e.clone()))?;
+        Ok((store.list()?, self.accepted.clone()))
+    }
+
+    pub fn switch(&self, name: &Name) -> io::Result<()> {
+        self.store
+            .as_ref()
+            .map_err(|e| io::Error::other(e.clone()))?
+            .select(name, self.board)
+            .map(|_| ())
+    }
+
+    fn failed(&mut self, error: String, immediately: bool) -> Option<ConfigLoad> {
+        self.io_failures = self.io_failures.saturating_add(1);
+        if (immediately || self.io_failures >= REPORT_IO_ERROR_AFTER) && self.reported.as_ref() != Some(&error) {
+            self.reported = Some(error.clone());
+            return Some(Err(error));
+        }
+        None
+    }
+
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
             Some(Ok((config, mtime))) => (config, mtime, None),
-            Some(Err(error)) => (Config::generic_for(self.board), 0, Some(error)),
-            None => (Config::generic_for(self.board), 0, None),
+            Some(Err(error)) => (self.defaults(), 0, Some(error)),
+            None => (self.defaults(), 0, None),
         }
     }
 
-    /// `Some` when the file changed since the last call: the new config, or why it is refused.
-    /// A file that disappears means the built-in default again.
     pub fn poll(&mut self) -> Option<ConfigLoad> {
-        let mtime = match self.mtime() {
-            Ok(mtime) => mtime,
-            Err(error) => return self.io_error(&error),
+        let store = match &self.store {
+            Ok(store) => store,
+            Err(error) => return self.failed(error.clone(), true),
         };
-        if mtime == self.seen {
+        if !self.initialized {
+            if let Err(error) = store.initialize(&self.defaults()) {
+                return self.failed(format!("Could not initialize configurations: {error}"), false);
+            }
+            self.initialized = true;
+        }
+        let name = match store.active() {
+            Ok(name) => name,
+            Err(error) => {
+                self.seen = None;
+                return self.failed(format!("active.txt: {error}"), true);
+            }
+        };
+        let (file, stamp) = match open_with_stamp(&store.path(&name)) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.seen = None;
+                return self.failed(format!("{name}.toml: {error}"), error.kind() == io::ErrorKind::NotFound);
+            }
+        };
+        // Preserve the display spelling on case-only renames too.
+        if self
+            .seen
+            .as_ref()
+            .is_some_and(|(last, previous)| last.as_str() == name.as_str() && *previous == stamp)
+        {
             self.io_failures = 0;
             return None;
         }
-        let text = match self.path.as_ref().map(std::fs::read_to_string) {
-            Some(Ok(text)) if mtime != 0 => Some(text),
-            None | Some(Ok(_)) => None,
-            // Gone between the two calls: the same as no file.
-            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Some(Err(error)) => return self.io_error(&error),
-        };
-        self.io_failures = 0;
-        let Some(text) = text else {
-            self.seen = 0;
-            return Some(Ok((Config::generic_for(self.board), 0)));
-        };
-        self.seen = mtime;
-        let parsed = Config::from_toml_for_board(&text, Some(self.board)).map(|config| (config, mtime));
-        Some(parsed.map_err(|error| format!("config.toml: {error}")))
+        match read_config(file, self.board) {
+            Ok(config) => {
+                self.seen = Some((name.clone(), stamp));
+                self.accepted = Some(name);
+                self.io_failures = 0;
+                self.reported = None;
+                Some(Ok((config, stamp.modified)))
+            }
+            Err(error) => {
+                let invalid = error.kind() == io::ErrorKind::InvalidData;
+                if invalid {
+                    self.seen = Some((name.clone(), stamp));
+                }
+                self.failed(
+                    format!("{name}.toml: {error}"),
+                    invalid || error.kind() == io::ErrorKind::NotFound,
+                )
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+    use std::path::Path;
+    use std::time::SystemTime;
 
-    #[test]
-    fn file_time_units() {
-        assert_eq!(filetime(UNIX_EPOCH), UNIX_EPOCH_AS_FILETIME);
-        assert_eq!(filetime(UNIX_EPOCH + Duration::from_secs(1)), UNIX_EPOCH_AS_FILETIME + 10_000_000);
-    }
+    struct TempStore(std::path::PathBuf);
 
-    #[test]
-    fn reads_changes_once_and_refuses_bad_files() {
-        let dir = std::env::temp_dir().join(format!("mdfan-config-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        let mut file = ConfigFile { path: Some(path.clone()), board: fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI, seen: u64::MAX, io_failures: 0 };
-
-        // No file: the default, once.
-        assert!(matches!(file.poll(), Some(Ok((_, 0)))));
-        assert!(file.poll().is_none());
-
-        std::fs::write(&path, Config::example().to_toml()).unwrap();
-        assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
-        assert!(file.poll().is_none());
-
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&path, "poll_interval_ms = \"fast\"").unwrap();
-        // Some filesystems keep coarse times; force the change to be seen.
-        file.seen = 1;
-        assert!(matches!(file.poll(), Some(Err(error)) if error.contains("config.toml")));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_unreadable_file_is_retried_not_refused_and_reported_once_if_it_stays() {
-        let dir = std::env::temp_dir().join(format!("mdfan-config-io-test-{}", std::process::id()));
-        // A folder where the file should be: its metadata reads, the read itself fails with an
-        // error that is not "not found".
-        let path = dir.join("config.toml");
-        std::fs::create_dir_all(&path).unwrap();
-        let mut file = ConfigFile { path: Some(path.clone()), board: fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI, seen: u64::MAX, io_failures: 0 };
-        for _ in 1..REPORT_IO_ERROR_AFTER {
-            assert!(file.poll().is_none(), "a passing read error changes nothing");
+    impl TempStore {
+        fn new(label: &str) -> Self {
+            let root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(".config-test-{label}-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
         }
-        assert!(matches!(file.poll(), Some(Err(error)) if error.contains("could not be read")));
-        assert!(file.poll().is_none(), "reported once");
-        assert_eq!(file.seen, u64::MAX, "never taken as read, so it is retried");
+    }
 
-        // It becomes readable: applied at once.
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+    }
+
+    #[test]
+    fn watches_the_selected_name_and_refuses_a_broken_switch() {
+        let temp = TempStore::new("switch");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        let (config, mtime, error) = file.initial();
+        assert_eq!(config, Config::generic_for(BOARD));
+        assert!(mtime > 0 && error.is_none());
+        assert!(file.poll().is_none());
+
+        let night = Name::parse("Night").unwrap();
+        store.create(&night, &Config::example()).unwrap();
+        // Even if both files have identical modification times, the selector is a new key.
+        let modified = std::fs::metadata(store.path(&Name::default())).unwrap().modified().unwrap();
+        set_modified(&store.path(&night), modified);
+        std::fs::write(temp.0.join("active.txt"), "Night\n").unwrap();
+        assert!(matches!(file.poll(), Some(Ok((config, stamp))) if config == Config::example() && stamp == mtime));
+        assert_eq!(file.accepted.as_ref(), Some(&night));
+        let broken = Name::parse("Broken").unwrap();
+        let path = store.path(&broken);
+        let valid = Config::generic().to_toml();
+        let mut invalid = valid.clone();
+        invalid.replace_range(..1, "[");
+        std::fs::write(&path, invalid).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(temp.0.join("active.txt"), "Broken\n").unwrap();
+        assert!(matches!(file.poll(), Some(Err(error)) if error.contains("Broken.toml")));
+        assert!(file.poll().is_none());
+        assert_eq!(file.accepted, Some(night));
+        store.save(&broken, &Config::generic(), false).unwrap();
+        set_modified(&path, modified);
+        assert!(matches!(file.poll(), Some(Ok(_))));
+        assert_eq!(file.accepted, Some(broken));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_retried_and_reported_once() {
+        let temp = TempStore::new("unreadable");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        assert!(file.initial().2.is_none());
+        let name = Name::default();
+        let path = store.path(&name);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        // Make the directory's timestamp differ from the previously loaded file.
+        file.seen = None;
+        for _ in 1..REPORT_IO_ERROR_AFTER {
+            assert!(file.poll().is_none());
+        }
+        assert!(matches!(file.poll(), Some(Err(_))));
+        assert!(file.poll().is_none());
         std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, Config::example().to_toml()).unwrap();
-        assert!(matches!(file.poll(), Some(Ok((_, mtime))) if mtime > 0));
-        std::fs::remove_dir_all(&dir).unwrap();
+        store.create(&name, &Config::example()).unwrap();
+        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::example()));
     }
 }

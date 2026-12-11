@@ -16,11 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::BoardIdentity;
-use fanctl_core::control::{ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, WINDOW_EXE};
+use fanctl_core::configurations::Name;
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, WINDOW_EXE};
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PBT_APMRESUMEAUTOMATIC, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
+    DefWindowProcW, GetPropW, PBT_APMRESUMEAUTOMATIC, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -33,6 +34,8 @@ use crate::{log, win};
 
 const INSTANCE_MUTEX: &str = "Local\\mdfan-engine-instance";
 const TICK_TIMER: usize = 1;
+const CONFIG_TIMER: usize = 2;
+const CONFIG_POLL_MS: u32 = 500;
 
 thread_local! {
     static DAEMON: RefCell<Option<Daemon<RealBoard>>> = const { RefCell::new(None) };
@@ -155,6 +158,49 @@ fn open_window() {
     }
 }
 
+fn window_has_pending_edits() -> bool {
+    win::find_mdfan_window().is_some_and(|hwnd| {
+        let property = win::wide(CONFIG_EDITS_PROPERTY);
+        // SAFETY: a property lookup on a top-level window and a NUL-terminated name.
+        !unsafe { GetPropW(hwnd, property.as_ptr()) }.is_null()
+    })
+}
+
+fn tray_menu(hwnd: HWND) {
+    let (names, active) = CONFIG_FILE.with_borrow(|file| {
+        file.as_ref().and_then(|file| file.menu_entries().ok()).unwrap_or_default()
+    });
+    match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst), &names, active.as_ref(), window_has_pending_edits()) {
+        Some(Choice::Open) => open_window(),
+        Some(Choice::Pause) => request(Request::Pause),
+        Some(Choice::Resume) => request(Request::Resume),
+        Some(Choice::Exit) => quit("exit from the tray"),
+        Some(Choice::Configuration(name)) => switch_from_tray(hwnd, &name),
+        None => {}
+    }
+}
+
+fn switch_from_tray(hwnd: HWND, name: &Name) {
+    if window_has_pending_edits() {
+        open_window();
+        return;
+    }
+    let result = CONFIG_FILE.with_borrow(|file| file.as_ref().map(|file| file.switch(name)));
+    match result {
+        Some(Ok(())) => on_config_tick(hwnd),
+        Some(Err(error)) => {
+            let message = format!("{name}.toml: {error}");
+            log::write(&format!("configuration switch refused: {message}"));
+            TRAY.with_borrow(|tray| {
+                if let Some(tray) = tray {
+                    tray.balloon("Configuration could not be switched", &message, false);
+                }
+            });
+        }
+        None => {}
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let handled = std::panic::catch_unwind(|| handle(hwnd, message, wparam, lparam));
     match handled {
@@ -174,6 +220,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match message {
         WM_TIMER if wparam == TICK_TIMER => on_tick(hwnd),
+        WM_TIMER if wparam == CONFIG_TIMER => on_config_tick(hwnd),
         MSG_IDENTIFY => {
             request(Request::Identify(wparam));
             if TIMER_MS.get() > IDENTIFY_POLL_MS {
@@ -187,13 +234,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         WM_TRAY => match (lparam as u32) & 0xFFFF {
             WM_LBUTTONUP => open_window(),
             // The menu runs a modal loop; the tick timer keeps firing inside it.
-            WM_RBUTTONUP => match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst)) {
-                Some(Choice::Open) => open_window(),
-                Some(Choice::Pause) => request(Request::Pause),
-                Some(Choice::Resume) => request(Request::Resume),
-                Some(Choice::Exit) => quit("exit from the tray"),
-                None => {}
-            },
+            WM_RBUTTONUP => tray_menu(hwnd),
             _ => {}
         },
         WM_POWERBROADCAST => {
@@ -228,14 +269,35 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
     Some(0)
 }
 
+/// Check the selector independently of the hardware poll interval (which can be five seconds).
+fn on_config_tick(hwnd: HWND) {
+    if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll)) {
+        let accepted = load.is_ok();
+        DAEMON.with_borrow_mut(|daemon| {
+            if let Some(daemon) = daemon.as_mut() {
+                daemon.apply_config(load);
+            } else if let Err(error) = load {
+                log::write(&format!("configuration refused: {error}"));
+            }
+        });
+        if accepted {
+            // Apply and publish now, then restart the hardware poll interval from this tick.
+            TIMER_MS.set(0);
+            on_tick(hwnd);
+        }
+    }
+}
+
 /// One tick: the daemon under its borrow, then (borrow released) the status block, the timer's
 /// interval and the tray's tooltip.
 fn on_tick(hwnd: HWND) {
-    if IN_TICK.replace(true) {
+    if SHUT_DOWN.load(Ordering::SeqCst) || IN_TICK.replace(true) {
         return; // never nested
     }
     let now = Instant::now();
-    let config_load = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll));
     let mut published = None;
     let mut text = None;
     let mut alerts = None;
@@ -243,9 +305,6 @@ fn on_tick(hwnd: HWND) {
     DAEMON.with_borrow_mut(|daemon| {
         let Some(daemon) = daemon.as_mut() else { return };
         apply_requests(daemon, now);
-        if let Some(load) = config_load {
-            daemon.apply_config(load);
-        }
         published = Some(*daemon.tick(now, unix_ms()));
         alerts = Some(daemon.take_stall_alerts());
         text = Some(daemon.tray_text());
@@ -271,7 +330,6 @@ fn on_tick(hwnd: HWND) {
         TIMER_MS.set(interval_ms);
         win::set_timer(hwnd, TICK_TIMER, interval_ms);
     }
-    IN_TICK.set(false);
     // Last: the shell calls may dispatch sent messages to the window procedure.
     if TRAY_RECREATE.swap(false, Ordering::SeqCst) {
         let tip = TIP.with_borrow(Clone::clone);
@@ -298,6 +356,7 @@ fn on_tick(hwnd: HWND) {
             }
         });
     }
+    IN_TICK.set(false);
 }
 
 /// Runs the engine until it is told to stop. The fans go back to the BIOS on every way out
@@ -349,6 +408,7 @@ pub fn run() -> ExitCode {
         win::message_loop();
     });
     win::kill_timer(hwnd, TICK_TIMER);
+    win::kill_timer(hwnd, CONFIG_TIMER);
     let reason = if outcome.is_err() { "the engine hit an error" } else { QUIT_REASON.get() };
     shutdown(reason);
     if let Some(mut tray) = TRAY.with_borrow_mut(Option::take) {
@@ -361,7 +421,14 @@ pub fn run() -> ExitCode {
 /// Opens the hardware and the config, then ticks once, which also arms the timer.
 fn start(hwnd: HWND) {
     let identity = BoardIdentity::read();
-    match identity.supported().and_then(|description| RealBoard::open(description).map(|board| (description, board))) {
+    let mut config_file = ConfigFile::new(identity.description);
+    let (config, mtime, error) = config_file.initial();
+    if let Some(error) = &error {
+        log::write(&format!("config refused at start, using the built-in default: {error}"));
+    }
+    CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
+    win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS);
+    match identity.supported().and_then(RealBoard::open) {
         Err(error) => {
             log::write(&format!("hardware: {error}"));
             let short: String = error.split(". ").next().unwrap_or(&error).chars().take(100).collect();
@@ -378,15 +445,9 @@ fn start(hwnd: HWND) {
             block.set_message(&error);
             FAILED.with_borrow_mut(|slot| *slot = Some(block));
         }
-        Ok((description, board)) => {
-            let mut config_file = ConfigFile::new(description);
-            let (config, mtime, error) = config_file.initial();
-            if let Some(error) = &error {
-                log::write(&format!("config refused at start, using the built-in default: {error}"));
-            }
+        Ok(board) => {
             let daemon = Daemon::new(board, &identity, config, mtime, error, Instant::now(), log::write);
             DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
-            CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
         }
     }
     on_tick(hwnd);

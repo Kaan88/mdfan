@@ -17,7 +17,7 @@ pub const ENGINE_WINDOW_CLASS: &str = "mdfan-engine";
 const WM_APP: u32 = 0x8000;
 
 /// Run one header at full speed for [`IDENTIFY_SECONDS`], to see which fan it is. `wParam` is
-/// the board's header index. A header without a profile is ignored.
+/// the board's header index. An unassigned header is returned to the BIOS afterward.
 pub const MSG_IDENTIFY: u32 = WM_APP + 1;
 /// Hand every fan back to the BIOS until [`MSG_RESUME`]. No parameters.
 pub const MSG_PAUSE: u32 = WM_APP + 2;
@@ -47,6 +47,8 @@ pub const WINDOW_TITLE: &str = "mdfan";
 /// the demo's, so the demo may run alongside the real window.
 pub const WINDOW_MUTEX: &str = "Local\\mdfan-window";
 pub const DEMO_WINDOW_MUTEX: &str = "Local\\mdfan-window-demo";
+/// Set on the real window while its configuration has pending edits.
+pub const CONFIG_EDITS_PROPERTY: &str = "mdfan.ConfigurationEdits";
 
 /// Whether a top-level window's title names the mdfan window (`mdfan`, `mdfan (demo)`, …).
 pub fn is_window_title(title: &str) -> bool {

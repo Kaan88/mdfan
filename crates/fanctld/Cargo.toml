@@ -17,6 +17,7 @@ fanctl-engine = { path = "../fanctl-engine" }
 fanctl-hw = { path = "../fanctl-hw" }
 windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",

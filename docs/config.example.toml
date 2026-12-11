@@ -1,12 +1,12 @@
-# The config mdfan starts from when there is no %APPDATA%\mdfan\config.toml yet
+# The configuration mdfan saves as Default on a fresh install
 # (Config::generic() in crates/fanctl-core/src/config.rs): the CPU header and the pump follow
 # their curves, every system header stays on BIOS control until you assign it on the Fans page,
 # and nothing reads the GPU (a missing GPU reading counts as 100 °C, which would send fans to
 # full speed on machines without an NVIDIA card).
 #
-# Copy this file to %APPDATA%\mdfan\config.toml and edit it (the window's Apply writes the same
-# format). A fuller example config lives in the code as Config::example(); the demo and the
-# screenshots run on it. Set tach = false in a [[channel]] entry for a fan with no speed signal.
+# Save this as a .toml file under %APPDATA%\mdfan\configs and pick it in Configurations.
+# A fuller example lives in Config::example(), which feeds the demo and screenshots.
+# Set tach = false in a [[channel]] entry for a fan with no speed signal.
 
 poll_interval_ms = 1000
 

@@ -2,6 +2,7 @@
 //! window (`fanctl`, `mdfan.exe`): the config format, the status block layout and the window's
 //! commands to the engine. No fan hardware access or threads. I/O is limited to the config file and board identity.
 pub mod config;
+pub mod configurations;
 pub mod control;
 pub mod status;
 

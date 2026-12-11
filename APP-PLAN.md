@@ -1,6 +1,6 @@
 # fanctl: the app plan
 
-> Historical working plan. Done: `fanctl-core`, `fanctl-engine`, the `fanctl` UI, and **P2 below**: the engine exists as `crates/fanctld` (`mdfan-engine.exe`), built and unit-tested, not yet run on hardware; P3 (the hardware run) is still open. The plan's names are the old ones: the engine is now `mdfan-engine.exe`, the window `mdfan.exe`, and the config lives at `%APPDATA%\mdfan\config.toml`. Paths under `reference/` are local copies of third-party sources that are not committed: see [NOTICE.md](NOTICE.md).
+> Historical working plan. The engine now ships as `mdfan-engine.exe` and the window as `mdfan.exe`. P3 (the hardware run) is still open. The [README](README.md) describes the current configuration directory and selector. See [NOTICE.md](NOTICE.md) for the local third-party sources referenced below.
 
 A minimal replacement for Fan Control on this one machine (MSI MPG Z790 CARBON WIFI, NCT6687D, i7-14700KF, RTX 4070 Ti SUPER). It does only what the current Fan Control profile (`balanced.json`) uses.
 

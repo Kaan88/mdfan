@@ -802,6 +802,8 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
             severity: Severity::Error,
             title: if message.starts_with("Configuration unavailable.") {
                 "The configuration could not be loaded"
+            } else if message.starts_with("Recovery needed:") {
+                "Header recovery needed"
             } else {
                 "The engine could not read the hardware"
             }.into(),

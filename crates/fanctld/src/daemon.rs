@@ -106,7 +106,26 @@ pub trait Board {
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
     fn fan_control_running(&mut self) -> Option<bool>;
+    /// Under the bus lock, hand back every header an earlier process recorded in the durable
+    /// pending mask: release it to automatic mode, confirm that by readback, then clear its
+    /// record. One outcome per recorded index; `Err` when the mask or the bus was unavailable.
+    fn reconcile_recorded(&mut self) -> Result<Reconciled, String>;
 }
+
+/// One outcome per header index found in the durable pending mask.
+pub type Reconciled = Vec<(usize, Result<(), String>)>;
+
+/// Hand-back records left by an earlier engine or recovery run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recovery {
+    /// Not checked yet: nothing is written before the first check.
+    Unchecked,
+    Clear,
+    /// These header bits could not be confirmed on BIOS control: no manual writes at all.
+    Needed { headers: u32, why: String },
+}
+
+pub const RECOVERY_COMMAND: &str = "exit mdfan from the tray, then run `fanctl-poc release all` as administrator";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pause {
@@ -161,6 +180,8 @@ pub struct Daemon<B: Board> {
     alerts: [Option<StallAlert>; CHANNEL_COUNT],
     force_write: bool,
     last_release_retry: Option<Instant>,
+    recovery: Recovery,
+    last_recovery_try: Option<Instant>,
     /// Per header, the error it is failing with now (write or restore); `None` when fine.
     failing: [Option<String>; CHANNEL_COUNT],
     last_error: Option<(String, Instant)>,
@@ -248,6 +269,8 @@ impl<B: Board> Daemon<B> {
             alerts: [const { None }; CHANNEL_COUNT],
             force_write: false,
             last_release_retry: None,
+            recovery: Recovery::Unchecked,
+            last_recovery_try: None,
             failing: [const { None }; CHANNEL_COUNT],
             last_error: None,
             commands: [ChannelCommand::default(); CHANNEL_COUNT],
@@ -364,7 +387,66 @@ impl<B: Board> Daemon<B> {
         }
     }
 
+    /// Whether every header recorded by an earlier process is confirmed on BIOS control.
+    fn may_control(&self) -> bool {
+        self.recovery == Recovery::Clear
+    }
+
+    fn header_label(&self, channel: usize) -> String {
+        match self.description.and_then(|board| board.headers.get(channel)) {
+            Some(header) => header.name.to_string(),
+            None => format!("header index {channel}"),
+        }
+    }
+
+    /// Hands back the headers recorded in the durable pending mask by an earlier process (a
+    /// forced exit leaves them manual, and the current configuration may not mention them).
+    /// Until every one is confirmed, the engine makes no manual write.
+    fn reconcile(&mut self, now: Instant) {
+        self.last_recovery_try = Some(now);
+        let count = self.description.map_or(0, |board| board.headers.len());
+        let next = match self.board.reconcile_recorded() {
+            Err(error) => Recovery::Needed { headers: (0..count).fold(0, |mask, index| mask | (1 << index)), why: error },
+            Ok(outcomes) => {
+                let mut headers = 0u32;
+                let mut why = None;
+                for (index, outcome) in outcomes {
+                    let name = self.header_label(index);
+                    match outcome {
+                        Ok(()) => (self.log)(&format!("{name}: left manual by an earlier process; verified automatic control")),
+                        Err(error) => {
+                            headers |= 1u32.checked_shl(index as u32).unwrap_or(0);
+                            why.get_or_insert(format!("{name}: {error}"));
+                        }
+                    }
+                }
+                match why {
+                    None => Recovery::Clear,
+                    Some(why) => Recovery::Needed { headers: headers.max(1), why },
+                }
+            }
+        };
+        if next != self.recovery {
+            match &next {
+                Recovery::Needed { .. } => (self.log)(&format!("{}; no manual writes until it is confirmed", self.recovery_text(&next))),
+                Recovery::Clear if self.recovery != Recovery::Unchecked => (self.log)("recorded headers confirmed on BIOS control"),
+                _ => {}
+            }
+        }
+        self.recovery = next;
+    }
+
+    fn recovery_text(&self, recovery: &Recovery) -> String {
+        let Recovery::Needed { headers, why } = recovery else { return String::new() };
+        let names: Vec<String> = (0..32).filter(|index| headers & (1 << index) != 0).map(|index| self.header_label(index)).collect();
+        // The command first: the status message holds 255 bytes.
+        format!("Recovery needed: {RECOVERY_COMMAND}. No manual writes until then; retrying. Unconfirmed on BIOS control: {} ({why}).", names.join(", "))
+    }
+
     fn take_control(&mut self) {
+        if !self.may_control() {
+            return;
+        }
         self.mode = Mode::Controlling;
         self.force_write = true;
         self.identify = None;
@@ -405,13 +487,20 @@ impl<B: Board> Daemon<B> {
             return &self.block;
         }
 
+        // Before anything else: an earlier process's unconfirmed hand-backs.
+        if self.recovery != Recovery::Clear
+            && self.last_recovery_try.is_none_or(|at| now.duration_since(at) >= RELEASE_RETRY)
+        {
+            self.reconcile(now);
+        }
+
         // Every tick: the sooner mdfan lets go, the smaller the window for a fight.
         let fan_control = self.board.fan_control_running();
         match (self.mode, fan_control) {
             (Mode::Starting | Mode::Controlling, Some(true) | None) => {
                 self.yield_to_fan_control(now, fan_control);
             }
-            (Mode::Paused(Pause::FanControl | Pause::ScanFailed), Some(false)) => {
+            (Mode::Paused(Pause::FanControl | Pause::ScanFailed), Some(false)) if self.may_control() => {
                 self.take_control();
                 (self.log)("Fan Control has exited: taking the fans again");
             }
@@ -426,7 +515,7 @@ impl<B: Board> Daemon<B> {
         }
 
         let inputs = Inputs { cpu_package: self.board.cpu_temp(), gpu_core: self.board.gpu_temp(now) };
-        if self.mode == Mode::Starting {
+        if self.mode == Mode::Starting && self.may_control() {
             if !self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE) {
                 (self.log)("the config reads no GPU temperature; taking the fans at once");
             }
@@ -635,6 +724,11 @@ impl<B: Board> Daemon<B> {
             // One more try each: a busy bus is the usual cause.
             failures = self.release_all(now);
         }
+        if matches!(self.recovery, Recovery::Needed { .. }) && self.description.is_some() {
+            self.reconcile(now);
+        }
+        let unresolved = match &self.recovery { Recovery::Needed { headers, .. } => *headers, _ => 0 };
+        failures += unresolved.count_ones() as usize;
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
         if failures == 0 {
@@ -649,24 +743,27 @@ impl<B: Board> Daemon<B> {
             status.applied_duty = f32::NAN;
             status.identify = 0;
             status.stalled = 0;
-            status.manual = u8::from(self.saved[channel].is_some());
+            status.manual = if unresolved & (1 << channel) != 0 { 2 } else { u8::from(self.saved[channel].is_some()) };
         }
         &self.block
     }
 
     fn fill_daemon_status(&mut self, now: Instant, unix_ms: u64, snapshot: Option<&Snapshot>) {
-        let block = &mut self.block;
-        block.tick = self.ticks;
-        block.unix_ms = unix_ms;
-        block.config_mtime = self.config_mtime;
+        self.block.tick = self.ticks;
+        self.block.unix_ms = unix_ms;
+        self.block.config_mtime = self.config_mtime;
         let recent_error = self.failing.iter().find_map(Option::as_deref).or_else(|| self
             .last_error
             .as_ref()
             .filter(|(_, at)| now.duration_since(*at) < ERROR_SHOWN_FOR)
             .map(|(text, _)| text.as_str()));
         let description = self.description;
+        let unresolved = match &self.recovery { Recovery::Needed { headers, .. } => *headers, _ => 0 };
+        let recovery = self.recovery_text(&self.recovery);
+        let block = &mut self.block;
         let (state, message): (EngineState, String) = match self.mode {
             Mode::Unsupported => return,
+            _ if unresolved != 0 => (EngineState::Failed, recovery),
             Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. Fans remain on BIOS control. {}",
                 self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
             Mode::Starting => (EngineState::Starting, "Waiting for the first control tick".into()),
@@ -705,6 +802,10 @@ impl<B: Board> Daemon<B> {
                     status.manual = u8::from(manual);
                 }
             }
+            if unresolved & (1 << channel) != 0 && status.manual == 0 {
+                // Never BIOS control for a header whose hand-back is unconfirmed.
+                status.manual = 2;
+            }
             status.applied_duty = self.last_raw[channel].filter(|_| controlling)
                 .map_or(f32::NAN, |raw| (f32::from(raw) * 100.0 / 255.0).round());
             status.identify = self.identify.as_ref().filter(|run| run.channel == channel && run.spinning).map_or(0, |run| {
@@ -717,6 +818,9 @@ impl<B: Board> Daemon<B> {
     /// The tray icon's tooltip.
     pub fn tray_text(&self) -> String {
         let temp = |value: f32| if value.is_finite() { format!("{value:.0} °C") } else { "—".into() };
+        if matches!(self.recovery, Recovery::Needed { .. }) {
+            return "mdfan · header recovery needed, see the window".into();
+        }
         match (self.mode, &self.config_error) {
             (Mode::AwaitingConfig, _) => "mdfan · configuration unavailable, BIOS control".into(),
             (Mode::Unsupported, _) => "mdfan · unsupported board".into(),
@@ -744,6 +848,8 @@ mod tests {
         Take(usize),
         Write(usize, u8),
         Restore(usize, u8),
+        /// A recorded header handed back at startup, without saved state.
+        Release(usize),
     }
 
     #[derive(Default)]
@@ -762,6 +868,11 @@ mod tests {
         firmware_command: Option<u8>,
         stopped: u16,
         ops: Vec<Op>,
+        /// The durable pending mask, shared with earlier processes.
+        recorded: u32,
+        /// Recorded headers whose release cannot be confirmed.
+        reconcile_fails: u32,
+        records_unreadable: bool,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -796,6 +907,7 @@ mod tests {
         }
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>) -> Result<(), String> {
             if saved.is_none() {
+                self.recorded |= 1 << channel;
                 self.ops.push(Op::Take(channel));
                 *saved = Some(self.firmware_command.unwrap_or(128 + channel as u8));
             }
@@ -812,8 +924,24 @@ mod tests {
                 return Err("bus busy".into());
             }
             self.manual &= !(1 << channel);
+            self.recorded &= !(1 << channel);
             self.ops.push(Op::Restore(channel, *saved));
             Ok(())
+        }
+        fn reconcile_recorded(&mut self) -> Result<Reconciled, String> {
+            if self.records_unreadable {
+                return Err("reading recovery records: access denied".into());
+            }
+            let recorded = self.recorded;
+            Ok((0..32).filter(|index| recorded & (1 << index) != 0).map(|index| {
+                if self.reconcile_fails & (1 << index) != 0 {
+                    return (index, Err("could not read header control mode".to_string()));
+                }
+                self.manual &= !(1 << index);
+                self.recorded &= !(1 << index);
+                self.ops.push(Op::Release(index));
+                (index, Ok(()))
+            }).collect())
         }
         fn fan_control_running(&mut self) -> Option<bool> {
             self.calls.process_checks += 1;
@@ -1609,5 +1737,72 @@ mod tests {
         assert_eq!(logged("CPU_FAN works again"), 1);
         run.ticks(3);
         assert_eq!(logged("writing CPU_FAN failed"), 1);
+    }
+
+    #[test]
+    fn startup_hands_back_headers_an_earlier_process_left_manual_before_any_write() {
+        // Header 6 is not in the configuration; header 0 is.
+        let mut run = Run::new(Fake { recorded: (1 << 6) | 1, manual: (1 << 6) | 1, ..warm() });
+        assert_eq!(run.tick().state(), EngineState::Running);
+        let ops = run.ops();
+        assert_eq!(ops[..2], [Op::Release(0), Op::Release(6)]);
+        assert!(ops[2..].iter().all(|op| !matches!(op, Op::Release(_))));
+        assert_eq!(run.board().manual & (1 << 6), 0);
+        assert_eq!(logged("SYS_FAN5: left manual by an earlier process"), 1);
+    }
+
+    #[test]
+    fn an_unconfirmed_earlier_header_blocks_every_manual_write_and_is_never_shown_on_bios() {
+        // The mode bit even reads automatic, but the hand-back could not be confirmed.
+        let mut run = Run::new(Fake { recorded: 1 << 6, reconcile_fails: 1 << 6, ..warm() });
+        for _ in 0..12 {
+            let status = run.tick();
+            assert_eq!(status.state(), EngineState::Failed);
+            assert!(status.message().starts_with("Recovery needed: exit mdfan"), "{}", status.message());
+            assert!(status.message().contains("Unconfirmed on BIOS control: SYS_FAN5"));
+            assert!(status.message().contains("fanctl-poc release all"));
+            assert_eq!(status.channels[6].manual, 2, "never reported as BIOS control");
+            assert_eq!(status.channels[0].manual, 0);
+        }
+        let now = run.now();
+        run.daemon.request(Request::Pause, now);
+        run.daemon.request(Request::Resume, now);
+        run.daemon.request(Request::Identify(0), now);
+        run.ticks(3);
+        assert!(run.ops().is_empty(), "no manual write while recovery is needed");
+        assert!(run.daemon.tray_text().contains("recovery needed"));
+        assert_eq!(logged("Unconfirmed on BIOS control: SYS_FAN5"), 1);
+        // Exit: still unresolved, reported as such.
+        let block = *run.daemon.shutdown("test");
+        assert_eq!(block.channels[6].manual, 2);
+        assert!(block.message().contains("could not be given back"));
+    }
+
+    #[test]
+    fn a_later_retry_that_confirms_the_header_lets_control_start() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, reconcile_fails: 1 << 6, ..warm() });
+        run.ticks(2);
+        run.board().reconcile_fails = 0;
+        run.ticks(4);
+        assert!(run.ops().contains(&Op::Release(6)));
+        assert_eq!(run.tick().state(), EngineState::Running);
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+        assert_eq!(logged("recorded headers confirmed on BIOS control"), 1);
+    }
+
+    #[test]
+    fn unreadable_records_and_an_unreadable_selection_never_claim_bios_control() {
+        let identity = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let t0 = Instant::now();
+        let fake = Fake { records_unreadable: true, ..warm() };
+        let mut daemon = Daemon::new(fake, &identity, Config::example(), 0, Some("Waiting for the selected configuration.".into()), t0, quiet);
+        let status = *daemon.tick(t0, 0, None);
+        assert_eq!(status.state(), EngineState::Failed);
+        assert!(status.message().starts_with("Recovery needed:"), "{}", status.message());
+        assert!(!status.message().contains("Fans remain on BIOS control"));
+        assert!((0..TEST_BOARD.headers.len()).all(|channel| status.channels[channel].manual == 2));
+        daemon.apply_config(Ok((Config::example(), 1)));
+        daemon.tick(t0 + Duration::from_secs(1), 0, None);
+        assert!(daemon.board.ops.is_empty());
     }
 }

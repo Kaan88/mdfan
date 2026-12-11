@@ -374,6 +374,18 @@ fn a_starting_engine_is_news_not_trouble() {
 }
 
 #[test]
+fn an_unconfirmed_earlier_hand_back_is_shown_as_recovery_not_as_a_hardware_failure() {
+    let config = Config::example();
+    let block = running(NOW);
+    let message = "Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator. No manual writes until then; retrying. Unconfirmed on BIOS control: SYS_FAN5 (the bus is busy).";
+    let view = EngineView::Failed(message.into());
+    let bar = banner(&live(&config, Some(&block), &view, &NO_WATCH), &[]).unwrap();
+    assert_eq!(bar.severity, Severity::Error);
+    assert_eq!(bar.title, "Header recovery needed");
+    assert!(bar.message.contains("fanctl-poc release all"));
+}
+
+#[test]
 fn a_running_engine_shows_no_banner() {
     let config = Config::example();
     let block = running(NOW);

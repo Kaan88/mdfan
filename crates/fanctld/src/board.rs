@@ -10,7 +10,7 @@ use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
 use fanctl_hw::pawnio::{PawnDll, PawnError};
 
-use crate::daemon::Board;
+use crate::daemon::{Board, Reconciled};
 use crate::procs;
 
 /// LHM holds the ISA bus mutex 100 ms around detection.
@@ -95,6 +95,23 @@ impl Board for RealBoard {
 
     fn fan_control_running(&mut self) -> Option<bool> {
         self.processes.is_running(FAN_CONTROL_EXE)
+    }
+
+    fn reconcile_recorded(&mut self) -> Result<Reconciled, String> {
+        // The writer lease is held for the whole engine run, so no other mdfan writer changes
+        // the mask or these headers meanwhile.
+        let _guard = self.isa.lock(RESTORE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
+        let mask = fanctl_core::ownership::pending().map_err(|error| format!("reading recovery records: {error}"))?;
+        Ok((0..32).filter(|index| mask & (1 << index) != 0).map(|index| {
+            let outcome = if index >= self.chip.channel_count() {
+                Err("not a header of this chip".to_string())
+            } else {
+                fanctl_hw::chip::release_confirmed(self.chip.as_ref(), index).and_then(|_| {
+                    fanctl_core::ownership::mark_header(index, false).map_err(|e| format!("recording hand-back: {e}"))
+                })
+            };
+            (index, outcome)
+        }).collect())
     }
 }
 

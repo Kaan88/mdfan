@@ -65,7 +65,7 @@ During control, the engine saves each header before its first write. It tries to
 
 **If a fan stays at one duty after exit**, inspect the engine log and use the [owner recovery procedure](../README.md#upgrade-uninstall-and-recover). Forced termination and failed restore operations can leave manual mode active. A stale or missing status block cannot establish which mode the chip is in.
 
-For a manual installation, put all three release executables together in an administrator-writable-only Program Files folder. From an administrator terminal in that folder, `mdfan-engine install` registers and starts the task, `mdfan-engine stop` requests a graceful stop, and `mdfan-engine uninstall` requests a stop and removes the task. These commands accept `--quiet`. Closing the window only closes the editor.
+For a manual installation, put all three release executables together in the administrator-protected `%ProgramFiles%\mdfan` folder. Both setup and task registration check the installation tree for writable files and reparse points. Task registration stages its XML in that verified folder and identifies the principal from the Windows token. From an administrator terminal in that folder, `mdfan-engine install` registers and starts the task, `mdfan-engine stop` requests a graceful stop, and `mdfan-engine uninstall` requests a stop and removes the task. These commands accept `--quiet`. Closing the window only closes the editor.
 
 ## Settings and updates
 

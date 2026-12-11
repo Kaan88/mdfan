@@ -23,6 +23,10 @@
   #define MdfanExe "..\target\release\mdfan.exe"
 #endif
 
+#ifndef InstallCheck
+  #error Compile with tools/build-installer.ps1 to embed the installation ACL policy.
+#endif
+
 [Setup]
 AppId={{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}
 AppName={#AppName}
@@ -33,6 +37,8 @@ AppSupportURL={#AppUrl}
 ; Program Files: the engine runs elevated from here, so this must be a folder only
 ; administrators can change.
 DefaultDirName={autopf}\{#AppName}
+DisableDirPage=yes
+UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
@@ -131,6 +137,16 @@ var
   ResultCode: Integer;
 begin
   Result := '';
+  if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\mdfan')) <> 0 then begin
+    Result := 'mdfan requires the Program Files\mdfan installation folder.';
+    Exit;
+  end;
+  if (not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
+               '-NoProfile -NonInteractive -EncodedCommand {#InstallCheck}', ExpandConstant('{sysnative}'),
+               SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then begin
+    Result := 'Setup could not verify that only administrators can change the installation files.';
+    Exit;
+  end;
   // An upgrade: stop the old engine (it hands the fans back to the BIOS and exits) before its
   // files are overwritten. mdfan.exe windows are closed by Restart Manager, after this step.
   // --quiet: exit code 0 when no engine runs afterwards, 1 when it would not stop.

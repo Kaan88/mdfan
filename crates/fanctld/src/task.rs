@@ -84,24 +84,39 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
     if output.status.success() { Ok(text.trim().to_string()) } else { Err(text.trim().to_string()) }
 }
 
-/// `DOMAIN\user` of the current user, as Task Scheduler wants it.
-fn current_user() -> Result<String, String> {
-    let user = std::env::var("USERNAME").map_err(|_| "USERNAME is not set".to_string())?;
-    Ok(match std::env::var("USERDOMAIN") {
-        Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
-        _ => user,
-    })
+/// Setup embeds the same ACL policy. The script and its arguments never come from the user.
+fn protected_principal(exe: &std::path::Path) -> Result<String, String> {
+    let system = crate::win::system_dir().ok_or("cannot locate System32")?;
+    let script = concat!(
+        include_str!("../../../installer/check-install-tree.ps1"),
+        "\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+        "\nGet-ProtectedEnginePath\n[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"
+    );
+    let output = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .current_dir(&system)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| format!("checking installation permissions: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Installation permissions could not be verified: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| "invalid installation path")?;
+    let mut lines = text.lines();
+    if lines.next().map(std::path::Path::new) != Some(exe) {
+        return Err("Install the engine in the protected Program Files\\mdfan folder first.".into());
+    }
+    lines.next().filter(|sid| sid.starts_with("S-1-")).map(str::to_owned).ok_or("missing task owner SID".into())
 }
 
 /// Registers the task for this exe and starts it. Needs elevation; a running engine is stopped
 /// by the caller first, so the one started is this one.
 pub fn install() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|error| format!("cannot find this program's path: {error}"))?;
-    let xml = task_xml(&current_user()?, &exe.to_string_lossy());
-    // A random name, created new: a file or link planted under a guessable name in the temp
-    // folder must not become what an elevated schtasks registers.
+    let xml = task_xml(&protected_principal(&exe)?, &exe.to_string_lossy());
+    // Keep the definition in the verified installation directory through scheduler registration.
     let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    let file = std::env::temp_dir().join(format!("mdfan-task-{random:016x}.xml"));
+    let file = exe.with_file_name(format!("mdfan-task-{random:016x}.xml"));
     // UTF-16 LE with a BOM, as the XML's declaration says.
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));

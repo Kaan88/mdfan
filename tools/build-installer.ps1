@@ -34,7 +34,10 @@ try {
 
     # 3. The installer.
     if (-not (Test-Path $Iscc)) { throw "ISCC.exe not found at $Iscc (install Inno Setup 6, or pass -Iscc <path>)" }
-    & $Iscc (Join-Path $root 'installer\mdfan.iss') "/DAppVersion=$AppVersion"
+    $policy = [IO.File]::ReadAllText((Join-Path $root 'installer\check-install-tree.ps1'))
+    $policy += "`nGet-ProtectedEnginePath"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($policy))
+    & $Iscc (Join-Path $root 'installer\mdfan.iss') "/DAppVersion=$AppVersion" "/DInstallCheck=$encoded"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
     # 4. The result. OutputDir in the .iss is relative to the .iss, so this is installer\dist.

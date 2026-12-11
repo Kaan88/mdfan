@@ -112,6 +112,7 @@ impl ConfigFile {
         None
     }
 
+    #[cfg(test)]
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
             Some(Ok((config, mtime))) => (config, mtime, None),

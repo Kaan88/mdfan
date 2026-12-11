@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::board::RealBoard;
-use crate::config_file::ConfigFile;
+use crate::config_worker::ConfigWorker;
 use crate::daemon::{Daemon, IDENTIFY_POLL_MS, Mode, Request};
 use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
@@ -40,7 +40,7 @@ thread_local! {
     static DAEMON: RefCell<Option<Daemon<RealBoard>>> = const { RefCell::new(None) };
     static SECTION: RefCell<Option<Section>> = const { RefCell::new(None) };
     static HISTORY: RefCell<Option<HistorySection>> = const { RefCell::new(None) };
-    static CONFIG_FILE: RefCell<Option<ConfigFile>> = const { RefCell::new(None) };
+    static CONFIG_FILE: RefCell<Option<ConfigWorker>> = const { RefCell::new(None) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
     /// The hardware could not be opened: this block is published every tick instead.
@@ -174,7 +174,7 @@ fn window_has_pending_edits() -> bool {
 
 fn tray_menu(hwnd: HWND) {
     let (names, active) = CONFIG_FILE.with_borrow(|file| {
-        file.as_ref().and_then(|file| file.menu_entries().ok()).unwrap_or_default()
+        file.as_ref().map(ConfigWorker::menu).unwrap_or_default()
     });
     match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst), &names, active.as_ref(), window_has_pending_edits()) {
         Some(Choice::Open) => open_window(),
@@ -292,7 +292,7 @@ fn on_config_tick(hwnd: HWND) {
             PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         }
     });
-    if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll)) {
+    if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigWorker::poll)) {
         let accepted = load.is_ok();
         DAEMON.with_borrow_mut(|daemon| {
             if let Some(daemon) = daemon.as_mut() {
@@ -439,6 +439,7 @@ pub fn run() -> ExitCode {
         tray.remove();
     }
     win::destroy_window(hwnd);
+    log::flush();
     if outcome.is_err() || CONTROL_FAILED.load(Ordering::SeqCst) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
@@ -483,11 +484,10 @@ mod tests {
 /// Arm both recurring timers before allowing the first control transaction.
 fn start(hwnd: HWND) {
     let identity = BoardIdentity::read();
-    let mut config_file = ConfigFile::new(identity.description);
-    let (config, mtime, error) = config_file.initial();
-    if let Some(error) = &error {
-        log::write(&format!("config refused at start, leaving the fans on BIOS control: {error}"));
-    }
+    let config_file = ConfigWorker::start(identity.description);
+    let mut config = fanctl_core::config::Config::generic();
+    config.channels.clear();
+    let error = Some("Waiting for the selected configuration.".into());
     CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
     if let Err(error) = win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS) {
         timer_failed(error);
@@ -518,7 +518,7 @@ fn start(hwnd: HWND) {
                 Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
                 Err(error) => log::write(&error),
             }
-            let daemon = Daemon::new(board, &identity, config, mtime, error, Instant::now(), log::write);
+            let daemon = Daemon::new(board, &identity, config, 0, error, Instant::now(), log::write);
             DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
         }
     }

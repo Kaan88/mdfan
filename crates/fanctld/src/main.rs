@@ -13,6 +13,8 @@
 mod app;
 mod board;
 mod config_file;
+mod config_worker;
+mod user_io;
 mod daemon;
 mod log;
 mod procs;
@@ -114,6 +116,7 @@ fn report(text: &str, quiet: bool, failed: bool) -> ExitCode {
         // The log folder may not exist yet: normally the engine makes it when it runs.
         log::init();
         log::write(text);
+        log::flush();
     } else {
         win::message_box(text, failed);
     }

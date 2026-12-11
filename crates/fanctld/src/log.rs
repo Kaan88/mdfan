@@ -3,6 +3,14 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
+
+enum Entry {
+    Line(String),
+    Flush(mpsc::SyncSender<()>),
+}
+static QUEUE: OnceLock<mpsc::SyncSender<Entry>> = OnceLock::new();
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -15,6 +23,42 @@ fn path() -> Option<PathBuf> {
 
 /// Makes the folder and rotates an overgrown log.
 pub fn init() {
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(256);
+        std::thread::spawn(move || {
+            // No path under LOCALAPPDATA is touched before restriction succeeds.
+            while crate::user_io::restrict_thread().is_err() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            rotate();
+            while let Ok(entry) = rx.recv() {
+                match entry {
+                    Entry::Line(text) => append(&text),
+                    Entry::Flush(ack) => { let _ = ack.try_send(()); }
+                }
+            }
+        });
+        tx
+    });
+}
+
+pub fn write(text: &str) {
+    if let Some(queue) = QUEUE.get() {
+        let _ = queue.try_send(Entry::Line(text.into()));
+    }
+}
+
+/// Called only after hand-back, or from a maintenance command.
+pub fn flush() {
+    if let Some(queue) = QUEUE.get() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if queue.try_send(Entry::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+fn rotate() {
     let Some(path) = path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -26,7 +70,7 @@ pub fn init() {
 
 /// One line, with the local time. Errors writing the log are ignored: the log is not worth
 /// stopping fan control for.
-pub fn write(text: &str) {
+fn append(text: &str) {
     let Some(path) = path() else { return };
     let mut time = SYSTEMTIME { wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0, wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0 };
     // SAFETY: GetLocalTime only fills the struct.

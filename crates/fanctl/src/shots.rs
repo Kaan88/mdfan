@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod render {
-    use crate::app::FanApp;
+    use crate::app::{FanApp, Layout};
     use crate::demo::DemoStatus;
     use crate::engine::Command;
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
@@ -42,6 +42,10 @@ mod render {
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.5);
+        if page == Page::Sensors && name.starts_with("sensors-mix") {
+            let layout = Layout::compute(&mut p, app, w, h);
+            app.hover_history_for_test(&layout, 0.77);
+        }
         app.draw_all(&mut p, w, h, false, true);
         let path = dir.join(format!("{name}.png"));
         bmp.write_png(&path).unwrap();
@@ -55,6 +59,43 @@ mod render {
             *deviance = Some(2.5);
         }
         app.refresh_edits_for_test(now);
+    }
+
+    fn render_sensors(dark: bool, tag: &str, dir: &std::path::Path, size: (f32, f32)) {
+        let mut config = Config::balanced();
+        for (profile, name) in config.profiles.iter_mut().zip(["CPU", "Pump", "Case"]) {
+            for channel in &mut config.channels {
+                if channel.profile.as_ref() == Some(&profile.name) {
+                    channel.profile = Some(name.into());
+                }
+            }
+            profile.name = name.into();
+        }
+        for channel in &mut config.channels {
+            channel.name = logic::header(usize::from(channel.index)).into();
+        }
+        let demo = DemoStatus::new(config.clone()).with_history();
+        let mut app = FanApp::new(config, false, None, Box::new(demo), None);
+        let now = logic::unix_now_ms();
+        for age in (0..60).rev() {
+            app.poll_for_test(now - age * 1000);
+        }
+        render(&mut app, Page::Sensors, &format!("sensors{tag}"), dark, dir, size);
+        app.select_sensor(3); // Case Temp (Mix)
+        app.show_history_rpm_for_test();
+        render(&mut app, Page::Sensors, &format!("sensors-mix{tag}"), dark, dir, size);
+    }
+
+    #[test]
+    #[ignore = "writes the Sensors page PNGs for visual review"]
+    fn shots_sensors() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (dark, theme) in [(false, ""), (true, "-dark")] {
+            for (size_tag, size) in [("", (W, H)), ("-min", (MIN_W, MIN_H))] {
+                render_sensors(dark, &format!("{size_tag}{theme}"), &dir, size);
+            }
+        }
     }
 
     #[test]
@@ -113,10 +154,8 @@ mod render {
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
 
-                // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
-                render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);
-                curves.select_sensor(3); // Case Temp (Mix)
-                render(&mut curves, Page::Sensors, &format!("sensors-mix{tag}"), dark, &dir, size);
+                // 6. Sensors (history with duty and RPM, each with a different editor).
+                render_sensors(dark, &tag, &dir, size);
 
                 // 7. Fans (with an active Identify countdown on Back).
                 let now = logic::unix_now_ms();

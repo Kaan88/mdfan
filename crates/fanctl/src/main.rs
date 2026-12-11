@@ -93,8 +93,8 @@ fn main() {
 
     let source: Box<dyn StatusSource> = if args.demo {
         match missing {
-            Some(which) => Box::new(demo::DemoStatus::losing(config.clone(), Some(which), 6)),
-            None => Box::new(demo::DemoStatus::new(config.clone())),
+            Some(which) => Box::new(demo::DemoStatus::losing(config.clone(), Some(which), 6).with_history()),
+            None => Box::new(demo::DemoStatus::new(config.clone()).with_history()),
         }
     } else {
         Box::new(ShmStatus::new())

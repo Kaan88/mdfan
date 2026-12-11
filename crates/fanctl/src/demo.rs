@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fanctl_core::config::{CHANNEL_COUNT, Config, MixFunction, SensorKind};
 use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::history::{History, HistoryBlock, Names, Sample, SECONDS, SENSORS, RAW_SENSORS};
 use fanctl_core::status::{
     ChannelStatus, EngineState, SensorValue, StatusBlock, MAGIC, MAX_SENSORS, NAME_LEN, TEXT_LEN,
     VERSION, write_padded,
@@ -49,6 +50,9 @@ pub struct DemoStatus {
     identify: [u8; CHANNEL_COUNT],
     /// A hardware reading that is missing from tick `at` on, to show a sensor that is lost.
     lost: Option<(BuiltIn, u64)>,
+    /// The stable demo recording, including the hour before the window opened.
+    history: Option<Box<HistoryBlock>>,
+    phase: u64,
 }
 
 impl DemoStatus {
@@ -78,7 +82,42 @@ impl DemoStatus {
             mode: Mode::Controlling,
             identify: [0; CHANNEL_COUNT],
             lost: reading.map(|reading| (reading, at)),
+            history: None,
+            phase: 0,
         }
+    }
+
+    pub fn with_history(mut self) -> Self {
+        let history = HistoryBlock::boxed();
+        history.reset(4242, &Names::from_config(&self.config, (0..CHANNEL_COUNT).map(crate::logic::header)));
+        let lost = self.lost.take();
+        for second in 1..=SECONDS as u32 {
+            let (block, sensors) = self.block();
+            let mut sample = Self::history_sample(&block, &sensors);
+            if ((SECONDS as u32 - 156)..(SECONDS as u32 - 137)).contains(&second) {
+                sample.set_sensor(1, None);
+            }
+            history.push(second, sample, None, false);
+        }
+        self.lost = lost;
+        self.phase = self.tick;
+        self.tick = 0;
+        self.history = Some(history);
+        self
+    }
+
+    fn history_sample(block: &StatusBlock, sensors: &[(String, f32)]) -> Sample {
+        let mut sample = Sample::MISSING;
+        sample.set_sensor(0, Some(block.cpu_package));
+        sample.set_sensor(1, Some(block.gpu_core));
+        for (index, (_, value)) in (RAW_SENSORS..SENSORS).zip(sensors) {
+            sample.set_sensor(index, Some(*value));
+        }
+        for (index, fan) in block.channels.iter().enumerate() {
+            let duty = f32::from(fan.pwm_raw) * (100.0 / 255.0);
+            sample.set_fan(index, Some(duty), (index < 3 && fan.controlled != 0).then_some(f32::from(fan.rpm)));
+        }
+        sample
     }
 
     /// The wall clock of this tick.
@@ -90,12 +129,12 @@ impl DemoStatus {
 
     /// A different small noise per channel, so the rows do not move in lockstep.
     fn wobble(&self, salt: u64) -> f32 {
-        ((self.tick.wrapping_mul(2_654_435_761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
+        (((self.tick + self.phase).wrapping_mul(2_654_435_761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
     }
 
     /// This tick's hardware readings: `None` for one that is lost.
     fn reading(&self, reading: BuiltIn) -> Option<f32> {
-        let t = self.tick as f32;
+        let t = (self.tick + self.phase) as f32;
         let lost = self.lost.is_some_and(|(which, at)| which == reading && self.tick >= at);
         if lost {
             return None;
@@ -182,7 +221,7 @@ impl DemoStatus {
         values
     }
 
-    fn block(&mut self) -> StatusBlock {
+    fn block(&mut self) -> (StatusBlock, Vec<(String, f32)>) {
         self.tick += 1;
         let cpu = self.reading(BuiltIn::Cpu);
         let gpu = self.reading(BuiltIn::Gpu);
@@ -275,13 +314,28 @@ impl DemoStatus {
                 applied_duty: duty.unwrap_or(f32::NAN),
             };
         }
-        block
+        (block, sensors)
     }
 }
 
 impl StatusSource for DemoStatus {
     fn poll(&mut self) -> Option<StatusBlock> {
-        Some(self.block())
+        let (block, sensors) = self.block();
+        if let Some(history) = &self.history {
+            history.push((self.tick + self.phase) as u32, Self::history_sample(&block, &sensors), None, false);
+        }
+        Some(block)
+    }
+
+    fn poll_history(&mut self, pid: Option<u32>, copy: &mut History) -> bool {
+        match (pid, &self.history) {
+            (Some(pid), Some(history)) => history.read(pid, copy),
+            _ => {
+                let changed = copy.names().is_some();
+                copy.clear();
+                changed
+            }
+        }
     }
 
     /// The engine's answers, as its own are: an Identify needs a driven header and an engine
@@ -323,6 +377,19 @@ mod tests {
             block = demo.poll().unwrap();
         }
         block
+    }
+
+    #[test]
+    fn demo_history_has_a_full_hour_and_advances_with_live_values() {
+        let mut demo = DemoStatus::new(Config::balanced()).with_history();
+        let mut copy = History::default();
+        assert!(demo.poll_history(Some(4242), &mut copy));
+        assert_eq!(copy.len(), SECONDS);
+        assert!(copy.value(1, 145, false).is_nan());
+        let status = demo.poll().unwrap();
+        assert!(demo.poll_history(Some(status.pid), &mut copy));
+        assert_eq!(copy.value(0, 0, false), status.cpu_package);
+        assert_eq!(copy.value(SENSORS, 0, true), f32::from(status.channels[0].rpm));
     }
 
     /// Every tick changes the block (the demo animates), the block stays valid for the reader,

@@ -17,6 +17,7 @@
 
 mod curves;
 mod fans;
+mod history;
 mod icon;
 mod layout;
 mod overview;
@@ -111,6 +112,10 @@ pub enum T {
     SkipUp,
     SkipDown,
     // Sensors
+    HistorySeries,
+    HistoryMetric,
+    HistoryRange,
+    HistoryLegend,
     SensorRow(usize),
     AddSensor,
     RemoveSensor,
@@ -160,7 +165,7 @@ const NUMBERS: [T; 11 + CHANNEL_COUNT] = [
 ];
 /// Every drop-down: the curve's input, the kind of response, the sensor editor's, and each
 /// header's profile.
-const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = [
+const DROPDOWNS: [T; 8 + CHANNEL_COUNT] = [
     T::InputDd,
     T::ResponseKind,
     T::SensorKind,
@@ -175,6 +180,8 @@ const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = [
     T::ChanProfile(5),
     T::ChanProfile(6),
     T::ChanProfile(7),
+    T::HistoryMetric,
+    T::HistoryRange,
 ];
 /// Every text field: the sensor's name and each header's.
 const TEXTS: [T; 1 + CHANNEL_COUNT] = [
@@ -243,7 +250,11 @@ impl T {
             | T::StepDown
             | T::SkipUp
             | T::SkipDown => Page::Curves,
-            T::SensorRow(_)
+            T::HistorySeries
+            | T::HistoryMetric
+            | T::HistoryRange
+            | T::HistoryLegend
+            | T::SensorRow(_)
             | T::AddSensor
             | T::RemoveSensor
             | T::SensorName
@@ -285,6 +296,8 @@ impl T {
             T::MixFn => 4,
             T::AddSource => 5,
             T::ChanProfile(i) => 6 + usize::from(i),
+            T::HistoryMetric => 6 + CHANNEL_COUNT,
+            T::HistoryRange => 7 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -360,6 +373,7 @@ pub struct FanApp {
     pub cur_sensor: Option<usize>,
     sel_point: Option<usize>,
     list_scroll: f32,
+    sensor_scroll: f32,
     /// The wheel remainder kept for the focused field's next turn (touchpads send fractions).
     wheel_rem: f32,
     // The status, and what the window keeps from it.
@@ -368,6 +382,7 @@ pub struct FanApp {
     view: EngineView,
     watch: [Watch; 2],
     hist: Histories,
+    history: history::Chart,
     pub overview: Overview,
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
@@ -446,6 +461,8 @@ impl FanApp {
         dds[1] = Dropdown::new(vec![(0, "Smoothed"), (1, "Direct")], 0);
         dds[2] = Dropdown::new(vec![(0, "Time average"), (1, "Exponential average"), (2, "Mix of sensors")], 0);
         dds[4] = Dropdown::new(vec![(0, "Minimum"), (1, "Maximum"), (2, "Delta"), (3, "Average"), (4, "Sum")], 3);
+        dds[T::HistoryMetric.dd_slot().unwrap()] = Dropdown::new([(0, "Duty %"), (1, "RPM")], 0);
+        dds[T::HistoryRange.dd_slot().unwrap()] = Dropdown::new(history::RANGES, 0);
         let mut app = FanApp {
             pal: ui::palette(platform::system_is_dark(), false),
             page: Page::Overview,
@@ -460,12 +477,14 @@ impl FanApp {
             cur_sensor: None,
             sel_point: None,
             list_scroll: 0.0,
+            sensor_scroll: 0.0,
             wheel_rem: 0.0,
             source,
             status: None,
             view: EngineView::Off,
             watch: [Watch::default(); 2],
             hist: Histories::new(),
+            history: history::Chart::default(),
             overview: Overview::default(),
             starting: false,
             start_error: None,
@@ -697,7 +716,7 @@ impl FanApp {
         self.dds[4].select(mixfn);
         self.nums[10].nf.set_value(window);
         self.dds[3] = Dropdown::new(options, selected);
-        self.dds[5] = Dropdown::new(self.addable_sources(), 0).with_placeholder("Add source\u{2026}");
+        self.dds[5] = Dropdown::new(self.addable_sources(), 0).with_placeholder("Add\u{2026}");
         if kind != 2 {
             self.chips.clear();
         }
@@ -879,6 +898,16 @@ impl FanApp {
     /// A choice in one of the drop-downs.
     fn choose(&mut self, t: T, choice: usize) {
         match t {
+            T::HistoryMetric => {
+                self.history.rpm = choice == 1;
+                self.history.invalidate();
+                return;
+            }
+            T::HistoryRange => {
+                self.history.minutes = history::RANGES[choice].0;
+                self.history.invalidate();
+                return;
+            }
             T::InputDd => {
                 let value = self.sensor_option_value(choice);
                 // The "(missing: …)" entry names no source: choosing it changes nothing.
@@ -1025,6 +1054,7 @@ impl FanApp {
         }
         self.apply_number_target(T::SensorWindow);
         self.cur_sensor = Some(i);
+        self.sensor_scroll = 0.0;
         // Bring the row into view.
         let view = self.layout.as_ref().map_or(0.0, |l| l.list_view);
         let mut rows = mdshared_ui::rows::Rows::new(layout::SENSOR_ROW_H, view, self.edit.sensors.len());
@@ -1035,6 +1065,7 @@ impl FanApp {
 
     /// A new sensor: a time average of the CPU, selected for editing.
     fn add_sensor(&mut self) {
+        self.sensor_scroll = 0.0;
         let n = self.edit.sensors.len() + 1;
         self.edit.sensors.push(CustomSensor {
             name: format!("Sensor {n}"),
@@ -1052,6 +1083,7 @@ impl FanApp {
         if let Some(i) = self.cur_sensor
             && i < self.edit.sensors.len()
         {
+            self.sensor_scroll = 0.0;
             self.edit.sensors.remove(i);
             self.cur_sensor = if self.edit.sensors.is_empty() {
                 None
@@ -1070,6 +1102,14 @@ impl FanApp {
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.page = page;
+        if leaving == Page::Sensors {
+            self.history.cancel_press();
+            self.source.poll_history(None, &mut self.history.data);
+            self.history.invalidate();
+        }
+        if page == Page::Sensors {
+            self.poll_history();
+        }
         self.hover = None;
         self.rail.set_selected(page.index() as u32);
     }
@@ -1266,6 +1306,7 @@ impl FanApp {
         self.errors.clear();
         self.cur_sensor = self.cur_sensor.min(self.edit.sensors.len().checked_sub(1));
         self.list_scroll = 0.0;
+        self.sensor_scroll = 0.0;
         // The remembered responses belonged to the discarded edits.
         self.response_memory = logic::ResponseMemory::default();
         self.sync_all();
@@ -1330,6 +1371,7 @@ impl FanApp {
         self.drag = None;
         self.text_press = None;
         self.wheel_rem = 0.0;
+        self.history.cancel_press();
         let mut holders: Vec<&mut dyn press::LetGo> = vec![&mut self.pressed, &mut self.rail];
         for chip in &mut self.chips {
             holders.push(chip);
@@ -1354,12 +1396,17 @@ impl FanApp {
             return false;
         }
         match t {
+            T::SensorName | T::SensorKind | T::SensorSource | T::MixFn | T::SensorWindow | T::ChipSource(_) => {
+                r.y >= layout.s_body.y && r.bottom() <= layout.s_body.bottom()
+            }
+            T::HistorySeries => self.history.data.names().is_some(),
             T::Pause => !self.overview.pausing,
             T::BannerAction => !self.starting && self.resume_sent.is_none(),
             T::FanRow(i) => self.overview.rows.get(i).is_some_and(|row| row.clickable),
             T::RemovePoint => self.cur_points().len() > 2,
             T::RemoveSensor => self.cur_sensor.is_some(),
-            T::AddSource => !self.dds[5].options().is_empty(),
+            T::AddSource => !self.dds[5].options().is_empty()
+                && r.y >= layout.s_body.y && r.bottom() <= layout.s_body.bottom(),
             T::ChanName(i) | T::ChanMin(i) => {
                 logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| c.profile.is_some())
             }
@@ -1379,6 +1426,9 @@ impl FanApp {
     fn route_widgets(&mut self, cx: &mut Cx<'_, Message>, layout: &Layout, e: &Event) -> bool {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
+        }
+        if self.page == Page::Sensors && self.history.menu.is_some() {
+            return history::series_event(self, cx, layout, e);
         }
         // An open drop-down takes the event before anything else, so a press or wheel over its
         // list never reaches a control under it (rule 5).
@@ -1411,6 +1461,9 @@ impl FanApp {
                 }
                 _ => return true,
             }
+        }
+        if self.page == Page::Sensors && history::series_event(self, cx, layout, e) {
+            return true;
         }
         // The visible number fields.
         for t in NUMBERS {
@@ -1455,7 +1508,9 @@ impl FanApp {
             match e {
                 Event::Press { x, y, button: MouseButton::Left, .. } => {
                     for (i, r) in layout.s_chips.iter().enumerate() {
-                        if self.chips.get_mut(i).is_some_and(|chip| chip.press(*r, *x, *y)) {
+                        if self.enabled(T::ChipSource(i), layout)
+                            && self.chips.get_mut(i).is_some_and(|chip| chip.press(*r, *x, *y))
+                        {
                             cx.request_redraw(r.inset(-2.0));
                             return true;
                         }
@@ -1769,7 +1824,7 @@ impl FanApp {
                 }
             }
             Page::Sensors => {
-                for t in [T::AddSensor, T::RemoveSensor] {
+                for t in [T::AddSensor, T::RemoveSensor, T::HistoryLegend, T::HistorySeries] {
                     if let Some(hit) = check(t) {
                         return Some(hit);
                     }
@@ -1867,6 +1922,13 @@ impl FanApp {
                 self.remove_point();
                 cx.request_redraw_all();
             }
+            T::HistoryLegend => {
+                if let Some(layout) = &self.layout && layout.history_legend.w > 0.0 {
+                    let pages = self.history.series_count().div_ceil(layout.history_legend_columns).max(1);
+                    self.history.legend_page = (self.history.legend_page.min(pages - 1) + 1) % pages;
+                    cx.request_redraw(layout.history_card);
+                }
+            }
             T::SensorRow(i) => {
                 self.select_sensor(i);
                 cx.request_redraw_all();
@@ -1904,6 +1966,19 @@ impl FanApp {
         cx.timer_at("tick", cx.now() + Duration::from_secs(1));
     }
 
+    fn poll_history(&mut self) -> bool {
+        let pid = self.status.as_ref().filter(|_| self.view.reading()).map(|block| block.pid);
+        let old_names = self.history.data.names().cloned();
+        let changed = self.source.poll_history(pid, &mut self.history.data);
+        if changed {
+            self.history.invalidate();
+            if old_names.as_ref() != self.history.data.names() {
+                self.history.cancel_press();
+            }
+        }
+        changed
+    }
+
     /// Polls the status, updates the histories and the last-good watches, and asks for the
     /// redraw of only what changed on the page shown.
     fn on_tick(&mut self, cx: &mut Cx<'_, Message>, layout: Option<&Layout>) {
@@ -1913,10 +1988,13 @@ impl FanApp {
         let old_overview = self.overview.clone();
         let old_input = self.live_input();
         let old_duty = self.live_duty();
+        let old_reading = (self.view.alive(), self.view.reading());
+        let history_menu_open = self.history.menu.is_some();
 
         self.status = self.source.poll();
         self.record_samples(now, now_ms);
         self.rebuild_overview();
+        let history_changed = self.page == Page::Sensors && self.poll_history();
 
         let Some(layout) = layout else {
             cx.request_redraw_all();
@@ -1971,12 +2049,16 @@ impl FanApp {
                 }
             }
             Page::Sensors => {
+                if history_changed || old_reading != (self.view.alive(), self.view.reading()) {
+                    if history_menu_open && self.history.menu.is_none() {
+                        cx.request_redraw_all();
+                    } else {
+                        cx.request_redraw(layout.history_card);
+                    }
+                }
                 if sensors_changed(old_status.as_ref(), self.status.as_ref()) {
                     cx.request_redraw(layout.list_rows);
                     cx.request_redraw(layout.se_head);
-                    if layout.se_live.w > 0.0 {
-                        cx.request_redraw(layout.se_live);
-                    }
                 }
             }
             Page::Fans => {
@@ -2094,6 +2176,10 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(menu) = &mut self.history.menu {
+            menu.set_high_contrast(self.high_contrast);
+            menu.draw_in(p, &self.pal, page);
+        }
         self.focus.end_frame();
         self.layout = Some(layout);
     }
@@ -2120,6 +2206,7 @@ impl FanApp {
                 stops.push(T::ResponseKind);
             }
             Page::Sensors => {
+                stops.extend([T::HistorySeries, T::HistoryMetric, T::HistoryRange, T::HistoryLegend]);
                 for i in 0..self.edit.sensors.len() {
                     stops.push(T::SensorRow(i));
                 }
@@ -2426,6 +2513,17 @@ impl FanApp {
             Event::PointerMove { x, y } => {
                 self.pointer = Some((x, y));
                 let Some(layout) = layout.as_ref() else { return };
+                if self.page == Page::Sensors {
+                    let hovering = self.history.menu.is_none()
+                        && !self.dds.iter().any(Dropdown::is_open)
+                        && layout.history_plot.contains(x, y)
+                        && !self.history.data.is_empty();
+                    let hover = hovering.then_some(x);
+                    if self.history.hover != hover {
+                        self.history.hover = hover;
+                        cx.request_redraw(layout.history_card);
+                    }
+                }
                 if self.page == Page::Curves && self.graph_event(cx, layout, &e) {
                     return;
                 }
@@ -2468,6 +2566,7 @@ impl FanApp {
                 self.hover = None;
                 self.hover_num = None;
                 self.hover_point = None;
+                self.history.hover = None;
                 self.rail.leave();
                 if self.last_cursor != mdshared_ui::cursor::Cursor::Default {
                     cx.set_cursor(mdshared_ui::cursor::Cursor::Default);
@@ -2550,6 +2649,17 @@ impl FanApp {
                     if (next - self.list_scroll).abs() > 0.5 {
                         self.list_scroll = next;
                         cx.request_redraw(layout.list);
+                    }
+                }
+                if self.page == Page::Sensors
+                    && let Some(layout) = layout.as_ref()
+                    && self.pointer.is_some_and(|(x, y)| layout.editor.contains(x, y))
+                    && layout.s_scroll_max > 0.0
+                {
+                    let next = (self.sensor_scroll.min(layout.s_scroll_max) - dy).clamp(0.0, layout.s_scroll_max);
+                    if (next - self.sensor_scroll).abs() > 0.5 {
+                        self.sensor_scroll = next;
+                        cx.request_redraw(layout.editor);
                     }
                 }
             }
@@ -2738,6 +2848,22 @@ impl FanApp {
         self.rebuild_overview_at(now_ms);
     }
 
+    pub fn poll_for_test(&mut self, now_ms: u64) {
+        let block = self.source.poll();
+        self.step_for_test(block, now_ms);
+    }
+
+    pub fn show_history_rpm_for_test(&mut self) {
+        self.dds[T::HistoryMetric.dd_slot().unwrap()].select(1);
+        self.choose(T::HistoryMetric, 1);
+        self.dds[T::HistoryRange.dd_slot().unwrap()].select(1);
+        self.choose(T::HistoryRange, 1);
+    }
+
+    pub fn hover_history_for_test(&mut self, l: &Layout, fraction: f32) {
+        self.history.hover = Some(l.history_plot.x + l.history_plot.w * fraction);
+    }
+
     /// Rebuilds the Overview model at a chosen wall clock (so tests and screenshots control
     /// "42 s ago" and staleness without sleeping).
     pub fn rebuild_overview_at(&mut self, now_ms: u64) {
@@ -2816,6 +2942,10 @@ mod tests {
                         assert!(l.apply.bottom() <= h && l.revert.right() <= l.apply.x);
                     }
                     Page::Sensors => {
+                        assert!(l.history_card.bottom() < l.list.y && l.history_card.bottom() < l.editor.y);
+                        assert!(l.history_series.right() <= l.history_metric.x);
+                        assert!(l.history_metric.right() <= l.history_range.x);
+                        assert!(l.history_range.right() < l.history_card.right());
                         assert!(l.list.bottom() <= l.footer_top, "{w}x{h} sensor list hits footer");
                         assert!(l.editor.bottom() <= l.footer_top, "{w}x{h} sensor editor hits footer");
                         assert!(l.add_sensor.bottom() <= l.list.bottom());

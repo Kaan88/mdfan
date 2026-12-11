@@ -7,6 +7,7 @@
 
 use std::time::{Duration, Instant};
 
+use fanctl_core::history::{self, History, HistoryBlock};
 use fanctl_core::status::{read_consistent, StatusBlock, MAGIC, SHM_NAME, VERSION};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
@@ -24,6 +25,10 @@ pub trait StatusSource {
     /// (the section missing, or a block that kept torn for every attempt).
     fn poll(&mut self) -> Option<StatusBlock>;
 
+    /// Refreshes the chart's snapshot while its page is visible and the engine is reading.
+    /// With no PID, releases the mapping and clears any previous snapshot.
+    fn poll_history(&mut self, pid: Option<u32>, history: &mut History) -> bool;
+
     /// Asks the engine to do something. By default the message is posted to the engine's
     /// window ([`engine::post`]); the demo's fake engine simulates it instead. `Err` says why
     /// nothing was sent.
@@ -34,6 +39,7 @@ pub trait StatusSource {
 
 /// The engine's shared memory, opened lazily.
 pub struct ShmStatus {
+    status_name: &'static str,
     map: HANDLE,
     view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     /// The last consistent block, kept across a torn read so the UI does not flash
@@ -41,15 +47,20 @@ pub struct ShmStatus {
     last_good: Option<StatusBlock>,
     /// The last attempt to open the section; `None` before the first.
     last_open: Option<Instant>,
+    history: Option<HistoryView>,
+    history_open: Option<Instant>,
 }
 
 impl ShmStatus {
     pub fn new() -> Self {
         ShmStatus {
+            status_name: SHM_NAME,
             map: std::ptr::null_mut(),
             view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS::default(),
             last_good: None,
             last_open: None,
+            history: None,
+            history_open: None,
         }
     }
 
@@ -57,7 +68,7 @@ impl ShmStatus {
     /// failed another way, which is retried on the same clock).
     fn open(&mut self) -> bool {
         self.last_open = Some(Instant::now());
-        let mut name: Vec<u16> = SHM_NAME.encode_utf16().collect();
+        let mut name: Vec<u16> = self.status_name.encode_utf16().collect();
         name.push(0);
         // SAFETY: `name` is a NUL-terminated UTF-16 string; a read-only file mapping needs no
         // security descriptor. The handle and view are kept in `self` and released in `Drop`.
@@ -111,6 +122,61 @@ impl StatusSource for ShmStatus {
         // stands, and the mapping stays.
         self.last_good
     }
+
+    fn poll_history(&mut self, pid: Option<u32>, history: &mut History) -> bool {
+        let changed = if self.history.as_ref().map(|view| view.pid) != pid {
+            self.history = None;
+            let changed = history.names().is_some();
+            history.clear();
+            changed
+        } else {
+            false
+        };
+        let Some(pid) = pid else {
+            self.history_open = None;
+            return changed;
+        };
+        if self.history.is_none() && self.history_open.is_none_or(|at| at.elapsed() >= OPEN_RETRY) {
+            self.history_open = Some(Instant::now());
+            self.history = HistoryView::open(pid);
+        }
+        self.history.as_ref().is_some_and(|view| view.read(history)) || changed
+    }
+}
+
+struct HistoryView {
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    pid: u32,
+}
+
+impl HistoryView {
+    fn open(pid: u32) -> Option<Self> {
+        let name: Vec<u16> = history::SHM_NAME.encode_utf16().chain([0]).collect();
+        // SAFETY: name is NUL-terminated. The mapped view remains valid after closing its handle.
+        let view = unsafe {
+            let map = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+            if map.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, size_of::<HistoryBlock>());
+            CloseHandle(map);
+            view
+        };
+        (!view.Value.is_null()).then_some(Self { view, pid })
+    }
+
+    fn read(&self, history: &mut History) -> bool {
+        // SAFETY: the view is page-aligned, covers the whole block and only reads atomic words.
+        let block = unsafe { &*self.view.Value.cast::<HistoryBlock>() };
+        block.read(self.pid, history)
+    }
+}
+
+impl Drop for HistoryView {
+    fn drop(&mut self) {
+        // SAFETY: this is the live mapping owned by HistoryView.
+        unsafe { UnmapViewOfFile(self.view) };
+    }
 }
 
 impl ShmStatus {
@@ -143,6 +209,7 @@ mod tests {
     #[test]
     fn a_missing_engine_polls_none_and_paces_its_retries() {
         let mut shm = ShmStatus::new();
+        shm.status_name = "Local\\mdfan-status-test-missing";
         assert!(shm.poll().is_none());
         assert!(shm.last_open.is_some());
         // Inside the retry window: no second attempt.

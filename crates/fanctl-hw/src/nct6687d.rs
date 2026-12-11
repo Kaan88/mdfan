@@ -492,7 +492,14 @@ fn finish_transaction<T, E>(body: impl FnOnce() -> Result<T, E>, finish: impl Fn
 
 fn probe_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {
     port.enter_config().map_err(DetectError::Io)?;
-    finish_transaction(|| probe_entered_port(port), || port.exit_config().map_err(DetectError::Io))
+    let result = probe_entered_port(port);
+    // `Lpc_LpcIO_detection.cs:380-388`: a silent port is left untouched. Exit config mode when a
+    // chip answered, and also when a read failed midway, so a chip is never left in config mode.
+    if matches!(result, Ok(ProbeResult::Nothing)) {
+        return result;
+    }
+    let exited = port.exit_config().map_err(DetectError::Io);
+    result.and_then(|value| exited.map(|()| value))
 }
 
 fn probe_entered_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {

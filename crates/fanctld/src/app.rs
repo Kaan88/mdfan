@@ -1,0 +1,362 @@
+//! The running engine: the window procedure that ticks the [`Daemon`] on a timer, and the way
+//! out that always hands the fans back to the BIOS.
+//!
+//! Everything runs on one thread. The tick is driven by `WM_TIMER`, not by the message loop:
+//! timers are dispatched inside modal loops too (the tray menu, a message box), so fan control
+//! never stops while one is open. The daemon, the status section, the tray and the config file
+//! sit in thread-locals so the window procedure can reach them; at the end of the Windows
+//! session the fans must be given back before that procedure returns, because the process may
+//! be killed right after. A tick never dispatches messages while it holds the daemon, and every
+//! shell call (the tray) happens after the borrow ends, so a message arriving then finds the
+//! state free.
+
+use std::cell::{Cell, RefCell};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use fanctl_core::control::{ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, WINDOW_EXE};
+use fanctl_core::status::{EngineState, StatusBlock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, PBT_APMRESUMEAUTOMATIC, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+};
+
+use crate::board::RealBoard;
+use crate::config_file::ConfigFile;
+use crate::daemon::{Daemon, Mode, Request};
+use crate::shm::Section;
+use crate::tray::{self, Choice, Tray, WM_TRAY};
+use crate::{log, win};
+
+const INSTANCE_MUTEX: &str = "Local\\mdfan-engine-instance";
+const TICK_TIMER: usize = 1;
+
+thread_local! {
+    static DAEMON: RefCell<Option<Daemon<RealBoard>>> = const { RefCell::new(None) };
+    static SECTION: RefCell<Option<Section>> = const { RefCell::new(None) };
+    static CONFIG_FILE: RefCell<Option<ConfigFile>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
+    /// The hardware could not be opened: this block is published every tick instead.
+    static FAILED: RefCell<Option<StatusBlock>> = const { RefCell::new(None) };
+    static TIP: RefCell<String> = const { RefCell::new(String::new()) };
+    static TIMER_MS: Cell<u32> = const { Cell::new(0) };
+    static IN_TICK: Cell<bool> = const { Cell::new(false) };
+    static QUIT_REASON: Cell<&'static str> = const { Cell::new("exit from the tray") };
+}
+
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The taskbar restarted while the tray was in use: the next tick adds the icon again.
+static TRAY_RECREATE: AtomicBool = AtomicBool::new(false);
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn publish(block: &StatusBlock) {
+    SECTION.with_borrow(|section| {
+        if let Some(section) = section {
+            section.publish(block);
+        }
+    });
+}
+
+/// Queues a request and applies it at once when the daemon is free (it always is outside a
+/// tick); otherwise the next tick applies it.
+fn request(request: Request) {
+    REQUESTS.with_borrow_mut(|requests| requests.push(request));
+    DAEMON.with(|cell| {
+        if let Ok(mut daemon) = cell.try_borrow_mut()
+            && let Some(daemon) = daemon.as_mut()
+        {
+            apply_requests(daemon, Instant::now());
+            PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
+        }
+    });
+}
+
+fn apply_requests(daemon: &mut Daemon<RealBoard>, now: Instant) {
+    for request in REQUESTS.take() {
+        daemon.request(request, now);
+    }
+}
+
+fn quit(reason: &'static str) {
+    QUIT_REASON.set(reason);
+    win::post_quit();
+}
+
+/// Every fan back to the BIOS and `Stopped` published, once. Safe to call from the window
+/// procedure: when a tick holds the daemon at that moment (it never should), it is skipped and
+/// logged rather than panicking.
+fn shutdown(reason: &str) {
+    if SHUT_DOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let block = DAEMON.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut daemon) => Some(daemon.as_mut().map(|daemon| *daemon.shutdown(reason))),
+        Err(_) => {
+            log::write("shutdown: the engine was busy; the fans could not be handed back from here");
+            SHUT_DOWN.store(false, Ordering::SeqCst);
+            None
+        }
+    });
+    match block {
+        Some(Some(block)) => publish(&block),
+        Some(None) => {
+            // No daemon (the hardware failed at start): nothing was taken.
+            let mut block = StatusBlock { pid: std::process::id(), unix_ms: unix_ms(), ..StatusBlock::default() };
+            block.state = EngineState::Stopped as u32;
+            block.set_message(&format!("{reason}; mdfan was not controlling any fan"));
+            publish(&block);
+            log::write(&format!("stopped ({reason})"));
+        }
+        None => {}
+    }
+}
+
+/// Opens the window, unelevated: `explorer.exe` (by its full path, never one from this folder)
+/// hands the start to the running shell, which is not elevated, so the window does not inherit
+/// this process's rights. A missing window is logged and shown in the status, not in a message
+/// box: this runs inside the window procedure.
+fn open_window() {
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(WINDOW_EXE))) else {
+        return;
+    };
+    if !path.exists() {
+        let text = format!("{} is missing: put mdfan.exe next to mdfan-engine.exe", path.display());
+        log::write(&text);
+        DAEMON.with(|cell| {
+            if let Ok(mut daemon) = cell.try_borrow_mut()
+                && let Some(daemon) = daemon.as_mut()
+            {
+                daemon.report(Instant::now(), text);
+            }
+        });
+        return;
+    }
+    let Some(explorer) = win::windows_dir().map(|dir| dir.join("explorer.exe")) else {
+        log::write("the Windows folder could not be found, so the window was not opened");
+        return;
+    };
+    if let Err(error) = std::process::Command::new(explorer).arg(&path).spawn() {
+        log::write(&format!("opening the window failed: {error}"));
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let handled = std::panic::catch_unwind(|| handle(hwnd, message, wparam, lparam));
+    match handled {
+        Ok(Some(result)) => result,
+        Ok(None) => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        Err(_) => {
+            // The panic hook has logged it. A broken tick must not leave the fans to a stopped
+            // engine: end, which hands them back to the BIOS.
+            log::write(&format!("the window procedure panicked on message 0x{message:04X}; stopping"));
+            IN_TICK.set(false);
+            quit("the engine hit an error");
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+    }
+}
+
+fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match message {
+        WM_TIMER if wparam == TICK_TIMER => on_tick(hwnd),
+        MSG_IDENTIFY => request(Request::Identify(wparam)),
+        MSG_PAUSE => request(Request::Pause),
+        MSG_RESUME => request(Request::Resume),
+        MSG_EXIT => quit("stopped by the uninstaller"),
+        WM_TRAY => match (lparam as u32) & 0xFFFF {
+            WM_LBUTTONUP => open_window(),
+            // The menu runs a modal loop; the tick timer keeps firing inside it.
+            WM_RBUTTONUP => match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst)) {
+                Some(Choice::Open) => open_window(),
+                Some(Choice::Pause) => request(Request::Pause),
+                Some(Choice::Resume) => request(Request::Resume),
+                Some(Choice::Exit) => quit("exit from the tray"),
+                None => {}
+            },
+            _ => {}
+        },
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC as usize {
+                request(Request::ResumedFromSleep);
+            }
+            return Some(1);
+        }
+        WM_QUERYENDSESSION => return Some(1),
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                shutdown("Windows is ending the session");
+                quit("Windows is ending the session");
+            }
+        }
+        WM_CLOSE => {}
+        other if other != 0 && other == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            // Explorer restarted: the icon is gone, add it again. This is a sent message, so it
+            // can arrive while a tick is inside a tray call: then the next tick does it.
+            let tip = TIP.with_borrow(Clone::clone);
+            TRAY.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut tray) => {
+                    if let Some(tray) = tray.as_mut() {
+                        tray.add(&tip);
+                    }
+                }
+                Err(_) => TRAY_RECREATE.store(true, Ordering::SeqCst),
+            });
+        }
+        _ => return None,
+    }
+    Some(0)
+}
+
+/// One tick: the daemon under its borrow, then (borrow released) the status block, the timer's
+/// interval and the tray's tooltip.
+fn on_tick(hwnd: HWND) {
+    if IN_TICK.replace(true) {
+        return; // never nested
+    }
+    let now = Instant::now();
+    let config_load = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll));
+    let mut published = None;
+    let mut text = None;
+    let mut interval_ms = 1000;
+    DAEMON.with_borrow_mut(|daemon| {
+        let Some(daemon) = daemon.as_mut() else { return };
+        apply_requests(daemon, now);
+        if let Some(load) = config_load {
+            daemon.apply_config(load);
+        }
+        published = Some(*daemon.tick(now, unix_ms()));
+        text = Some(daemon.tray_text());
+        PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
+        interval_ms = daemon.poll_interval().as_millis().clamp(10, u128::from(u32::MAX)) as u32;
+    });
+    if published.is_none() {
+        // No daemon: the hardware failed at start. Keep publishing why, so the window does not
+        // take this for a dead engine.
+        REQUESTS.take();
+        published = FAILED.with_borrow_mut(|failed| {
+            failed.as_mut().map(|block| {
+                block.tick += 1;
+                block.unix_ms = unix_ms();
+                *block
+            })
+        });
+    }
+    if let Some(block) = published {
+        publish(&block);
+    }
+    if TIMER_MS.get() != interval_ms {
+        TIMER_MS.set(interval_ms);
+        win::set_timer(hwnd, TICK_TIMER, interval_ms);
+    }
+    IN_TICK.set(false);
+    // Last: the shell calls may dispatch sent messages to the window procedure.
+    if TRAY_RECREATE.swap(false, Ordering::SeqCst) {
+        let tip = TIP.with_borrow(Clone::clone);
+        TRAY.with_borrow_mut(|tray| {
+            if let Some(tray) = tray {
+                tray.add(&tip);
+            }
+        });
+    }
+    if let Some(text) = text.filter(|text| TIP.with_borrow(|tip| tip != text)) {
+        TIP.with_borrow_mut(|tip| tip.clone_from(&text));
+        TRAY.with_borrow_mut(|tray| {
+            if let Some(tray) = tray {
+                tray.set_tip(&text);
+            }
+        });
+    }
+}
+
+/// Runs the engine until it is told to stop. The fans go back to the BIOS on every way out
+/// this process controls: the tray's Exit, the uninstaller, the end of the session, a panic.
+pub fn run() -> ExitCode {
+    log::init();
+    log::write(&format!("mdfan-engine {} starting", env!("CARGO_PKG_VERSION")));
+    std::panic::set_hook(Box::new(|info| log::write(&format!("panic: {info}"))));
+    win::set_dpi_awareness();
+    win::raise_priority();
+
+    let Some(_instance) = win::single_instance(INSTANCE_MUTEX) else {
+        log::write("another engine is already running; this one exits");
+        return ExitCode::SUCCESS;
+    };
+    match Section::create() {
+        Ok(section) => SECTION.with_borrow_mut(|slot| *slot = Some(section)),
+        Err(error) => {
+            log::write(&error);
+            win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
+            return ExitCode::FAILURE;
+        }
+    }
+    let hwnd = match win::create_window(ENGINE_WINDOW_CLASS, window_proc) {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            log::write(&error);
+            win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
+            return ExitCode::FAILURE;
+        }
+    };
+    let taskbar_created = win::register_message("TaskbarCreated");
+    TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+    // Not MSG_EXIT: only an elevated process may stop the engine that way.
+    win::allow_messages(hwnd, &[MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, taskbar_created]);
+
+    let mut tray = Tray::new(hwnd);
+    tray.add("mdfan · starting");
+    TIP.with_borrow_mut(|tip| *tip = "mdfan · starting".to_string());
+    TRAY.with_borrow_mut(|slot| *slot = Some(tray));
+
+    let outcome = std::panic::catch_unwind(|| {
+        start(hwnd);
+        win::message_loop();
+    });
+    win::kill_timer(hwnd, TICK_TIMER);
+    let reason = if outcome.is_err() { "the engine hit an error" } else { QUIT_REASON.get() };
+    shutdown(reason);
+    if let Some(mut tray) = TRAY.with_borrow_mut(Option::take) {
+        tray.remove();
+    }
+    win::destroy_window(hwnd);
+    if outcome.is_err() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// Opens the hardware and the config, then ticks once, which also arms the timer.
+fn start(hwnd: HWND) {
+    match RealBoard::open() {
+        Err(error) => {
+            log::write(&format!("hardware: {error}"));
+            let short: String = error.split(". ").next().unwrap_or(&error).chars().take(100).collect();
+            let tip = format!("mdfan · {short}");
+            TIP.with_borrow_mut(|slot| slot.clone_from(&tip));
+            TRAY.with_borrow_mut(|tray| {
+                if let Some(tray) = tray {
+                    tray.set_tip(&tip);
+                }
+            });
+            let mut block = StatusBlock { pid: std::process::id(), ..StatusBlock::default() };
+            block.state = EngineState::Failed as u32;
+            block.set_message(&error);
+            FAILED.with_borrow_mut(|slot| *slot = Some(block));
+        }
+        Ok(board) => {
+            let mut config_file = ConfigFile::new();
+            let (config, mtime, error) = config_file.initial();
+            if let Some(error) = &error {
+                log::write(&format!("config refused at start, using the built-in default: {error}"));
+            }
+            let daemon = Daemon::new(board, config, mtime, error, Instant::now(), log::write);
+            DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
+            CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
+        }
+    }
+    on_tick(hwnd);
+}

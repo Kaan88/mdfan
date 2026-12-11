@@ -1,13 +1,16 @@
 //! How the window talks to the engine, beyond the config file and the status block: a few
-//! posted messages to the engine's hidden message-only window, and the names both sides use.
+//! posted messages to the engine's hidden window, and the names both sides use.
+//!
+//! The engine's window is a hidden top-level window, not a message-only one: Windows sends
+//! sleep and resume, shutdown and the taskbar's restart only to top-level windows.
 //!
 //! The engine runs elevated and the window does not, so Windows' message filter (UIPI) would
 //! drop these; the engine lets exactly these messages through with `ChangeWindowMessageFilterEx`.
-//! Find the window with `FindWindowExW(HWND_MESSAGE, null, ENGINE_WINDOW_CLASS, null)` and
+//! Find the window with `FindWindowW(ENGINE_WINDOW_CLASS, null)` and
 //! `PostMessageW` one of the messages below. A message carries no reply: its effect shows in the
 //! status block on the next tick (the `Paused` state, a channel's `identify` countdown).
 
-/// The class name of the engine's message-only window.
+/// The class name of the engine's hidden window.
 pub const ENGINE_WINDOW_CLASS: &str = "mdfan-engine";
 
 /// `WM_APP` (0x8000) based, so no system message collides.
@@ -20,6 +23,9 @@ pub const MSG_IDENTIFY: u32 = WM_APP + 1;
 pub const MSG_PAUSE: u32 = WM_APP + 2;
 /// Take control again after [`MSG_PAUSE`]. No parameters.
 pub const MSG_RESUME: u32 = WM_APP + 3;
+/// Hand every fan back to the BIOS and exit. Not let through the message filter, so only an
+/// elevated process (`mdfan-engine uninstall`) can send it.
+pub const MSG_EXIT: u32 = WM_APP + 4;
 
 /// How long an Identify run lasts.
 pub const IDENTIFY_SECONDS: u8 = 5;

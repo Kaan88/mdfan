@@ -1,0 +1,223 @@
+//! The tray icon and its menu.
+
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
+    HICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow,
+    SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
+};
+
+use crate::win::wide;
+
+/// The tray icon's callback message.
+pub const WM_TRAY: u32 = WM_APP + 10;
+const TRAY_ID: u32 = 1;
+
+static ICON_FILE: &[u8] = include_bytes!("../../../assets/logo/mdfan.ico");
+
+/// One image of an `.ico` file: its pixel size and where its bytes are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IcoEntry {
+    pub size: u32,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// The images of an `.ico` file (the ICONDIR header and its 16-byte entries).
+pub fn ico_entries(ico: &[u8]) -> Vec<IcoEntry> {
+    let word = |at: usize| ico.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let dword = |at: usize| ico.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if word(2) != Some(1) {
+        return Vec::new();
+    }
+    let count = usize::from(word(4).unwrap_or(0));
+    (0..count)
+        .filter_map(|index| {
+            let at = 6 + index * 16;
+            let width = u32::from(*ico.get(at)?);
+            let len = dword(at + 8)? as usize;
+            let offset = dword(at + 12)? as usize;
+            (offset.checked_add(len)? <= ico.len()).then_some(IcoEntry {
+                size: if width == 0 { 256 } else { width },
+                offset,
+                len,
+            })
+        })
+        .collect()
+}
+
+/// The smallest image at least `want` pixels wide, else the largest.
+pub fn pick_entry(entries: &[IcoEntry], want: u32) -> Option<IcoEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.size >= want)
+        .min_by_key(|entry| entry.size)
+        .or_else(|| entries.iter().max_by_key(|entry| entry.size))
+        .copied()
+}
+
+fn load_icon() -> HICON {
+    // SAFETY: a plain metric query.
+    let want = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+    let Some(entry) = pick_entry(&ico_entries(ICON_FILE), want) else {
+        return std::ptr::null_mut();
+    };
+    let bytes = &ICON_FILE[entry.offset..entry.offset + entry.len];
+    // SAFETY: `bytes` is one complete icon image (PNG) from the embedded file.
+    unsafe {
+        CreateIconFromResourceEx(bytes.as_ptr(), bytes.len() as u32, 1, 0x0003_0000, want as i32, want as i32, LR_DEFAULTCOLOR)
+    }
+}
+
+pub struct Tray {
+    hwnd: HWND,
+    icon: HICON,
+    shown: bool,
+}
+
+fn copy_tip(dst: &mut [u16; 128], text: &str) {
+    dst.fill(0);
+    for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+impl Tray {
+    pub fn new(hwnd: HWND) -> Self {
+        Tray { hwnd, icon: load_icon(), shown: false }
+    }
+
+    fn data(&self, tip: &str) -> NOTIFYICONDATAW {
+        // SAFETY: an all-zero NOTIFYICONDATAW is a valid empty struct.
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = TRAY_ID;
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY;
+        data.hIcon = self.icon;
+        copy_tip(&mut data.szTip, tip);
+        data
+    }
+
+    /// Adds the icon; also after the taskbar restarted (its old icon is gone then).
+    pub fn add(&mut self, tip: &str) {
+        let data = self.data(tip);
+        // SAFETY: `data` is a fully initialised struct for our window.
+        self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+    }
+
+    /// New tooltip text; adds the icon if it is not there yet (the taskbar was not up at logon).
+    pub fn set_tip(&mut self, tip: &str) {
+        let data = self.data(tip);
+        // SAFETY: as in `add`.
+        let ok = unsafe { Shell_NotifyIconW(if self.shown { NIM_MODIFY } else { NIM_ADD }, &data) } != 0;
+        if !ok && self.shown {
+            // SAFETY: as in `add`.
+            self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+        } else {
+            self.shown = ok;
+        }
+    }
+
+    pub fn remove(&mut self) {
+        let data = self.data("");
+        // SAFETY: as in `add`.
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+        self.shown = false;
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        if !self.icon.is_null() {
+            // SAFETY: the icon was created by CreateIconFromResourceEx and is ours.
+            unsafe { DestroyIcon(self.icon) };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Open,
+    Pause,
+    Resume,
+    Exit,
+}
+
+const ID_OPEN: usize = 1;
+const ID_PAUSE: usize = 2;
+const ID_RESUME: usize = 3;
+const ID_EXIT: usize = 4;
+
+/// The right-click menu, at the pointer. `paused` picks Pause or Resume.
+pub fn show_menu(hwnd: HWND, paused: bool) -> Option<Choice> {
+    let open = wide("Open mdfan");
+    let pause = wide("Pause control (fans back to BIOS)");
+    let resume = wide("Resume control");
+    let exit = wide("Exit (fans back to BIOS)");
+    // SAFETY: the menu is created, shown and destroyed here; the strings outlive it.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        AppendMenuW(menu, MF_STRING, ID_OPEN, open.as_ptr());
+        if paused {
+            AppendMenuW(menu, MF_STRING, ID_RESUME, resume.as_ptr());
+        } else {
+            AppendMenuW(menu, MF_STRING, ID_PAUSE, pause.as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, exit.as_ptr());
+        SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        // Without this the menu does not close when the user clicks elsewhere.
+        SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, std::ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        match chosen as usize {
+            ID_OPEN => Some(Choice::Open),
+            ID_PAUSE => Some(Choice::Pause),
+            ID_RESUME => Some(Choice::Resume),
+            ID_EXIT => Some(Choice::Exit),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_embedded_icon_has_a_small_image() {
+        let entries = ico_entries(ICON_FILE);
+        assert!(entries.len() >= 2);
+        assert_eq!(pick_entry(&entries, 16).map(|e| e.size), Some(16));
+        assert_eq!(pick_entry(&entries, 30).map(|e| e.size), Some(32));
+        assert_eq!(pick_entry(&entries, 999).map(|e| e.size), Some(256), "too big: the largest there is");
+        let png = &ICON_FILE[entries[0].offset..entries[0].offset + 4];
+        assert_eq!(png, b"\x89PNG");
+    }
+
+    #[test]
+    fn a_broken_file_has_no_images() {
+        assert!(ico_entries(b"").is_empty());
+        assert!(ico_entries(&[0, 0, 2, 0, 1, 0]).is_empty(), "a cursor file, not an icon");
+        assert!(ico_entries(&[0, 0, 1, 0, 1, 0, 16]).is_empty(), "a cut-off entry");
+    }
+
+    #[test]
+    fn long_tips_are_cut() {
+        let mut tip = [1u16; 128];
+        copy_tip(&mut tip, &"x".repeat(300));
+        assert_eq!(tip[126], u16::from(b'x'));
+        assert_eq!(tip[127], 0);
+    }
+}

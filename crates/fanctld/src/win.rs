@@ -1,0 +1,283 @@
+//! Small Win32 helpers: elevation, message boxes, the single-instance mutex, the engine's hidden
+//! window, its timer and the message loop, and the system folders.
+
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, OpenProcessToken, SetPriorityClass,
+};
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+};
+
+pub type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+/// A NUL-terminated UTF-16 copy.
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Whether this process runs elevated (`TokenElevation`).
+pub fn is_elevated() -> bool {
+    // SAFETY: the token handle is closed below; GetTokenInformation fills a struct of the size given.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// How a relaunch through UAC ended.
+pub enum Relaunch {
+    Started,
+    /// The user said no at the UAC prompt.
+    Declined,
+    Failed(String),
+}
+
+/// Quotes one argument for a Windows command line (the simple rules: our arguments have no
+/// quotes or trailing backslashes of their own).
+pub fn quote_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| if arg.is_empty() || arg.contains([' ', '\t']) { format!("\"{arg}\"") } else { arg.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Starts this program again, elevated, with the same arguments (the UAC prompt).
+pub fn relaunch_elevated(args: &[String]) -> Relaunch {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return Relaunch::Failed(error.to_string()),
+    };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params = wide(&quote_args(args));
+    // SAFETY: every string is NUL-terminated and outlives the call.
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL)
+    } as isize;
+    if result > 32 {
+        return Relaunch::Started;
+    }
+    // SAFETY: plain read of the thread's last error.
+    let error = unsafe { GetLastError() };
+    if error == ERROR_CANCELLED || result == 5 {
+        Relaunch::Declined
+    } else {
+        Relaunch::Failed(std::io::Error::from_raw_os_error(error as i32).to_string())
+    }
+}
+
+pub fn message_box(text: &str, error: bool) {
+    let text = wide(text);
+    let caption = wide("mdfan");
+    let style = MB_OK | if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    // SAFETY: both strings are NUL-terminated.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style) };
+}
+
+/// Holds the single-instance mutex for the life of the process.
+pub struct Instance(HANDLE);
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// `None` when another process holds the named mutex already.
+pub fn single_instance(name: &str) -> Option<Instance> {
+    let name = wide(name);
+    // SAFETY: the name is NUL-terminated; default security.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // SAFETY: read right after the call it belongs to.
+    let error = unsafe { GetLastError() };
+    if handle.is_null() {
+        return None;
+    }
+    if error == ERROR_ALREADY_EXISTS {
+        // SAFETY: our own handle.
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(Instance(handle))
+}
+
+/// Crisp menus and the right tray icon size on high-DPI screens.
+pub fn set_dpi_awareness() {
+    // SAFETY: a process-wide setting with a predefined context; failure (already set) is harmless.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Fan control should keep its pace while the machine is under full load.
+pub fn raise_priority() {
+    // SAFETY: the pseudo-handle of this process.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
+/// The engine's hidden top-level window (never shown): it receives sleep and resume, the
+/// session's end, the taskbar's restart, the tray icon's clicks and the window's commands.
+pub fn create_window(class: &str, proc_: WindowProc) -> Result<HWND, String> {
+    let class = wide(class);
+    let title = wide("mdfan engine");
+    // SAFETY: the class name outlives registration and creation; the procedure is 'static.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(proc_);
+        wc.hInstance = instance;
+        wc.lpszClassName = class.as_ptr();
+        if RegisterClassW(&wc) == 0 {
+            return Err(format!("the window class could not be registered: {}", std::io::Error::last_os_error()));
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err(format!("the window could not be created: {}", std::io::Error::last_os_error()));
+        }
+        Ok(hwnd)
+    }
+}
+
+pub fn destroy_window(hwnd: HWND) {
+    // SAFETY: our own window, destroyed once on the thread that made it.
+    unsafe { DestroyWindow(hwnd) };
+}
+
+pub fn register_message(name: &str) -> u32 {
+    let name = wide(name);
+    // SAFETY: NUL-terminated name.
+    unsafe { RegisterWindowMessageW(name.as_ptr()) }
+}
+
+/// Lets these messages through from less privileged processes (UIPI): the window runs
+/// unelevated, the engine elevated.
+pub fn allow_messages(hwnd: HWND, messages: &[u32]) {
+    for &message in messages {
+        // SAFETY: our own window; no filter-status struct is wanted.
+        if unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut()) } == 0 {
+            crate::log::write(&format!(
+                "message 0x{message:04X} could not be allowed through: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+}
+
+/// A running engine's window, if any.
+pub fn find_engine_window(class: &str) -> Option<HWND> {
+    let class = wide(class);
+    // SAFETY: NUL-terminated class name; no title filter.
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
+pub fn post(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
+    // SAFETY: posting to a window handle is safe even if it has gone away meanwhile.
+    unsafe { PostMessageW(hwnd, message, wparam, 0) != 0 }
+}
+
+/// (Re)arms the window's timer: `WM_TIMER` every `ms`. Timers are dispatched inside modal loops
+/// too (the tray menu, a message box), so the engine keeps ticking while one is open.
+pub fn set_timer(hwnd: HWND, id: usize, ms: u32) {
+    // SAFETY: our own window; no timer procedure, so WM_TIMER goes to the window procedure.
+    if unsafe { SetTimer(hwnd, id, ms.max(10), None) } == 0 {
+        crate::log::write(&format!("the tick timer could not be set: {}", std::io::Error::last_os_error()));
+    }
+}
+
+pub fn kill_timer(hwnd: HWND, id: usize) {
+    // SAFETY: our own window and timer id.
+    unsafe { KillTimer(hwnd, id) };
+}
+
+/// Ends the message loop once the current message is handled.
+pub fn post_quit() {
+    // SAFETY: posts WM_QUIT to this thread's queue.
+    unsafe { PostQuitMessage(0) };
+}
+
+/// The thread's message loop, until `WM_QUIT` (or a `GetMessageW` failure).
+pub fn message_loop() {
+    // SAFETY: a plain message loop on this thread's queue.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn folder(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer and its length match; the call writes at most that many characters.
+    let len = unsafe { get(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (len > 0 && len < buffer.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+/// `C:\Windows\System32`, from the system, not from the environment.
+pub fn system_dir() -> Option<PathBuf> {
+    folder(GetSystemDirectoryW)
+}
+
+/// `C:\Windows`, from the system.
+pub fn windows_dir() -> Option<PathBuf> {
+    folder(GetWindowsDirectoryW)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_quoted_only_when_needed() {
+        let args = vec!["install".to_string(), "a b".to_string(), String::new()];
+        assert_eq!(quote_args(&args), "install \"a b\" \"\"");
+        assert_eq!(quote_args(&[]), "");
+    }
+
+    #[test]
+    fn system_folders_are_absolute() {
+        let system = system_dir().unwrap();
+        assert!(system.is_absolute() && system.join("schtasks.exe").exists());
+        assert!(windows_dir().unwrap().join("explorer.exe").exists());
+    }
+}

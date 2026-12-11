@@ -1,47 +1,52 @@
 # Instructions for coding agents
 
-You are probably here to add support for someone's motherboard. Read these first, in order:
+1. Read [README.md](README.md) for the project and its verification status.
+2. Follow the phases in [docs/ADDING-A-BOARD.md](docs/ADDING-A-BOARD.md).
+3. Use [the Z790 Carbon board page](docs/boards/msi-mpg-z790-carbon-wifi.md) as the board template.
+4. Read the historical [APP-PLAN.md](APP-PLAN.md) for work on the window or either engine crate.
 
-1. [README.md](README.md): what mdfan is and what state each part is in.
-2. [docs/ADDING-A-BOARD.md](docs/ADDING-A-BOARD.md): the procedure. Follow its phases; don't skip to writes.
-3. [docs/boards/msi-mpg-z790-carbon-wifi.md](docs/boards/msi-mpg-z790-carbon-wifi.md): the one supported board, the
-   template for yours.
-4. [APP-PLAN.md](APP-PLAN.md) (the historical plan, with the old names) only if you are working on the engine, the
-   window or the engine process.
+## Rules
 
-## Hard rules
-
-- **Never run anything elevated, and never run a command that writes to fan hardware** (`fanctl-poc set`, `release`,
-  or any new write path). You build, test and lint. The human who owns the board runs hardware commands in an
-  administrator terminal and pastes the output back to you.
-- **Never decompile or reverse-engineer Fan Control or any vendor tool**, and never paste code or internal names
-  obtained that way. Their licences forbid it. Port from LibreHardwareMonitor (MPL-2.0), CoolerControl (GPL-3.0),
-  Linux hwmon drivers or datasheets, cite the source file in a comment, and list it in [NOTICE.md](NOTICE.md).
-- **Keep the supported board working.** The NCT6687D code path and every existing test must pass unchanged.
-- **Safety in write paths:** save the header's original state and arm the restore before the first write; restore BIOS
-  automatic control on every exit path; hold the ISA bus mutex (`Global\Access_ISABUS.HTP.Method`) for every Super I/O
-  access; refuse to write while Fan Control runs; never put a pump below 50 %.
-- Don't claim hardware behaviour you haven't seen verified: say "built and unit-tested, not run on hardware" when that
-  is the case.
+- Work within the assigned worktree and follow the task's Git scope and commit requirements.
+- Never run elevated or launch `mdfan-engine`, its installer, the window against a live engine,
+  `fanctl-poc`, or anything that touches PawnIO, Super I/O, MSRs or fan hardware. A read-only
+  `reg query` for motherboard identification is allowed. The board owner runs all hardware checks.
+- Use plain Cargo commands. Do not set `CARGO_TARGET_DIR`, `--target-dir`, or Cargo's target or
+  build directory settings. Do not raise the number of build jobs.
+- Keep NCT6687D behavior and existing TOML files compatible. Unknown boards and mismatched chips
+  leave control with the BIOS and report the reason.
+- Hold `Global\Access_ISABUS.HTP.Method` for every Super I/O access. Save the header's state and arm
+  restoration before writing. Restore BIOS control on every exit path. Refuse manual writes while
+  Fan Control runs and enforce a 50% minimum for pump headers.
+- Never decompile or reverse-engineer Fan Control or vendor tools. Port from published sources
+  such as LibreHardwareMonitor (MPL-2.0), CoolerControl (GPL-3.0), hwmon drivers or datasheets.
+  Cite upstream files in source comments and list ports in [NOTICE.md](NOTICE.md).
+- Describe verification precisely. Use “built and unit-tested, not run on hardware” when the board
+  owner has yet to run the change.
 
 ## Commands
 
-```
+```text
 cargo build --release
 cargo test --workspace
-cargo clippy --workspace --tests          # must be warning-free
-target\release\fanctl-poc.exe --help      # safe without admin
-target\release\mdfan.exe --demo           # the window with sample data, no hardware
+cargo clippy --workspace --all-targets
+cargo test -p fanctl -- --ignored shots
 ```
 
-## Map
+Run the last command when the window's headless screenshots are affected.
 
-| Path | What |
+## Crate map
+
+| Path | Responsibility |
 |---|---|
-| `crates/fanctl-hw` | hardware access: PawnIO, Super I/O detection, chip register maps, CPU/GPU temperatures. **Board-specific; your work goes here** |
-| `crates/fanctl-core` | config format, validation, the shared-memory status block (the contract between engine and UI) |
-| `crates/fanctl-engine` | the CoolerControl engine port; pure logic, board-independent |
-| `crates/fanctl` | the window, `mdfan.exe` (markdown-shared-rs toolkit; follow that toolkit's `docs/PORTING.md`) |
-| `crates/fanctld` | the engine process, `mdfan-engine.exe`: runs elevated from the "mdfan engine" logon task, drives the fans, owns the tray icon; never run it yourself |
-| `crates/fanctl-poc` | the diagnostic CLI used to verify a board: `--once`, `set`, `release`, `log` |
-| `tools/`, `crates/fanctl-engine/examples/replay.rs` | the parity check against Fan Control |
+| `crates/fanctl-core` | Board table and Windows firmware identity in `board.rs`, TOML config, status block and control messages |
+| `crates/fanctl-hw` | PawnIO and ISA mutex, `Chip` discovery and driver modules, CPUID-selected CPU temperature readers, NVML GPU temperature |
+| `crates/fanctl-engine` | Hardware-free curve, sensor, hysteresis and failsafe logic |
+| `crates/fanctld` | Engine process and tray, the `Board` interface, startup validation, restore policy and fake-board tests |
+| `crates/fanctl` | Window, status reader, demo and headless screenshots. Follow the pinned toolkit's `docs/PORTING.md` |
+| `crates/fanctl-poc` | Board owner's diagnostic and recovery CLI |
+| `tools/` and `fanctl-engine/examples/replay.rs` | Parity tooling |
+
+Use one board-table entry for a supported chip on a new board. Store physical names, tach
+observations and CPU/pump/system roles there. Put chip register details in the chip driver and
+CPU-family details in the CPU temperature module.

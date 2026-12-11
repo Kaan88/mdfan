@@ -1,1 +1,11 @@
-Read [AGENTS.md](AGENTS.md): the rules and the map for coding agents in this repository.
+# Working on mdfan
+
+Follow [AGENTS.md](AGENTS.md) for the crate map, hardware restrictions, Git scope, and build commands.
+Start ports with [docs/ADDING-A-BOARD.md](docs/ADDING-A-BOARD.md).
+
+- Put registry matches, chip names and header roles in `crates/fanctl-core/src/board.rs`.
+- Put register access in a `Chip` driver in `fanctl-hw`. Put CPU package temperature sources
+  under `fanctl-hw/src/cpu_temp/`.
+- Use hardware-free tests, including the fake board in `fanctld`. Only the board owner runs
+  hardware commands, in the read-only, single-header, then engine order in the guide.
+- Use published sources, cite the ported files and update [NOTICE.md](NOTICE.md).

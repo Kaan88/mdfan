@@ -68,6 +68,9 @@ pub struct TickOutput {
     /// The custom sensors in config order as `(name, value)`; the value is `None` only before
     /// the first tick.
     pub sensors: Vec<(String, Option<f32>)>,
+    /// Per custom sensor, whether this tick's value was computed from valid inputs. When it is
+    /// not, `sensors` carries the 100 °C display fallback, which is not a measurement.
+    pub sensor_valid: Vec<bool>,
     pub channels: [ChannelCommand; CHANNEL_COUNT],
 }
 
@@ -255,6 +258,7 @@ impl Engine {
                 .iter()
                 .map(|sensor| (sensor.name.clone(), None))
                 .collect(),
+            sensor_valid: vec![false; config.sensors.len()],
             channels: [ChannelCommand::default(); CHANNEL_COUNT],
         };
         Self {
@@ -357,6 +361,7 @@ impl Engine {
             );
             self.values[2 + index] = value.filter(|v| v.is_finite());
             self.output.sensors[index].1 = Some(self.values[2 + index].unwrap_or(sensors::TEMP_FAILSAFE) as f32);
+            self.output.sensor_valid[index] = self.values[2 + index].is_some();
         }
         for index in 0..CHANNEL_COUNT {
             if self.channels[index].is_some() {

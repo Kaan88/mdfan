@@ -249,8 +249,9 @@ fn history_sample(
     let mut sample = Sample::MISSING;
     sample.set_sensor(0, inputs.cpu_package);
     sample.set_sensor(1, inputs.gpu_core);
-    for (index, (_, value)) in (history::RAW_SENSORS..history::SENSORS).zip(&output.sensors) {
-        sample.set_sensor(index, *value);
+    // A derived sensor without valid inputs is missing in history, not its 100 °C fallback.
+    for (index, ((_, value), valid)) in (history::RAW_SENSORS..history::SENSORS).zip(output.sensors.iter().zip(&output.sensor_valid)) {
+        sample.set_sensor(index, value.filter(|_| *valid));
     }
     if let Some(snapshot) = snapshot {
         for (index, (header, reading)) in headers.iter().zip(&snapshot.channels).enumerate() {
@@ -2061,5 +2062,20 @@ mod tests {
         assert_eq!(status.state(), EngineState::Running);
         assert!(status.message().contains("writing CPU_FAN failed"), "{}", status.message());
         assert!(status.message().contains("line 3"), "{}", status.message());
+    }
+
+    #[test]
+    fn a_derived_sensor_without_valid_inputs_is_missing_in_history_not_100_degrees() {
+        let mut run = Run::new(Fake { gpu: None, ..warm() });
+        let section = HistoryBlock::boxed();
+        let mut copy = history::History::default();
+        let pid = run.daemon.tick(run.t0, 0, Some(&section)).pid;
+        run.daemon.tick(run.t0 + Duration::from_secs(1), 1000, Some(&section));
+        assert!(section.read(pid, &mut copy));
+        let gpu_average = Config::example().sensors.iter().position(|sensor| sensor.kind.sources().contains(&fanctl_core::config::SOURCE_GPU_CORE)).unwrap();
+        let slot = history::RAW_SENSORS + gpu_average;
+        assert!(copy.value(slot, 0, false).is_nan(), "{}", copy.value(slot, 0, false));
+        // The live status keeps its display fallback.
+        assert_eq!(run.daemon.block.sensors[gpu_average].value, 100.0);
     }
 }

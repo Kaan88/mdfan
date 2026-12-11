@@ -36,7 +36,7 @@ Use Sensors to add, rename or edit a derived sensor. For an average choose the s
 
 **History** shows up to the last hour of the current engine session, including time when the window was closed. Select temperature and fan **Series**, switch fan measurements between duty and RPM, and choose 5, 15, 30 or 60 minutes. Hover for values. The default shows both raw temperatures and the first fan’s duty over five minutes. The plot and legend share line patterns. High contrast uses the theme text color for every trace. Fan duty here is the sampled chip PWM output. A sensor or RPM read that is unavailable leaves a gap. With polls slower than one second, skipped seconds also leave gaps. The engine keeps reading while paused.
 
-Raw temperatures and physical header readings survive an accepted configuration change. Fan labels update to the accepted names. Changing the derived sensor definitions invalidates earlier custom readings so a line cannot splice two definitions. Restarting the engine starts a new history. The ring is in memory and the engine log contains events rather than a recording of the graph.
+Raw temperatures and physical header readings survive an accepted configuration change. Fan labels update to the accepted names. Changing the derived sensor definitions invalidates earlier custom readings so a line cannot splice two definitions. A derived sensor whose inputs are missing is recorded as a gap, not as its 100 °C failsafe value. Restarting the engine starts a new history. The ring is in memory and the engine log contains events rather than a recording of the graph.
 
 ![Sensor editor and history graph](../crates/fanctl/screenshots/sensors.png)
 

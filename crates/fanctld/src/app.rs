@@ -32,7 +32,6 @@ use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
 
-const INSTANCE_MUTEX: &str = "Local\\mdfan-engine-instance";
 const TICK_TIMER: usize = 1;
 const CONFIG_TIMER: usize = 2;
 const CONFIG_POLL_MS: u32 = 500;
@@ -112,7 +111,12 @@ fn shutdown(reason: &str) {
         }
     });
     match block {
-        Some(Some(block)) => publish(&block),
+        Some(Some(block)) => {
+            if block.channels.iter().any(|channel| channel.manual != 0) {
+                CONTROL_FAILED.store(true, Ordering::SeqCst);
+            }
+            publish(&block);
+        }
         Some(None) => {
             // No daemon (the hardware failed at start): nothing was taken.
             let mut block = StatusBlock { pid: std::process::id(), unix_ms: unix_ms(), ..StatusBlock::default() };
@@ -272,6 +276,11 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
 
 /// Check the selector independently of the hardware poll interval (which can be five seconds).
 fn on_config_tick(hwnd: HWND) {
+    if win::stop_requested() {
+        shutdown("maintenance requested a stop");
+        quit("maintenance requested a stop");
+        return;
+    }
     if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
         return;
     }
@@ -382,10 +391,14 @@ pub fn run() -> ExitCode {
         win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
         return ExitCode::FAILURE;
     }
-    let Some(_instance) = win::single_instance(INSTANCE_MUTEX) else {
-        log::write("another engine is already running; this one exits");
-        return ExitCode::SUCCESS;
+    let _writer = match fanctl_core::ownership::acquire() {
+        Ok(lease) => lease,
+        Err(error) => { log::write(&error.to_string()); return ExitCode::FAILURE; }
     };
+    if let Err(error) = win::create_stop_event() {
+        log::write(&error.to_string());
+        return ExitCode::FAILURE;
+    }
     match Section::create() {
         Ok(section) => SECTION.with_borrow_mut(|slot| *slot = Some(section)),
         Err(error) => {

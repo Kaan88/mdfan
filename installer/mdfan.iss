@@ -79,14 +79,6 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{a
 ; The Finished-page checkbox, launching as the original (normally unelevated) user.
 Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not IsUpdate
 
-[UninstallRun]
-; Uninstallation's first step, so the engine is still on disk: it stops the engine, the fans go
-; back to BIOS control, and the "mdfan engine" logon task is removed before the files go.
-; --quiet: no message boxes during uninstall; what happened is in the engine log
-; (%LOCALAPPDATA%\mdfan\engine.log). The user's config in %APPDATA%\mdfan is deliberately left
-; alone: nothing in this script deletes it.
-Filename: "{app}\mdfan-engine.exe"; Parameters: "uninstall --quiet"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopEngineAndRemoveTask"
-
 [Messages]
 ; The extra line: mdfan refuses to fight Fan Control, so the old controller has to go first.
 FinishedLabel=Setup has finished installing [name] on your computer.%n%nmdfan stays paused while Fan Control is running, so exit Fan Control and remove it from your startup programs before using mdfan.
@@ -135,6 +127,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  Pending: Cardinal;
 begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\mdfan')) <> 0 then begin
@@ -156,6 +149,20 @@ begin
     Result := 'Setup could not stop the running mdfan engine, so it cannot replace the engine''s '
               + 'files. Exit mdfan-engine from its tray icon (or restart the computer), then run '
               + 'this setup again.';
+  if RegValueExists(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders') and
+     ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0)) then
+    Result := 'Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.';
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
+                 ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Result then
+    SuppressibleMsgBox('Uninstall stopped. The engine could not confirm hand-back and task removal. '
+      + 'The recovery tools remain installed. See the engine log.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

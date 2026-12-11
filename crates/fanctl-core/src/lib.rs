@@ -6,6 +6,8 @@ pub mod configurations;
 pub mod control;
 pub mod fancontrol_import;
 pub mod history;
+#[cfg(windows)]
+pub mod ownership;
 pub mod status;
 
 pub mod board;

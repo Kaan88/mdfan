@@ -57,6 +57,8 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 ## Engine, tray and recovery
 
+Only one writer can take the headers across all Windows sessions. The diagnostic write and recovery commands share that machine-wide lease. Stop requests reach the engine across sessions. Before writing a header, the engine records its index under the machine registry key `SOFTWARE\mdfan`. Verified automatic-mode readback clears that header. An outstanding index blocks maintenance even if the engine was killed. The recovery command prints each header’s result.
+
 The **mdfan engine** scheduled task starts `mdfan-engine.exe` elevated at the installing user’s interactive logon. The task allows battery operation and has no execution time limit. The window’s **Start the engine** runs this task. The tray can open the window, switch configurations, pause, resume or exit. Opening the window again normally raises the existing one. Demo and live windows have separate single-instance mutexes.
 
 The engine checks the board identity before opening hardware and verifies chip name and capacity. If any configured sensor or profile reads GPU core, startup can wait up to 30 seconds for NVML, keeping control with the BIOS during the wait. During control, a failed reading uses its last good value for up to three seconds. On the next tick after that grace expires, or immediately for a source with no good reading, every assigned fan depending on that source receives full duty. Recovery follows the profile's normal downward response. The default needs no GPU reading.

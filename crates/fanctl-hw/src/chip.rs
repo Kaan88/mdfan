@@ -40,6 +40,9 @@ pub trait Chip {
 
     fn read_snapshot(&self) -> Snapshot;
     fn read_channel(&self, channel: usize) -> Result<ChannelReading, String>;
+    fn confirm_auto(&self, channel: usize) -> Result<(), String> {
+        confirm_auto(self.read_channel(channel)?.manual)
+    }
     fn save(&self, channel: usize) -> Result<SavedChannel, String>;
     /// Write manual PWM duty on a normalized 0..=255 scale.
     fn write(&self, channel: usize, raw: u8) -> Result<(), String>;
@@ -70,6 +73,24 @@ pub fn detect_for_board<'a>(dll: &'a PawnDll, board: &BoardDescription) -> Resul
     let chip = detect(dll).map_err(|error| board.unsupported(&error.to_string()))?;
     board.check_chip(chip.name(), chip.channel_count())?;
     Ok(chip)
+}
+
+pub fn confirm_auto(manual: Option<bool>) -> Result<(), String> {
+    match manual {
+        Some(false) => Ok(()),
+        Some(true) => Err("header is still manual".into()),
+        None => Err("could not read header control mode".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handback_requires_positive_auto_readback() {
+        assert!(super::confirm_auto(Some(false)).is_ok());
+        assert!(super::confirm_auto(Some(true)).is_err());
+        assert!(super::confirm_auto(None).is_err());
+    }
 }
 
 pub fn pwm_percent(raw: u8) -> f64 {

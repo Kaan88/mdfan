@@ -139,7 +139,7 @@ pub fn install() -> Result<String, String> {
 /// Removes the task. The running engine is stopped first by the caller.
 pub fn uninstall() -> Result<String, String> {
     schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
-    Ok("mdfan no longer starts at logon. The fans are on BIOS control.".to_string())
+    Ok("mdfan no longer starts at logon. No recorded hand-backs remain outstanding.".to_string())
 }
 
 #[cfg(test)]

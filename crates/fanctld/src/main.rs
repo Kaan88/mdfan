@@ -26,7 +26,7 @@ mod win;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use fanctl_core::control::{ENGINE_WINDOW_CLASS, MSG_EXIT};
+use fanctl_core::control::ENGINE_WINDOW_CLASS;
 
 const HELP: &str = "mdfan-engine: the engine of mdfan.
 
@@ -41,10 +41,6 @@ the result goes to the log (%LOCALAPPDATA%\\mdfan\\engine.log) and the exit code
 success and 1 on failure. This is for the installer and scripts.
 
 Keep mdfan-engine.exe and mdfan.exe together in one folder. PawnIO must be installed.";
-
-/// Shown or logged when a running engine did not end within 5 s of being asked to.
-const DID_NOT_STOP: &str =
-    "The running engine did not stop within 5 seconds. Exit it from its tray icon, then try again.";
 
 /// What the command line asked for. `quiet` (--quiet) means: no message boxes, the result goes
 /// to the log and the exit code says how it ended. For the installer and scripts.
@@ -77,18 +73,38 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
-/// Asks a running engine to stop (it hands the fans back first) and waits up to 5 s.
-fn stop_running_engine() -> bool {
-    let Some(hwnd) = win::find_engine_window(ENGINE_WINDOW_CLASS) else { return true };
-    win::post(hwnd, MSG_EXIT, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if win::find_engine_window(ENGINE_WINDOW_CLASS).is_none() {
-            return true;
+/// Coordinate across sessions, then check the durable per-header restore obligations while
+/// holding the writer lease. An absent process alone cannot confirm hand-back after a crash.
+fn stop_running_engine() -> Result<&'static str, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut requested = false;
+    loop {
+        match fanctl_core::ownership::acquire() {
+            Ok(_exclusive) => {
+                if win::find_engine_window(ENGINE_WINDOW_CLASS).is_some() {
+                    return Err("An older engine is active. Exit it and verify BIOS hand-back before maintenance.".into());
+                }
+                let mask = fanctl_core::ownership::pending().map_err(|e| e.to_string())?;
+                if mask != 0 {
+                    let headers: Vec<_> = (0..32).filter(|i| mask & (1 << i) != 0).collect();
+                    return Err(format!("Unconfirmed hand-back for header indices {headers:?}. Run fanctl-poc release all before maintenance."));
+                }
+                return Ok(if requested { "Engine stopped. All recorded hand-backs are complete." }
+                    else { "Engine absent. There are no recorded outstanding hand-backs." });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(format!("Cannot check machine-wide ownership: {error}")),
         }
+        if !requested {
+            match win::signal_stop() {
+                Ok(()) => requested = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Cannot request engine stop: {error}")),
+            }
+        }
+        if Instant::now() >= deadline { return Err("Timed out waiting for the machine-wide hardware writer to exit.".into()); }
         std::thread::sleep(Duration::from_millis(100));
     }
-    false
 }
 
 /// Tells how an install, stop or uninstall ended: a message box, or (with `--quiet`) a line in
@@ -136,8 +152,8 @@ fn main() -> ExitCode {
             Err(_) => ExitCode::FAILURE,
         },
         Command::Install { quiet } => {
-            if !stop_running_engine() {
-                return report(DID_NOT_STOP, quiet, true);
+            if let Err(error) = stop_running_engine() {
+                return report(&error, quiet, true);
             }
             match task::install() {
                 Ok(text) => report(&text, quiet, false),
@@ -145,15 +161,14 @@ fn main() -> ExitCode {
             }
         }
         Command::Stop { quiet } => {
-            if stop_running_engine() {
-                report("The engine has stopped; the fans are on BIOS control.", quiet, false)
-            } else {
-                report(DID_NOT_STOP, quiet, true)
+            match stop_running_engine() {
+                Ok(result) => report(result, quiet, false),
+                Err(error) => report(&error, quiet, true),
             }
         }
         Command::Uninstall { quiet } => {
-            if !stop_running_engine() {
-                return report(DID_NOT_STOP, quiet, true);
+            if let Err(error) = stop_running_engine() {
+                return report(&error, quiet, true);
             }
             match task::uninstall() {
                 Ok(text) => report(&text, quiet, false),

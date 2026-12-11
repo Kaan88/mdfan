@@ -10,7 +10,7 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_Q
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateEventW, OpenEventW, EVENT_MODIFY_STATE, SetEvent, WaitForSingleObject, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
     OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
     GetClassNameW, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, KillTimer, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow,
     TranslateMessage, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
@@ -104,32 +104,34 @@ pub fn message_box(text: &str, error: bool) {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style) };
 }
 
-/// Holds the single-instance mutex for the life of the process.
-pub struct Instance(HANDLE);
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: our own handle, closed once.
-        unsafe { CloseHandle(self.0) };
-    }
+thread_local! {
+    static STOP_EVENT: std::cell::OnceCell<std::os::windows::io::OwnedHandle> = const { std::cell::OnceCell::new() };
 }
 
-/// `None` when another process holds the named mutex already.
-pub fn single_instance(name: &str) -> Option<Instance> {
-    let name = wide(name);
-    // SAFETY: the name is NUL-terminated; default security.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    // SAFETY: read right after the call it belongs to.
+pub fn create_stop_event() -> std::io::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let name = wide("Global\\mdfan-request-stop");
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     let error = unsafe { GetLastError() };
-    if handle.is_null() {
-        return None;
-    }
-    if error == ERROR_ALREADY_EXISTS {
-        // SAFETY: our own handle.
-        unsafe { CloseHandle(handle) };
-        return None;
-    }
-    Some(Instance(handle))
+    if handle.is_null() { return Err(std::io::Error::from_raw_os_error(error as i32)); }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if error == ERROR_ALREADY_EXISTS { return Err(std::io::Error::other("conflicting stop event")); }
+    STOP_EVENT.with(|cell| cell.set(handle).map_err(|_| std::io::Error::other("duplicate stop event")))
+}
+
+pub fn stop_requested() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    STOP_EVENT.with(|cell| cell.get().is_some_and(|event| unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == 0 }))
+}
+
+pub fn signal_stop() -> std::io::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, AsRawHandle};
+    let name = wide("Global\\mdfan-request-stop");
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if event.is_null() { return Err(std::io::Error::last_os_error()); }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    if unsafe { SetEvent(event.as_raw_handle()) } == 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(())
 }
 
 /// Crisp menus and the right tray icon size on high-DPI screens.
@@ -280,11 +282,6 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         *found = Some(hwnd);
         0 // found: stop
     }
-}
-
-pub fn post(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
-    // SAFETY: posting to a window handle is safe even if it has gone away meanwhile.
-    unsafe { PostMessageW(hwnd, message, wparam, 0) != 0 }
 }
 
 /// (Re)arms the window's timer: `WM_TIMER` every `ms`. Timers are dispatched inside modal loops

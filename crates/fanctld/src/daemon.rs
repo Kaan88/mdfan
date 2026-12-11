@@ -556,10 +556,13 @@ impl<B: Board> Daemon<B> {
     fn release(&mut self, channel: usize, now: Instant) -> bool {
         let Some(saved) = self.saved[channel].as_ref() else { return true };
         self.last_raw[channel] = None;
-        match self.board.restore(channel, saved) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.board.restore(channel, saved)))
+            .unwrap_or_else(|_| Err("restore panicked".into()));
+        match result {
             Ok(()) => {
                 self.saved[channel] = None;
                 self.stalls[channel] = StallWatch::default();
+                (self.log)(&format!("{}: verified automatic control", self.header_name(channel)));
                 self.recovered(channel);
                 true
             }
@@ -609,8 +612,8 @@ impl<B: Board> Daemon<B> {
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
         if failures == 0 {
-            self.block.set_message(&format!("{why}; every fan is on BIOS control"));
-            (self.log)(&format!("stopped ({why}); every fan is on BIOS control"));
+            self.block.set_message(&format!("{why}; all headers taken by this engine were released to the BIOS"));
+            (self.log)(&format!("stopped ({why}); all headers taken by this engine were released to the BIOS"));
         } else {
             let text = format!("{why}; {failures} fan(s) could not be given back to the BIOS: run `fanctl-poc release all` or restart");
             self.block.set_message(&text);

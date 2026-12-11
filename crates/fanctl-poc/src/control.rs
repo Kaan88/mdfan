@@ -259,7 +259,9 @@ impl<'a> RestoreGuard<'a> {
         for (index, saved) in &self.saved {
             let header = self.board.headers[*index].name;
             match self.isa_mutex.lock(UPDATE_MUTEX_TIMEOUT_MS) {
-                Ok(_guard) => match self.chip.restore(*index, saved.as_ref()) {
+                Ok(_guard) => match self.chip.restore(*index, saved.as_ref())
+                    .and_then(|()| self.chip.confirm_auto(*index))
+                    .and_then(|()| fanctl_core::ownership::mark_header(*index, false).map_err(|e| e.to_string())) {
                     Ok(()) => println!(
                         "Restored {header} (idx {index}) to BIOS auto"
                     ),
@@ -307,6 +309,7 @@ impl Drop for RestoreGuard<'_> {
 
 /// `fanctl-poc set <idx> <percent> [--for <seconds>]`.
 pub fn run_set(chip: &dyn Chip, isa_mutex: &IsaBusMutex, board: &BoardDescription, request: SetRequest) -> Result<ExitCode, String> {
+    let _writer = fanctl_core::ownership::acquire().map_err(|e| e.to_string())?;
     let header = board.headers[request.index].name;
 
     // Arm the restore before switching to manual mode.
@@ -318,6 +321,7 @@ pub fn run_set(chip: &dyn Chip, isa_mutex: &IsaBusMutex, board: &BoardDescriptio
         refuse_if_fan_control_running()?;
         let saved = chip.save(request.index)
             .map_err(|err| format!("failed to read the current defaults: {err}"))?;
+        fanctl_core::ownership::mark_header(request.index, true).map_err(|e| e.to_string())?;
         guard.record_saved(request.index, saved);
         chip.write(request.index, request.raw)
             .map_err(|err| format!("failed to set the channel: {err}"))?;
@@ -373,6 +377,7 @@ pub fn run_release(
     board: &BoardDescription,
     selection: ChannelSelection,
 ) -> Result<ExitCode, String> {
+    let _writer = fanctl_core::ownership::acquire().map_err(|e| e.to_string())?;
     let channels: Vec<usize> = match selection {
         ChannelSelection::All => (0..board.headers.len()).collect(),
         ChannelSelection::One(index) => vec![index],
@@ -403,7 +408,20 @@ pub fn run_release(
     for &index in &channels {
         let header = board.headers[index].name;
         let was_manual = switched.contains(&index);
-        let state = read_channel_locked(chip, isa_mutex, index)?;
+        let state = match read_channel_locked(chip, isa_mutex, index) {
+            Ok(state) => state,
+            Err(error) => {
+                failures += 1;
+                eprintln!("{header} (idx {index}): mode unconfirmed: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = fanctl_hw::chip::confirm_auto(state.manual)
+            .and_then(|()| fanctl_core::ownership::mark_header(index, false).map_err(|e| e.to_string())) {
+            failures += 1;
+            eprintln!("{header} (idx {index}): {error}");
+            continue;
+        }
         let after_mode = match state.manual {
             Some(false) => "auto",
             Some(true) => "manual",

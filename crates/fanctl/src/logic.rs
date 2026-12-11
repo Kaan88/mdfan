@@ -8,8 +8,9 @@
 
 use std::collections::VecDeque;
 
+use fanctl_core::board::{BoardDescription, Header};
 use fanctl_core::config::{
-    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, PUMP_CHANNEL,
+    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction,
     PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE,
 };
 use fanctl_core::control::IDENTIFY_SECONDS;
@@ -103,32 +104,6 @@ impl Page {
     /// Whether the page edits the config, and so has the Apply/Revert footer.
     pub const fn edits(self) -> bool {
         !matches!(self, Page::Overview)
-    }
-}
-
-/// The board mdfan reads, as the Overview's heading says it. The status block carries no board
-/// name, so this is the one board the hardware crate accepts; a fork for another board changes
-/// this line and [`HEADERS`].
-pub const BOARD: &str = "MSI MPG Z790 Carbon WiFi \u{b7} NCT6687D";
-
-/// The fan headers of the board, by channel index.
-pub const HEADERS: [&str; CHANNEL_COUNT] = [
-    "CPU_FAN",
-    "PUMP_FAN",
-    "SYS_FAN1",
-    "SYS_FAN2",
-    "SYS_FAN3",
-    "SYS_FAN4",
-    "SYS_FAN5",
-    "SYS_FAN6",
-];
-
-/// The header of channel `index` on the board.
-pub const fn header(index: usize) -> &'static str {
-    if index < HEADERS.len() {
-        HEADERS[index]
-    } else {
-        "Channel"
     }
 }
 
@@ -655,11 +630,13 @@ pub fn fan_rows(
     status: Option<&StatusBlock>,
     view: &EngineView,
     missing: &[BuiltIn],
+    headers: &[Header],
 ) -> Vec<FanRow> {
     let driven = view.controlling();
     let reading = view.reading();
-    (0..CHANNEL_COUNT)
-        .map(|i| {
+    let count = status.filter(|_| reading).map_or(headers.len(), |block| block.channel_count().min(headers.len()));
+    headers.iter().take(count).enumerate()
+        .map(|(i, header)| {
             let profile = channel_of(config, i).and_then(|c| c.profile.as_deref());
             let live = || status.map(|s| &s.channels[i]);
             let taken = driven && live().is_some_and(|c| c.controlled == 1);
@@ -685,7 +662,7 @@ pub fn fan_rows(
             };
             FanRow {
                 name: channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()),
-                header: header(i).to_string(),
+                header: header.name.to_owned(),
                 profile: profile.map(str::to_string),
                 chip,
                 tone,
@@ -761,6 +738,7 @@ pub fn join_names(names: &[&str]) -> String {
 pub struct Live<'a> {
     /// The config the engine runs (the one last applied).
     pub config: &'a Config,
+    pub headers: &'a [Header],
     pub status: Option<&'a StatusBlock>,
     pub view: &'a EngineView,
     /// The last good reading of each hardware source.
@@ -960,11 +938,11 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         .map(|(i, tile)| BuiltIn::BOTH.get(i).map_or(tile.label.as_str(), |b| b.source()))
         .collect();
     hist.retain(&keys);
-    let rows = fan_rows(config, status, view, &missing);
+    let rows = fan_rows(config, status, view, &missing, live.headers);
     Overview {
         badge: badge(view, &missing),
         banner: banner(live, &missing),
-        summary: fan_summary(&rows),
+        summary: if rows.is_empty() { String::new() } else { fan_summary(&rows) },
         poll: if alive { poll_text(config.poll_interval_ms) } else { String::new() },
         pause: view.can_pause(),
         pausing: live.pausing && view.can_pause(),
@@ -1082,7 +1060,7 @@ pub fn tachless(config: &Config, status: Option<&StatusBlock>, view: &EngineView
     if block.tick < 3 {
         return Vec::new();
     }
-    (0..CHANNEL_COUNT)
+    (0..block.channel_count())
         .filter(|&i| block.channels[i].controlled == 1 && block.channels[i].rpm == 0)
         .map(|i| channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()))
         .collect()
@@ -1803,29 +1781,18 @@ pub fn apply_enabled(pending: &Pending) -> bool {
     !pending.is_empty()
 }
 
-/// The channel entries the window edits, one per header 0..=7: a config without an entry for a
-/// header gets a BIOS one, so every row edits a real entry.
-pub fn expand_channels(channels: Vec<Channel>) -> Vec<Channel> {
-    (0..CHANNEL_COUNT)
-        .map(|i| {
+/// Keep saved entries and give each missing physical header a BIOS entry for the editor.
+pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescription>) -> Vec<Channel> {
+    if let Some(board) = board {
+        for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
-            channels.iter().find(|c| c.index == index).cloned().unwrap_or(Channel {
-                index,
-                name: spare_name(i),
-                profile: None,
-                min_duty: 0,
-            })
-        })
-        .collect()
-}
-
-/// The pump's floor the config enforces (shown beside the pump's min_duty field).
-pub fn min_duty_floor(index: u8) -> u8 {
-    if index == PUMP_CHANNEL {
-        PUMP_MIN_DUTY
-    } else {
-        0
+            if channels.iter().all(|channel| channel.index != index) {
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0 });
+            }
+        }
     }
+    channels.sort_by_key(|channel| channel.index);
+    channels
 }
 
 // ---- the page grids ---------------------------------------------------------------------------
@@ -1843,17 +1810,19 @@ pub struct TilePlan {
 }
 
 /// The height the fan card needs: its caption row, eight one-line rows and a margin.
-pub const FAN_MIN: f32 = 24.0 + CHANNEL_COUNT as f32 * 22.0 + 6.0;
+pub fn fan_min(headers: usize) -> f32 {
+    if headers == 0 { 0.0 } else { 24.0 + headers as f32 * 22.0 + 6.0 }
+}
 
-/// Which tile sizes the Overview uses: the largest that leaves the fan card [`FAN_MIN`] of the
+/// Which tile sizes the Overview uses: the largest that leaves the fan card [`fan_min`] of the
 /// `avail` height below the banner. Roomy (100 and 88) wants a page 640 wide, compact (76 and
 /// 64) 560; tight (60 and 62) always fits what it can. Small tiles take four columns from 700
 /// wide, or as soon as more than four would otherwise need a second row.
-pub fn tile_plan(width: f32, avail: f32, sensors: usize) -> TilePlan {
+pub fn tile_plan(width: f32, avail: f32, sensors: usize, headers: usize) -> TilePlan {
     let need = |big: f32, small: f32, gap: f32, cols: usize| {
         big + gap + sensors.div_ceil(cols.max(1)) as f32 * (small + gap)
     };
-    let room = (avail - FAN_MIN).max(0.0);
+    let room = (avail - fan_min(headers)).max(0.0);
     let four = width >= 700.0 || sensors > 4;
     let cols = if four { 4 } else { 2 };
     for (least_width, big, small, gap) in [(640.0, 100.0, 88.0, 10.0), (560.0, 76.0, 64.0, 8.0)] {

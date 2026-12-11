@@ -2,7 +2,6 @@
 //! when unused), minimum speed with the pump's "never below 50 %" note, Identify (posting
 //! `MSG_IDENTIFY` to the engine and showing its countdown), and the live speed and tach state.
 
-use fanctl_core::config::CHANNEL_COUNT;
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::dropdown::draw_dropdown;
 use mdshared_ui::gfx::{Face, Painter};
@@ -13,8 +12,17 @@ use crate::logic;
 /// The page.
 pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
     let pal = app.pal;
-    let used_count = app.edit.channels.iter().filter(|c| c.profile.is_some()).count();
-    let sub = format!("{CHANNEL_COUNT} headers \u{b7} {used_count} driven by mdfan");
+    let count = app.headers().len();
+    if count == 0 {
+        ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &app.board_heading(), l.right);
+        return;
+    }
+    let used_count = app.edit.channels.iter().filter(|c| usize::from(c.index) < count && c.profile.is_some()).count();
+    let sub = if l.f_visible.len() < count {
+        format!("Headers {}–{} of {count} · {used_count} driven by mdfan", l.f_visible.start + 1, l.f_visible.end)
+    } else {
+        format!("{count} headers · {used_count} driven by mdfan")
+    };
     ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.right);
 
     let cols = l.f_cols;
@@ -27,11 +35,11 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
 
     let controlling = app.identify_enabled();
     let note_pump = logic::pump_note();
-    for i in 0..CHANNEL_COUNT {
+    for i in l.f_visible.clone() {
         let index = i as u8;
         let used = logic::channel_of(&app.edit, i).is_some_and(|c| c.profile.is_some());
         let row_cy = l.c_name[i].cy();
-        if i > 0 {
+        if i > l.f_visible.start {
             let row_top = (l.c_name[i - 1].cy() + row_cy) / 2.0;
             ui::divider(p, &pal, l.f_card.x + 16.0, row_top, l.f_card.w - 32.0);
         }
@@ -46,8 +54,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         // Minimum speed; the pump keeps its 50 % floor and says so where it fits.
         app.draw_number(p, T::ChanMin(index), l.c_min[i], caret_on, window_focused, !used);
         ui::unit(p, &pal, l.c_min[i], "%");
-        if i == usize::from(fanctl_core::config::PUMP_CHANNEL)
-            && let Some(chip_r) = l.c_pump_chip
+        if let Some(chip_r) = l.c_pump_chip[i]
         {
             ui::chip(p, &pal, chip_r.x, row_cy, &note_pump, ui::Tone::Warn);
         }

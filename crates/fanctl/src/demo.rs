@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
 use fanctl_core::config::{CHANNEL_COUNT, Config, MixFunction, SensorKind};
 use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::status::{
@@ -212,7 +213,9 @@ impl DemoStatus {
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
             message: [0; TEXT_LEN],
+            ..StatusBlock::default()
         };
+        block.set_board(DEMO_BOARD.name, DEMO_BOARD.headers.len());
         if !controlling {
             block.set_message(PAUSED);
         }
@@ -223,9 +226,7 @@ impl DemoStatus {
         }
         for channel in &self.config.channels {
             let index = usize::from(channel.index);
-            if index >= CHANNEL_COUNT {
-                continue;
-            }
+            let Some(header) = DEMO_BOARD.headers.get(index) else { continue };
             // BIOS: the engine reports the registers it last saw; keep them quiet.
             let Some(profile_name) = &channel.profile else {
                 continue;
@@ -239,7 +240,7 @@ impl DemoStatus {
                 name => sensors.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
             }
             .unwrap_or(FAILSAFE);
-            let floor = f32::from(channel.min_duty);
+            let floor = f32::from(channel.min_duty.max(header.min_duty()));
             let target = duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0);
             if self.applied[index].is_nan() {
                 self.applied[index] = target;
@@ -256,7 +257,7 @@ impl DemoStatus {
             if identify {
                 self.identify[index] = self.identify[index].saturating_sub(1);
             }
-            let tach = index < 3;
+            let tach = header.has_tach;
             // Paused, the BIOS drives the header at some speed of its own.
             let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
             let (duty, manual, rpm) = if controlling {
@@ -280,6 +281,10 @@ impl DemoStatus {
 }
 
 impl StatusSource for DemoStatus {
+    fn board_identity(&self) -> BoardIdentity {
+        BoardIdentity::from_strings(DEMO_BOARD.manufacturer, DEMO_BOARD.product)
+    }
+
     fn poll(&mut self) -> Option<StatusBlock> {
         Some(self.block())
     }
@@ -291,7 +296,7 @@ impl StatusSource for DemoStatus {
             Command::Identify(channel) => {
                 let index = usize::from(channel);
                 let driven = self.config.channels.iter().any(|c| usize::from(c.index) == index && c.profile.is_some());
-                if self.mode == Mode::Controlling && index < CHANNEL_COUNT && driven {
+                if self.mode == Mode::Controlling && index < DEMO_BOARD.headers.len() && driven {
                     self.identify[index] = IDENTIFY_SECONDS;
                     Ok(())
                 } else {

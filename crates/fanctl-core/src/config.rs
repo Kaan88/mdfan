@@ -10,8 +10,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Number of fan channels on the NCT6687D.
-pub const CHANNEL_COUNT: usize = 8;
+use crate::board::BoardDescription;
+
+/// Maximum number of fan channels in the config and status block.
+pub const CHANNEL_COUNT: usize = 16;
 
 /// Built-in temperature source: CPU package temperature (MSR).
 pub const SOURCE_CPU_PACKAGE: &str = "cpu_package";
@@ -192,7 +194,7 @@ pub enum FunctionKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Channel {
-    /// NCT6687D channel index, 0..=7.
+    /// Board header index.
     pub index: u8,
     pub name: String,
     /// The profile driving it; `None` leaves it to the BIOS.
@@ -203,14 +205,16 @@ pub struct Channel {
     pub min_duty: u8,
 }
 
-/// Lowest duty the engine will ever write to the pump (channel 1).
-pub const PUMP_CHANNEL: u8 = 1;
 pub const PUMP_MIN_DUTY: u8 = 50;
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, String> {
+        Self::from_toml_for_board(text, None)
+    }
+
+    pub fn from_toml_for_board(text: &str, board: Option<&BoardDescription>) -> Result<Self, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-        config.validate().map_err(|errors| errors.join("\n"))?;
+        config.validate_for_board(board).map_err(|errors| errors.join("\n"))?;
         Ok(config)
     }
 
@@ -220,6 +224,10 @@ impl Config {
 
     /// Every problem found, or `Ok` when the engine can run this config.
     pub fn validate(&self) -> Result<(), Vec<String>> {
+        self.validate_for_board(None)
+    }
+
+    pub fn validate_for_board(&self, board: Option<&BoardDescription>) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         // CoolerControl clamps its poll rate to 0.5..=5 s; below that the stack, latch and window
         // caps (255 / 255 / 600 slots) would start shortening the configured delays.
@@ -309,7 +317,7 @@ impl Config {
             check_name(&mut errors, "channel", &channel.name);
             let index = usize::from(channel.index);
             if index >= CHANNEL_COUNT {
-                errors.push(format!("channel \"{}\": index {} is outside 0..=7", channel.name, channel.index));
+                errors.push(format!("channel \"{}\": index {} is outside 0..={}", channel.name, channel.index, CHANNEL_COUNT - 1));
                 continue;
             }
             if std::mem::replace(&mut seen[index], true) {
@@ -322,8 +330,9 @@ impl Config {
                 if !profiles.contains_key(profile.as_str()) {
                     errors.push(format!("channel \"{}\" uses unknown profile \"{profile}\"", channel.name));
                 }
-                if channel.index == PUMP_CHANNEL && channel.min_duty < PUMP_MIN_DUTY {
-                    errors.push(format!("the pump channel needs min_duty of at least {PUMP_MIN_DUTY}"));
+                let floor = board.and_then(|board| board.headers.get(index)).map_or(0, |header| header.min_duty());
+                if channel.min_duty < floor {
+                    errors.push(format!("the pump channel needs min_duty of at least {floor}"));
                 }
             }
         }
@@ -498,7 +507,7 @@ mod tests {
     fn enforces_pump_floor_and_point_order() {
         let mut config = Config::balanced();
         config.channels[1].min_duty = 40;
-        assert!(config.validate().is_err());
+        assert!(config.validate_for_board(Some(crate::board::MSI_MPG_Z790_CARBON_WIFI)).is_err());
 
         let mut config = Config::balanced();
         config.profiles[0].speed_profile = vec![(50.0, 30), (40.0, 40)];

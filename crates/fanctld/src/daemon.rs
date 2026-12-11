@@ -22,11 +22,12 @@
 
 use std::time::{Duration, Instant};
 
-use fanctl_core::config::{CHANNEL_COUNT, Config, PUMP_CHANNEL, PUMP_MIN_DUTY};
+use fanctl_core::board::{BoardDescription, BoardIdentity, Header};
+use fanctl_core::config::{CHANNEL_COUNT, Config};
 use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::status::{EngineState, StatusBlock};
 use fanctl_engine::{ChannelCommand, Engine, Inputs, fill_status};
-use fanctl_hw::nct6687d::Snapshot;
+use fanctl_hw::chip::Snapshot;
 
 /// How long the engine waits at start for the GPU temperature before it takes the fans anyway.
 pub const STARTUP_GPU_WAIT: Duration = Duration::from_secs(30);
@@ -39,18 +40,20 @@ const ERROR_SHOWN_FOR: Duration = Duration::from_secs(30);
 /// What the engine needs from the machine. Every call is short: the real board takes the ISA
 /// bus mutex inside each one, as LibreHardwareMonitor does per batch.
 pub trait Board {
+    type Saved;
+
     /// CPU package °C, `None` when the read failed.
     fn cpu_temp(&mut self) -> Option<f32>;
     /// GPU core °C, `None` when the read failed.
     fn gpu_temp(&mut self, now: Instant) -> Option<f32>;
-    /// Every header's RPM, PWM and the mode bits; `None` when the bus was busy.
+    /// Every header's RPM, PWM and control mode; `None` when the bus was busy.
     fn snapshot(&mut self) -> Option<Snapshot>;
-    /// Save one header's BIOS default before the first write; returns the saved PWM command.
-    fn take(&mut self, channel: usize) -> Result<u8, String>;
+    /// Save one header's BIOS default before the first write.
+    fn take(&mut self, channel: usize) -> Result<Self::Saved, String>;
     /// Put one header in manual mode at `raw` (0..=255).
     fn write(&mut self, channel: usize, raw: u8) -> Result<(), String>;
-    /// Hand one header back to BIOS auto, with its saved PWM command.
-    fn restore(&mut self, channel: usize, saved: u8) -> Result<(), String>;
+    /// Hand one header back to BIOS auto, using its saved state.
+    fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
     fn fan_control_running(&mut self) -> bool;
 }
@@ -65,6 +68,7 @@ pub enum Pause {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Unsupported,
     /// Waiting for the first GPU reading; no fan taken yet.
     Starting,
     Controlling,
@@ -87,6 +91,7 @@ pub type ConfigLoad = Result<(Config, u64), String>;
 
 pub struct Daemon<B: Board> {
     board: B,
+    description: Option<&'static BoardDescription>,
     engine: Engine,
     config: Config,
     config_mtime: u64,
@@ -94,7 +99,7 @@ pub struct Daemon<B: Board> {
     mode: Mode,
     started: Instant,
     /// The BIOS default of each taken header; `Some` means taken.
-    saved: [Option<u8>; CHANNEL_COUNT],
+    saved: [Option<B::Saved>; CHANNEL_COUNT],
     /// The last raw value written to each taken header.
     last_raw: [Option<u8>; CHANNEL_COUNT],
     identify_until: [Option<Instant>; CHANNEL_COUNT],
@@ -115,9 +120,8 @@ pub fn percent_to_raw(percent: u8) -> u8 {
 }
 
 /// The raw value for a header, with the pump floor applied once more on top of the engine's.
-pub fn duty_to_raw(channel: usize, duty: u8) -> u8 {
-    let duty = if channel == usize::from(PUMP_CHANNEL) { duty.max(PUMP_MIN_DUTY) } else { duty };
-    percent_to_raw(duty)
+fn duty_to_raw(header: Header, duty: u8) -> u8 {
+    percent_to_raw(duty.max(header.min_duty()))
 }
 
 /// Whether a controlled header needs a write this tick: forced (after resume or taking control),
@@ -126,26 +130,32 @@ pub fn needs_write(force: bool, last_raw: Option<u8>, raw: u8, taken: bool, manu
     force || last_raw != Some(raw) || (taken && manual == Some(false))
 }
 
-fn header_name(channel: usize) -> &'static str {
-    ["CPU_FAN", "PUMP_FAN", "SYS_FAN1", "SYS_FAN2", "SYS_FAN3", "SYS_FAN4", "SYS_FAN5", "SYS_FAN6"]
-        .get(channel)
-        .copied()
-        .unwrap_or("?")
-}
-
 impl<B: Board> Daemon<B> {
     /// `config_error` is set when the file on disk was refused and `config` is the fallback.
-    pub fn new(board: B, config: Config, config_mtime: u64, config_error: Option<String>, now: Instant, log: fn(&str)) -> Self {
-        let block = StatusBlock { pid: std::process::id(), config_mtime, ..StatusBlock::default() };
+    pub fn new(board: B, identity: &BoardIdentity, config: Config, config_mtime: u64, config_error: Option<String>, now: Instant, log: fn(&str)) -> Self {
+        let mut block = StatusBlock { pid: std::process::id(), config_mtime, ..StatusBlock::default() };
+        let description = identity.description;
+        let headers = description.map_or(&[][..], |board| board.headers);
+        block.set_board(&identity.name, headers.len());
+        let mode = match identity.supported() {
+            Ok(_) => Mode::Starting,
+            Err(error) => {
+                block.state = EngineState::Failed as u32;
+                block.set_message(&error);
+                log(&error);
+                Mode::Unsupported
+            }
+        };
         Daemon {
             board,
-            engine: Engine::new(&config),
+            description,
+            engine: Engine::with_headers(&config, Some(headers)),
             config,
             config_mtime,
             config_error,
-            mode: Mode::Starting,
+            mode,
             started: now,
-            saved: [None; CHANNEL_COUNT],
+            saved: [const { None }; CHANNEL_COUNT],
             last_raw: [None; CHANNEL_COUNT],
             identify_until: [None; CHANNEL_COUNT],
             force_write: false,
@@ -157,6 +167,10 @@ impl<B: Board> Daemon<B> {
             ticks: 0,
             log,
         }
+    }
+
+    fn header_name(&self, channel: usize) -> &'static str {
+        self.description.and_then(|board| board.headers.get(channel)).map_or("?", |header| header.name)
     }
 
     pub fn mode(&self) -> Mode {
@@ -194,12 +208,15 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn request(&mut self, request: Request, now: Instant) {
+        if self.mode == Mode::Unsupported {
+            return;
+        }
         match request {
             Request::Identify(channel) => {
                 let controlled = self.commands.get(channel).is_some_and(|c| c.controlled);
                 if self.mode == Mode::Controlling && controlled {
                     self.identify_until[channel] = Some(now + Duration::from_secs(u64::from(IDENTIFY_SECONDS)));
-                    (self.log)(&format!("identify {}", header_name(channel)));
+                    (self.log)(&format!("identify {}", self.header_name(channel)));
                 }
             }
             Request::Pause => {
@@ -236,6 +253,11 @@ impl<B: Board> Daemon<B> {
     /// One poll: Fan Control check, sensors, the engine, the writes, the status block.
     pub fn tick(&mut self, now: Instant, unix_ms: u64) -> &StatusBlock {
         self.ticks += 1;
+        let Some(description) = self.description else {
+            self.block.tick = self.ticks;
+            self.block.unix_ms = unix_ms;
+            return &self.block;
+        };
 
         // Every tick: the sooner mdfan lets go, the smaller the window for a fight.
         let fan_control = self.board.fan_control_running();
@@ -269,7 +291,7 @@ impl<B: Board> Daemon<B> {
                 // A fresh engine: while it waited, the missing GPU counted as 100 °C, and its
                 // functions would carry that (fans near 100 %, then a slow step-limited fall)
                 // into the first writes. The new one starts from this tick's readings.
-                self.engine = Engine::new(&self.config);
+                self.engine = Engine::with_headers(&self.config, Some(description.headers));
                 self.take_control();
                 (self.log)("controlling");
             }
@@ -280,15 +302,15 @@ impl<B: Board> Daemon<B> {
 
         let snapshot = self.board.snapshot();
         if self.mode == Mode::Controlling {
-            self.write_fans(now, snapshot.as_ref());
+            self.write_fans(now, description.headers, snapshot.as_ref());
         }
         self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
         &self.block
     }
 
-    fn write_fans(&mut self, now: Instant, snapshot: Option<&Snapshot>) {
+    fn write_fans(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
         let force = std::mem::take(&mut self.force_write);
-        for channel in 0..CHANNEL_COUNT {
+        for (channel, &header) in headers.iter().enumerate() {
             let command = self.commands[channel];
             if !command.controlled {
                 // Its profile was removed while taken: back to the BIOS.
@@ -302,18 +324,18 @@ impl<B: Board> Daemon<B> {
             }
             let duty = if self.identify_until[channel].is_some() { Some(100) } else { command.applied_duty };
             let Some(duty) = duty else { continue };
-            let raw = duty_to_raw(channel, duty);
-            let manual = snapshot.and_then(|s| s.mode_bits).map(|bits| (bits >> channel) & 1 == 1);
+            let raw = duty_to_raw(header, duty);
+            let manual = snapshot.and_then(|s| s.channels[channel].manual);
             let taken = self.is_taken(channel);
             if !needs_write(force, self.last_raw[channel], raw, taken, manual) {
                 continue;
             }
             if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
-                (self.log)(&format!("{} was back on BIOS control: taking it again", header_name(channel)));
+                (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
             }
             match self.write(channel, raw) {
                 Ok(()) => self.recovered(channel),
-                Err(error) => self.channel_failed(now, channel, format!("writing {} failed: {error}", header_name(channel))),
+                Err(error) => self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel))),
             }
         }
     }
@@ -338,7 +360,7 @@ impl<B: Board> Daemon<B> {
     /// Gives one taken header back; on failure it stays taken, and is retried (every
     /// [`RELEASE_RETRY`] while not controlling, at the next write's release, and at exit).
     fn release(&mut self, channel: usize, now: Instant) -> bool {
-        let Some(saved) = self.saved[channel] else { return true };
+        let Some(saved) = self.saved[channel].as_ref() else { return true };
         match self.board.restore(channel, saved) {
             Ok(()) => {
                 self.saved[channel] = None;
@@ -348,7 +370,7 @@ impl<B: Board> Daemon<B> {
                 true
             }
             Err(error) => {
-                self.channel_failed(now, channel, format!("giving {} back to the BIOS failed: {error}", header_name(channel)));
+                self.channel_failed(now, channel, format!("giving {} back to the BIOS failed: {error}", self.header_name(channel)));
                 false
             }
         }
@@ -371,7 +393,7 @@ impl<B: Board> Daemon<B> {
 
     fn recovered(&mut self, channel: usize) {
         if self.failing[channel].take().is_some() {
-            (self.log)(&format!("{} works again", header_name(channel)));
+            (self.log)(&format!("{} works again", self.header_name(channel)));
         }
     }
 
@@ -417,7 +439,9 @@ impl<B: Board> Daemon<B> {
             .as_ref()
             .filter(|(_, at)| now.duration_since(*at) < ERROR_SHOWN_FOR)
             .map(|(text, _)| text.as_str());
+        let description = self.description;
         let (state, message): (EngineState, String) = match self.mode {
+            Mode::Unsupported => return,
             Mode::Starting => {
                 let left = STARTUP_GPU_WAIT.saturating_sub(now.duration_since(self.started)).as_secs();
                 (EngineState::Starting, format!("Waiting for the GPU temperature ({left} s)"))
@@ -429,7 +453,7 @@ impl<B: Board> Daemon<B> {
             },
             Mode::Paused(_) if self.saved.iter().any(Option::is_some) => {
                 let stuck: Vec<&str> =
-                    (0..CHANNEL_COUNT).filter(|&channel| self.saved[channel].is_some()).map(header_name).collect();
+                    (0..CHANNEL_COUNT).filter(|&channel| self.saved[channel].is_some()).filter_map(|channel| description.and_then(|board| board.headers.get(channel))).map(|header| header.name).collect();
                 let why = (0..CHANNEL_COUNT).find_map(|channel| self.failing[channel].as_deref()).unwrap_or("unknown error");
                 (EngineState::Paused, format!("{} could not be given back to the BIOS yet ({why}); retrying", stuck.join(", ")))
             }
@@ -443,12 +467,13 @@ impl<B: Board> Daemon<B> {
         let controlling = self.mode == Mode::Controlling;
         for (channel, status) in block.channels.iter_mut().enumerate() {
             if let Some(snapshot) = snapshot {
-                status.rpm = snapshot.rpm[channel].unwrap_or(0);
-                if let Some(pwm) = snapshot.pwm[channel] {
+                let reading = snapshot.channels[channel];
+                status.rpm = reading.rpm.unwrap_or(0);
+                if let Some(pwm) = reading.pwm_out {
                     status.pwm_raw = pwm;
                 }
-                if let Some(bits) = snapshot.mode_bits {
-                    status.manual = (bits >> channel) & 1;
+                if let Some(manual) = reading.manual {
+                    status.manual = u8::from(manual);
                 }
             }
             if !controlling {
@@ -466,6 +491,7 @@ impl<B: Board> Daemon<B> {
     pub fn tray_text(&self) -> String {
         let temp = |value: f32| if value.is_finite() { format!("{value:.0} °C") } else { "—".into() };
         match (self.mode, &self.config_error) {
+            (Mode::Unsupported, _) => "mdfan · unsupported board".into(),
             (Mode::Starting, _) => "mdfan · starting".into(),
             (Mode::Paused(Pause::User), _) => "mdfan · paused, fans on BIOS control".into(),
             (Mode::Paused(Pause::FanControl), _) => "mdfan · Fan Control is running".into(),
@@ -498,11 +524,12 @@ mod tests {
         busy: bool,
         fail_writes: bool,
         fail_restores: bool,
-        manual: u8,
+        manual: u16,
         ops: Vec<Op>,
     }
 
     impl Board for Fake {
+        type Saved = u8;
         fn cpu_temp(&mut self) -> Option<f32> {
             self.cpu
         }
@@ -510,7 +537,12 @@ mod tests {
             self.gpu
         }
         fn snapshot(&mut self) -> Option<Snapshot> {
-            (!self.busy).then_some(Snapshot { rpm: [Some(900); 8], pwm: [Some(80); 8], mode_bits: Some(self.manual), error: None })
+            (!self.busy).then(|| Snapshot {
+                channels: std::array::from_fn(|index| fanctl_hw::chip::ChannelReading {
+                    rpm: Some(900), pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
+                }),
+                error: None,
+            })
         }
         fn take(&mut self, channel: usize) -> Result<u8, String> {
             self.ops.push(Op::Take(channel));
@@ -524,12 +556,12 @@ mod tests {
             self.ops.push(Op::Write(channel, raw));
             Ok(())
         }
-        fn restore(&mut self, channel: usize, saved: u8) -> Result<(), String> {
+        fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {
             if self.fail_restores {
                 return Err("bus busy".into());
             }
             self.manual &= !(1 << channel);
-            self.ops.push(Op::Restore(channel, saved));
+            self.ops.push(Op::Restore(channel, *saved));
             Ok(())
         }
         fn fan_control_running(&mut self) -> bool {
@@ -550,6 +582,8 @@ mod tests {
         LOGGED.with_borrow(|lines| lines.iter().filter(|line| line.contains(containing)).count())
     }
 
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
+
     struct Run {
         daemon: Daemon<Fake>,
         t0: Instant,
@@ -558,8 +592,11 @@ mod tests {
 
     impl Run {
         fn new(fake: Fake) -> Self {
+            Self::with_identity(fake, BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product))
+        }
+        fn with_identity(fake: Fake, identity: BoardIdentity) -> Self {
             let t0 = Instant::now();
-            Run { daemon: Daemon::new(fake, Config::balanced(), 0, None, t0, quiet), t0, secs: 0 }
+            Run { daemon: Daemon::new(fake, &identity, Config::balanced(), 0, None, t0, quiet), t0, secs: 0 }
         }
         fn now(&self) -> Instant {
             self.t0 + Duration::from_secs(self.secs)
@@ -595,8 +632,57 @@ mod tests {
         assert_eq!(percent_to_raw(50), 128);
         assert_eq!(percent_to_raw(100), 255);
         assert_eq!(percent_to_raw(200), 255);
-        assert_eq!(duty_to_raw(1, 10), 128, "the pump never goes below 50 %");
-        assert_eq!(duty_to_raw(0, 10), 26);
+        assert_eq!(duty_to_raw(TEST_BOARD.headers[1], 10), 128, "the pump never goes below 50 %");
+        assert_eq!(duty_to_raw(TEST_BOARD.headers[0], 10), 26);
+    }
+
+    #[test]
+    fn unknown_board_stays_on_bios_even_after_resume_and_identify() {
+        let mut run = Run::with_identity(warm(), BoardIdentity::from_strings("Unknown vendor", "Unknown model"));
+        let now = run.now();
+        run.daemon.request(Request::Resume, now);
+        run.daemon.request(Request::Identify(0), now);
+        run.daemon.request(Request::ResumedFromSleep, now);
+        let status = run.tick();
+        assert_eq!(status.state(), EngineState::Failed);
+        assert_eq!(status.channel_count(), 0);
+        assert_eq!(status.board_name(), "Unknown model");
+        assert!(status.message().contains("unsupported board: Unknown model"));
+        assert!(status.message().contains("docs/ADDING-A-BOARD.md"));
+        assert_eq!(logged("unsupported board: Unknown model"), 1);
+        assert!(run.ops().is_empty());
+        run.daemon.shutdown("test exit");
+        assert!(run.ops().is_empty());
+    }
+
+    #[test]
+    fn the_last_channel_can_be_a_pump() {
+        use fanctl_core::board::HeaderRole;
+        use fanctl_core::config::Channel;
+
+        const SYSTEM: Header = Header { name: "FAN", has_tach: true, role: HeaderRole::System };
+        static HEADERS: [Header; CHANNEL_COUNT] = {
+            let mut headers = [SYSTEM; CHANNEL_COUNT];
+            headers[15] = Header { name: "PUMP", role: HeaderRole::Pump, ..SYSTEM };
+            headers
+        };
+        static BOARD: BoardDescription = BoardDescription {
+            name: "Test board", manufacturer: "Test vendor", product: "Test model",
+            chip: "Test chip", headers: &HEADERS,
+        };
+        let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
+        let mut config = Config::balanced();
+        config.channels = vec![Channel {
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0,
+        }];
+        let now = Instant::now();
+        let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);
+        let block = *daemon.tick(now, 0);
+        assert_eq!(block.channel_count(), 16);
+        assert_eq!(block.channels[15].applied_duty, 50.0);
+        assert_eq!(daemon.board.ops, [Op::Take(15), Op::Write(15, 128)]);
+        daemon.shutdown("test exit");
+        assert_eq!(daemon.board.ops.last(), Some(&Op::Restore(15, 143)));
     }
 
     #[test]
@@ -693,7 +779,7 @@ mod tests {
         run.tick();
         let ops = run.ops();
         assert!(ops.contains(&Op::Take(0)));
-        assert!(ops.iter().any(|op| matches!(op, Op::Write(1, raw) if *raw >= duty_to_raw(1, 58))));
+        assert!(ops.iter().any(|op| matches!(op, Op::Write(1, raw) if *raw >= duty_to_raw(TEST_BOARD.headers[1], 58))));
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub const ENGINE_WINDOW_CLASS: &str = "mdfan-engine";
 const WM_APP: u32 = 0x8000;
 
 /// Run one header at full speed for [`IDENTIFY_SECONDS`], to see which fan it is. `wParam` is
-/// the channel index 0..=7; a channel without a profile is ignored.
+/// the board's header index. A header without a profile is ignored.
 pub const MSG_IDENTIFY: u32 = WM_APP + 1;
 /// Hand every fan back to the BIOS until [`MSG_RESUME`]. No parameters.
 pub const MSG_PAUSE: u32 = WM_APP + 2;

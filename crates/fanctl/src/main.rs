@@ -14,11 +14,12 @@ mod logic;
 mod shots;
 mod shm;
 
+use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
 use fanctl_core::config::{Config, config_path};
 use mdshared_ui::host;
 
 use crate::app::{FanApp, host_config};
-use crate::logic::{BuiltIn, expand_channels};
+use crate::logic::BuiltIn;
 use crate::shm::{ShmStatus, StatusSource};
 
 /// What the startup found, shown in the footer.
@@ -31,7 +32,7 @@ struct Loaded {
 /// `config_path()`, read: a missing file is the built-in balanced default ("not saved yet"); a
 /// file that does not parse is the default too, with the error shown, and the file itself is
 /// left alone.
-fn load() -> Loaded {
+fn load(board: &BoardIdentity) -> Loaded {
     let balanced = || Config::balanced();
     let Some(path) = config_path() else {
         return Loaded { config: balanced(), fresh: true, error: None };
@@ -45,7 +46,7 @@ fn load() -> Loaded {
             fresh: false,
             error: Some(format!("reading {} failed: {e}", path.display())),
         },
-        Ok(text) => match Config::from_toml(&text) {
+        Ok(text) => match Config::from_toml_for_board(&text, board.description) {
             Ok(config) => Loaded { config, fresh: false, error: None },
             Err(e) => Loaded {
                 config: balanced(),
@@ -84,11 +85,13 @@ fn parse_args() -> Args {
 
 fn main() {
     let args = parse_args();
-    let loaded = load();
-    let config = Config {
-        channels: expand_channels(loaded.config.channels),
-        ..loaded.config
+    let board = if args.demo {
+        BoardIdentity::from_strings(DEMO_BOARD.manufacturer, DEMO_BOARD.product)
+    } else {
+        BoardIdentity::read()
     };
+    let loaded = load(&board);
+    let config = loaded.config;
     let missing = args.missing.filter(|_| args.demo);
 
     let source: Box<dyn StatusSource> = if args.demo {
@@ -97,7 +100,7 @@ fn main() {
             None => Box::new(demo::DemoStatus::new(config.clone())),
         }
     } else {
-        Box::new(ShmStatus::new())
+        Box::new(ShmStatus::new(board))
     };
     let app = FanApp::new(config, loaded.fresh, loaded.error, source, args.seconds)
         .with_place(mdshared_app::settings::default_settings_path("mdfan"));

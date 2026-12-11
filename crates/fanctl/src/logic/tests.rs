@@ -1,7 +1,7 @@
 //! The tests of the window's pure logic. Every rule is stated by its test's name.
 
 use fanctl_core::config::{
-    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, SensorKind,
+    Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, SensorKind,
     SOURCE_GPU_CORE,
 };
 use fanctl_core::status::{
@@ -12,6 +12,7 @@ use mdshared_ui::controls::display::StatusTone;
 use mdshared_ui::infobar::{ActionKind, Severity};
 
 use super::*;
+use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
 
 const PLOT: Rect = Rect::new(50.0, 10.0, 200.0, 100.0);
 /// A wall clock far from the epoch, so "long ago" is never confused with "never".
@@ -44,13 +45,15 @@ fn with_sensor(block: &mut StatusBlock, i: usize, name: &str, value: f32) {
 
 /// A running engine's tick, now, reading both temperatures.
 fn running(now: u64) -> StatusBlock {
-    StatusBlock {
+    let mut block = StatusBlock {
         state: EngineState::Running as u32,
         unix_ms: now,
         cpu_package: 57.7,
         gpu_core: 70.3,
         ..StatusBlock::default()
-    }
+    };
+    block.set_board(TEST_BOARD.name, TEST_BOARD.headers.len());
+    block
 }
 
 /// A running engine on the balanced config: its four sensors and six driven headers.
@@ -79,6 +82,7 @@ fn live<'a>(
 ) -> Live<'a> {
     Live {
         config,
+        headers: TEST_BOARD.headers,
         status,
         view,
         watch,
@@ -631,8 +635,8 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     config.channels[4].profile = None; // SYS_FAN3 stays with the BIOS
     let block = balanced_block(NOW);
     let status = Some(&block);
-    let rows = fan_rows(&config, status, &EngineView::Running, &[]);
-    assert_eq!(rows.len(), CHANNEL_COUNT);
+    let rows = fan_rows(&config, status, &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(rows.len(), TEST_BOARD.headers.len());
     let radiator = &rows[0];
     assert_eq!((radiator.name.as_str(), radiator.header.as_str()), ("Radiator", "CPU_FAN"));
     assert_eq!(radiator.profile.as_deref(), Some("Radiator"));
@@ -652,7 +656,7 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     assert_eq!(fan_summary(&rows), "6 of 8 on mdfan control");
     // A header the config does not list at all.
     config.channels.retain(|c| c.index != 7);
-    let rows = fan_rows(&config, status, &EngineView::Running, &[]);
+    let rows = fan_rows(&config, status, &EngineView::Running, &[], TEST_BOARD.headers);
     assert_eq!(rows[7].name, "Channel 7");
     assert_eq!(rows[7].chip, "BIOS control");
 }
@@ -664,7 +668,7 @@ fn with_no_engine_the_rows_say_their_profile_is_off() {
     // Off: no engine at all. Failed: one that cannot read the hardware. Both leave the cells
     // empty rather than show readings nobody took.
     for view in [EngineView::Off, EngineView::Failed(String::new())] {
-        let rows = fan_rows(&config, Some(&block), &view, &[]);
+        let rows = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
         assert_eq!(rows[0].chip, "Radiator \u{b7} off");
         assert_eq!(rows[0].tone, RowTone::Outline);
         assert_eq!((rows[0].duty, rows[0].speed), (Duty::None, Speed::None));
@@ -684,7 +688,7 @@ fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     block.set_message("Paused: every fan is on BIOS control until you resume");
     let view = EngineView::Paused(block.message().to_string());
     let status = Some(&block);
-    let rows = fan_rows(&config, status, &view, &[]);
+    let rows = fan_rows(&config, status, &view, &[], TEST_BOARD.headers);
     // The Radiator's profile is still on the channel, but the BIOS has the header: "off", not
     // clickable, and the BIOS's own register where the applied duty was.
     assert_eq!(rows[0].chip, "Radiator \u{b7} off");
@@ -700,7 +704,7 @@ fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     // A stale block is an engine off: the cells go empty again.
     let mut stale = block;
     stale.unix_ms = NOW - STALE_MS - 1;
-    let rows = fan_rows(&config, Some(&stale), &EngineView::Off, &[]);
+    let rows = fan_rows(&config, Some(&stale), &EngineView::Off, &[], TEST_BOARD.headers);
     assert_eq!((rows[0].duty, rows[0].speed), (Duty::None, Speed::None));
 }
 
@@ -1471,8 +1475,8 @@ fn wheel_notches_split_whole_turns_from_touchpad_fractions() {
 
 #[test]
 fn every_header_gets_an_entry_to_edit() {
-    let expanded = expand_channels(Config::balanced().channels);
-    assert_eq!(expanded.len(), CHANNEL_COUNT);
+    let expanded = expand_channels(Config::balanced().channels, Some(TEST_BOARD));
+    assert_eq!(expanded.len(), TEST_BOARD.headers.len());
     for (i, c) in expanded.iter().enumerate() {
         assert_eq!(c.index, i as u8);
     }
@@ -1482,8 +1486,8 @@ fn every_header_gets_an_entry_to_edit() {
         name: "Side Middle".into(),
         profile: None,
         min_duty: 0,
-    }]);
-    assert_eq!(spare.len(), CHANNEL_COUNT);
+    }], Some(TEST_BOARD));
+    assert_eq!(spare.len(), TEST_BOARD.headers.len());
     assert_eq!(spare[5].name, "Side Middle");
     assert_eq!(spare[0].name, "Channel 0");
     assert_eq!(spare[0].profile, None);
@@ -1491,8 +1495,8 @@ fn every_header_gets_an_entry_to_edit() {
 
 #[test]
 fn the_pump_keeps_its_floor() {
-    assert_eq!(min_duty_floor(1), PUMP_MIN_DUTY);
-    assert_eq!(min_duty_floor(0), 0);
+    assert_eq!(TEST_BOARD.headers[1].min_duty(), PUMP_MIN_DUTY);
+    assert_eq!(TEST_BOARD.headers[0].min_duty(), 0);
 }
 
 // ---- the page grids ---------------------------------------------------------------------------
@@ -1523,33 +1527,33 @@ fn rectangles_overlap_and_unite() {
 #[test]
 fn the_tiles_are_roomy_in_the_default_window_and_compact_in_the_least() {
     // 1100 x 720: the room under the heading is 598 tall (720 - 48 - 24 - 50).
-    let plan = tile_plan(852.0, 598.0, 4);
+    let plan = tile_plan(852.0, 598.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.gap, plan.cols, plan.tight), (100.0, 88.0, 10.0, 4, false));
     // The same window with a banner: still roomy, as the mockup with a lost sensor is.
-    let plan = tile_plan(852.0, 598.0 - 94.0 - 10.0, 4);
+    let plan = tile_plan(852.0, 598.0 - 94.0 - 10.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols, plan.tight), (100.0, 88.0, 4, false));
     // 860 x 600: compact tiles in two columns.
-    let plan = tile_plan(612.0, 478.0, 4);
+    let plan = tile_plan(612.0, 478.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.gap, plan.cols, plan.tight), (76.0, 64.0, 8.0, 2, false));
     // With a banner there is no room for those: tight tiles in four columns.
-    let plan = tile_plan(612.0, 478.0 - 93.0 - 10.0, 4);
+    let plan = tile_plan(612.0, 478.0 - 93.0 - 10.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols, plan.tight), (60.0, 62.0, 4, true));
     // More than four sensors take four columns as soon as they can.
-    assert_eq!(tile_plan(852.0, 598.0, 5).cols, 4);
-    assert_eq!(tile_plan(612.0, 478.0, 5).cols, 4);
+    assert_eq!(tile_plan(852.0, 598.0, 5, TEST_BOARD.headers.len()).cols, 4);
+    assert_eq!(tile_plan(612.0, 478.0, 5, TEST_BOARD.headers.len()).cols, 4);
     // Whatever happens, the tight tiles leave the fan card its rows at the least size.
-    let tight = tile_plan(612.0, 375.0, 4);
-    assert!(tight.big_h + tight.gap + tight.small_h + tight.gap <= 375.0 - FAN_MIN);
-    assert_eq!(FAN_MIN, 206.0);
+    let tight = tile_plan(612.0, 375.0, 4, TEST_BOARD.headers.len());
+    assert!(tight.big_h + tight.gap + tight.small_h + tight.gap <= 375.0 - fan_min(TEST_BOARD.headers.len()));
+    assert_eq!(fan_min(TEST_BOARD.headers.len()), 206.0);
 }
 
 #[test]
 fn the_tiles_need_no_second_row_without_sensors() {
-    let plan = tile_plan(852.0, 598.0, 0);
+    let plan = tile_plan(852.0, 598.0, 0, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols), (100.0, 88.0, 4));
-    assert!(plan.big_h + plan.gap <= 598.0 - FAN_MIN);
+    assert!(plan.big_h + plan.gap <= 598.0 - fan_min(TEST_BOARD.headers.len()));
     // A window too short for anything keeps the least tiles and lets the card clip.
-    assert!(tile_plan(612.0, 0.0, 16).tight);
+    assert!(tile_plan(612.0, 0.0, 16, TEST_BOARD.headers.len()).tight);
 }
 
 #[test]
@@ -1616,15 +1620,15 @@ fn the_page_grid_matches_the_mockups() {
 
 #[test]
 fn the_board_has_eight_headers_and_the_pages_their_names() {
-    assert_eq!(HEADERS.len(), CHANNEL_COUNT);
-    assert_eq!(header(0), "CPU_FAN");
-    assert_eq!(header(7), "SYS_FAN6");
-    assert_eq!(header(8), "Channel");
+    assert_eq!(TEST_BOARD.headers.len(), 8);
+    assert_eq!(TEST_BOARD.headers[0].name, "CPU_FAN");
+    assert_eq!(TEST_BOARD.headers[7].name, "SYS_FAN6");
+    assert!(TEST_BOARD.headers.get(8).is_none());
     assert_eq!(spare_name(3), "Channel 3");
     let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
     assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans"]);
     assert_eq!(Page::Fans.index(), 3);
     assert!(!Page::Overview.edits());
     assert!(Page::Curves.edits() && Page::Sensors.edits() && Page::Fans.edits());
-    assert!(BOARD.contains("Z790"));
+    assert!(TEST_BOARD.name.contains("Z790"));
 }

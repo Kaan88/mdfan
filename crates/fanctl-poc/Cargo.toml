@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+fanctl-core = { path = "../fanctl-core" }
 fanctl-hw = { path = "../fanctl-hw" }
 crossterm = "0.29"
 windows-sys.workspace = true

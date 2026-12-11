@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fanctl_core::board::BoardDescription;
 use fanctl_core::config::{Config, config_path};
 
 use crate::daemon::ConfigLoad;
@@ -25,6 +26,7 @@ const REPORT_IO_ERROR_AFTER: u32 = 10;
 
 pub struct ConfigFile {
     path: Option<PathBuf>,
+    board: Option<&'static BoardDescription>,
     /// The modification time last read (accepted or not); 0 when the file was missing.
     seen: u64,
     /// Polls in a row that hit an I/O error; the file is retried each time.
@@ -32,8 +34,8 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
-    pub fn new() -> Self {
-        ConfigFile { path: config_path(), seen: u64::MAX, io_failures: 0 }
+    pub fn new(board: &'static BoardDescription) -> Self {
+        ConfigFile { path: config_path(), board: Some(board), seen: u64::MAX, io_failures: 0 }
     }
 
     /// The file's modification time; `Ok(0)` only when there is no file.
@@ -91,7 +93,8 @@ impl ConfigFile {
             return Some(Ok((Config::balanced(), 0)));
         };
         self.seen = mtime;
-        Some(Config::from_toml(&text).map(|config| (config, mtime)).map_err(|error| format!("config.toml: {error}")))
+        let parsed = Config::from_toml_for_board(&text, self.board).map(|config| (config, mtime));
+        Some(parsed.map_err(|error| format!("config.toml: {error}")))
     }
 }
 
@@ -111,7 +114,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mdfan-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        let mut file = ConfigFile { path: Some(path.clone()), seen: u64::MAX, io_failures: 0 };
+        let mut file = ConfigFile { path: Some(path.clone()), board: None, seen: u64::MAX, io_failures: 0 };
 
         // No file: the default, once.
         assert!(matches!(file.poll(), Some(Ok((_, 0)))));
@@ -137,7 +140,7 @@ mod tests {
         // error that is not "not found".
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&path).unwrap();
-        let mut file = ConfigFile { path: Some(path.clone()), seen: u64::MAX, io_failures: 0 };
+        let mut file = ConfigFile { path: Some(path.clone()), board: None, seen: u64::MAX, io_failures: 0 };
         for _ in 1..REPORT_IO_ERROR_AFTER {
             assert!(file.poll().is_none(), "a passing read error changes nothing");
         }

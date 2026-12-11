@@ -16,7 +16,8 @@
 
 #![forbid(unsafe_code)]
 
-use fanctl_core::config::{Config, FunctionKind, Profile, CHANNEL_COUNT, PUMP_CHANNEL, PUMP_MIN_DUTY};
+use fanctl_core::board::Header;
+use fanctl_core::config::{Config, FunctionKind, Profile, CHANNEL_COUNT};
 use fanctl_core::status::{write_padded, StatusBlock, MAX_SENSORS, NAME_LEN};
 
 mod curve;
@@ -45,7 +46,7 @@ pub struct Inputs {
 /// For a controlled channel `applied_duty` is always `Some`: it already includes the
 /// function's step decision (a "skip this tick" from the step limiter means the duty the fan is
 /// already holding), then the channel's `min_duty` floor, then the pump floor
-/// (`PUMP_MIN_DUTY` for `PUMP_CHANNEL`), clamped to 0..=100 — so the daemon can simply write it.
+/// for a pump header, clamped to 0..=100 — so the daemon can simply write it.
 /// Uncontrolled (BIOS) channels are `controlled: false` with everything `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ChannelCommand {
@@ -164,6 +165,7 @@ impl ChannelState {
 /// The engine: built from a [`Config`], ticked once per poll interval, reconfigured in place
 /// when the config file changes.
 pub struct Engine {
+    headers: Option<&'static [Header]>,
     poll_rate: f64,
     /// Per-tick value table: slots 0/1 are the built-in sources, `2 + i` the i-th custom
     /// sensor. Filled at the start of every tick; sensors read earlier slots (config order).
@@ -178,6 +180,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: &Config) -> Self {
+        Self::with_headers(config, None)
+    }
+
+    pub fn with_headers(config: &Config, headers: Option<&'static [Header]>) -> Self {
         let poll_rate = f64::from(config.poll_interval_ms) / 1000.0;
         let mut sensors = Vec::with_capacity(config.sensors.len());
         for sensor in &config.sensors {
@@ -198,7 +204,7 @@ impl Engine {
         let mut channels: [Option<ChannelState>; CHANNEL_COUNT] = std::array::from_fn(|_| None);
         for channel in &config.channels {
             let index = usize::from(channel.index);
-            if index >= CHANNEL_COUNT {
+            if index >= headers.map_or(CHANNEL_COUNT, |headers| headers.len().min(CHANNEL_COUNT)) {
                 continue; // validation forbids; leave the header to the BIOS
             }
             let Some(profile_index) = channel
@@ -210,7 +216,7 @@ impl Engine {
             };
             channels[index] = Some(ChannelState::new(
                 profile_index,
-                channel.min_duty,
+                channel.min_duty.max(headers.map_or(0, |headers| headers[index].min_duty())),
                 &profiles[profile_index],
                 poll_rate,
             ));
@@ -224,6 +230,7 @@ impl Engine {
             channels: [ChannelCommand::default(); CHANNEL_COUNT],
         };
         Self {
+            headers,
             poll_rate,
             values: vec![None; 2 + sensors.len()],
             mix_scratch: Vec::new(),
@@ -242,7 +249,7 @@ impl Engine {
     /// Everything else starts fresh, which applies right away (the safety latch starts
     /// triggered), like CoolerControl's `init_state` on a schedule change.
     pub fn reconfigure(&mut self, config: &Config) {
-        let mut next = Engine::new(config);
+        let mut next = Engine::with_headers(config, self.headers);
         for sensor in &mut next.sensors {
             let Some(sample_count) = sensor.window.as_ref().map(SampleWindow::sample_count) else {
                 continue;
@@ -362,23 +369,14 @@ impl Engine {
                 // pump floor. NOTE(port): CoolerControl has no min-duty floor in the engine
                 // (device-side clamping); the function state tracks the pre-floor duty, so the
                 // floor behaves like a write-time clamp, not like a function input.
-                let mut floored = duty.max(channel.min_duty);
-                if usize::from(PUMP_CHANNEL) == index {
-                    floored = floored.max(PUMP_MIN_DUTY);
-                }
+                let floored = duty.max(channel.min_duty);
                 channel.last_written = Some(floored);
                 channel.last_written
             }
             // The step limiter skipped this tick: the duty the engine wants on the fan now is
             // the one it is already holding, so `applied` stays writable every tick. The floor
             // is re-applied so a min_duty raised by a config reload takes effect at once.
-            None => channel.last_written.map(|held| {
-                let mut floored = held.max(channel.min_duty);
-                if usize::from(PUMP_CHANNEL) == index {
-                    floored = floored.max(PUMP_MIN_DUTY);
-                }
-                floored
-            }),
+            None => channel.last_written.map(|held| held.max(channel.min_duty)),
         };
         self.output.channels[index] = ChannelCommand {
             controlled: true,
@@ -430,7 +428,7 @@ mod tests {
 
     impl Runner {
         fn new(config: &Config) -> Self {
-            Self { engine: Engine::new(config), seconds: 0.0 }
+            Self { engine: Engine::with_headers(config, Some(fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI.headers)), seconds: 0.0 }
         }
         fn tick(&mut self, cpu: Option<f32>, gpu: Option<f32>) -> &TickOutput {
             self.seconds += 1.0;

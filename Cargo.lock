@@ -740,6 +740,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -753,6 +754,7 @@ dependencies = [
 name = "fanctl-hw"
 version = "0.1.0"
 dependencies = [
+ "fanctl-core",
  "libloading",
  "nvml-wrapper",
  "windows-sys 0.60.2",
@@ -763,6 +765,7 @@ name = "fanctl-poc"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "fanctl-core",
  "fanctl-hw",
  "windows-sys 0.60.2",
 ]

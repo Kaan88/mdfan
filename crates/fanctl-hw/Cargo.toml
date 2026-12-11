@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+fanctl-core = { path = "../fanctl-core" }
 libloading.workspace = true
 nvml-wrapper.workspace = true
 windows-sys.workspace = true

@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use fanctl_core::config::{Config, CHANNEL_COUNT};
+use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI;
+use fanctl_core::config::Config;
+
+const CHANNEL_COUNT: usize = MSI_MPG_Z790_CARBON_WIFI.headers.len();
 use fanctl_engine::{Engine, Inputs};
 
 struct Row {
@@ -126,7 +129,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let names: HashMap<usize, String> =
         config.channels.iter().map(|c| (usize::from(c.index), c.name.clone())).collect();
-    let mut engine = Engine::new(&config);
+    let mut engine = Engine::with_headers(&config, Some(MSI_MPG_Z790_CARBON_WIFI.headers));
     let mut stats: [Stats; CHANNEL_COUNT] = std::array::from_fn(|_| Stats::default());
     // Per channel, the paired series for the lag search: (ours, Fan Control's) per row.
     let mut series: [Vec<(Option<f32>, Option<f32>)>; CHANNEL_COUNT] = std::array::from_fn(|_| Vec::new());

@@ -1,6 +1,6 @@
-//! fanctl-poc — NCT6687D fan control proof of concept (see PLAN.md).
+//! fanctl-poc — board diagnostics and recovery (see PLAN.md).
 //!
-//! Phase 1: live/one-shot read-only status table (CPU package temp via MSR,
+//! Phase 1: live/one-shot read-only status table (CPU package temperature,
 //! GPU core temp via NVML, per-channel RPM / PWM % / control mode).
 //! Phase 2: guarded writes — `set` (manual PWM for a bounded time, then
 //! restore to BIOS auto) and `release` (hand stuck channels back to the
@@ -25,24 +25,12 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
 
-use fanctl_hw::cpu_temp::{self, CpuTemp};
+use fanctl_core::board::{BoardDescription, BoardIdentity};
+use fanctl_hw::chip::{Chip, Snapshot, detect_for_board, pwm_percent};
+use fanctl_hw::cpu_temp;
 use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
-use fanctl_hw::nct6687d::{Nct6687D, Snapshot, decode_mode, pwm_percent};
-use fanctl_hw::pawnio::{self, PawnDll, PawnError};
-use fanctl_hw::superio::{DetectedChip, LpcPort, detect_nct6687d};
-
-/// Fan headers and labels for this board (PLAN.md channel table).
-pub(crate) const CHANNELS: [(&str, &str); 8] = [
-    ("CPU_FAN", "Radiator"),
-    ("PUMP_FAN", "Pump"),
-    ("SYS_FAN1", "Back"),
-    ("SYS_FAN2", "Bottom"),
-    ("SYS_FAN3", "(empty)"),
-    ("SYS_FAN4", "Side Middle"),
-    ("SYS_FAN5", "Side"),
-    ("SYS_FAN6", "(empty)"),
-];
+use fanctl_hw::pawnio::{PawnDll, PawnError};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// LHM holds the ISA mutex 100 ms around detection (`Lpc_LpcIO_detection.cs:54`).
@@ -62,7 +50,7 @@ static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 static RESTORE_DONE: AtomicBool = AtomicBool::new(true);
 
 const HELP: &str = "\
-fanctl-poc — NCT6687D fan control PoC (see PLAN.md)
+fanctl-poc — board diagnostics and recovery
 
 Usage:
   fanctl-poc                              live status table, refresh 1 s (Ctrl+C exits)
@@ -77,8 +65,8 @@ Usage:
                                           runs fine next to Fan Control)
   fanctl-poc --help, -h                   this help
 
-  idx       fan channel 0-7 (0 CPU_FAN, 1 PUMP_FAN, 2 SYS_FAN1 ... 7 SYS_FAN6)
-  percent   20-100; the pump (idx 1) requires 50-100
+  idx       fan channel index (see fanctl-poc --once)
+  percent   20-100; pump headers require 50-100
   duration  1-120 s, default 15 s
 
 Hardware access goes through PawnIO and must run as Administrator.
@@ -121,7 +109,7 @@ enum Action {
     Log(log::LogRequest),
 }
 
-fn parse_args(args: &[String]) -> Result<Action, String> {
+fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, String> {
     let Some(first) = args.first() else {
         return Ok(Action::Status { once: false });
     };
@@ -134,8 +122,8 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                 Err(format!("unexpected argument after --once: {}\n\n{HELP}", args[1]))
             }
         }
-        "set" => Ok(Action::Set(control::parse_set_args(&args[1..])?)),
-        "release" => Ok(Action::Release(control::parse_release_args(&args[1..])?)),
+        "set" => Ok(Action::Set(control::parse_set_args(&args[1..], identity.supported()?)?)),
+        "release" => Ok(Action::Release(control::parse_release_args(&args[1..], identity.supported()?)?)),
         "log" => Ok(Action::Log(log::parse_log_args(&args[1..])?)),
         other => Err(format!("unknown argument: {other}\n\n{HELP}")),
     }
@@ -164,7 +152,8 @@ fn is_elevated() -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let action = match parse_args(&args) {
+    let identity = BoardIdentity::read();
+    let action = match parse_args(&args, &identity) {
         Ok(action) => action,
         Err(message) => {
             eprintln!("error: {message}");
@@ -175,6 +164,13 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    let board = match identity.supported() {
+        Ok(board) => board,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     if !is_elevated() {
         eprintln!("fanctl-poc must be run as Administrator.");
         eprintln!("Hardware access goes through the PawnIO kernel driver, which requires elevation.");
@@ -213,13 +209,23 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = match action {
-        Action::Help => unreachable!("handled above"),
-        Action::Status { once } => run_status(&dll, &isa_mutex, once),
-        Action::Set(request) => control::run_set(&dll, &isa_mutex, request),
-        Action::Release(selection) => control::run_release(&dll, &isa_mutex, selection),
-        Action::Log(request) => log::run_log(&dll, &isa_mutex, request),
-    };
+    let result = (|| {
+        if matches!(action, Action::Set(_) | Action::Release(_)) {
+            control::refuse_if_fan_control_running()?;
+        }
+        let chip = {
+            let _guard = isa_mutex.lock(DETECT_MUTEX_TIMEOUT_MS)
+                .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+            detect_for_board(&dll, board)?
+        };
+        match action {
+            Action::Help => unreachable!("handled above"),
+            Action::Status { once } => run_status(&dll, &isa_mutex, board, chip.as_ref(), once),
+            Action::Set(request) => control::run_set(chip.as_ref(), &isa_mutex, board, request),
+            Action::Release(selection) => control::run_release(chip.as_ref(), &isa_mutex, board, selection),
+            Action::Log(request) => log::run_log(&dll, chip.as_ref(), &isa_mutex, board, request),
+        }
+    })();
     match result {
         Ok(code) => code,
         Err(message) => {
@@ -230,57 +236,30 @@ fn main() -> ExitCode {
 }
 
 /// Phase 1 status command: live table or `--once` snapshot.
-fn run_status(dll: &PawnDll, isa_mutex: &IsaBusMutex, once: bool) -> Result<ExitCode, String> {
-    let msr_module = dll
-        .open_module(pawnio::INTEL_MSR_BIN)
-        .map_err(|err| format!("failed to load the IntelMSR module: {err}"))?;
-
-    // Detection runs under the ISA bus mutex, like LHM's LpcIO constructor
-    // (`Lpc_LpcIO_detection.cs:52-63`).
-    // The returned LpcIO module is the handle that detected the chip: its slot
-    // is selected and its BARs are found, so it is reused for every read.
-    let (detected, lpc_module): (DetectedChip, _) = {
-        let _guard = isa_mutex
-            .lock(DETECT_MUTEX_TIMEOUT_MS)
-            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-        detect_nct6687d(dll).map_err(|err| err.to_string())?
-    };
-    println!(
-        "Detected NCT6687D (chip ID 0x{:04X}, revision 0x{:02X}) at 0x{:02X}/0x{:02X}, HWM base 0x{:04X}",
-        detected.chip_id,
-        detected.revision,
-        detected.register_port,
-        detected.value_port,
-        detected.base_address
-    );
-
-    let nct = Nct6687D::new(
-        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
-        detected.base_address,
-    );
-    let cpu = CpuTemp::new(&msr_module);
+fn run_status(dll: &PawnDll, isa_mutex: &IsaBusMutex, board: &BoardDescription, chip: &dyn Chip, once: bool) -> Result<ExitCode, String> {
+    let cpu = cpu_temp::detect(dll);
+    let details = chip.details();
+    println!("Detected {details}");
     let gpu = GpuTemp::new();
 
     let started = Instant::now();
     loop {
-        let cpu_temp = cpu.package_temperature();
+        let cpu_temp = cpu.as_ref().map_err(Clone::clone).and_then(|cpu| cpu.package_temperature());
         let gpu_temp = gpu.core_temperature();
 
         let snapshot = match isa_mutex.lock(UPDATE_MUTEX_TIMEOUT_MS) {
             Ok(_guard) => {
-                let snapshot = nct.read_snapshot();
+                let snapshot = chip.read_snapshot();
                 drop(_guard);
                 snapshot
             }
             Err(err) => Snapshot {
-                rpm: [None; 8],
-                pwm: [None; 8],
-                mode_bits: None,
                 error: Some(format!("ISA bus mutex: {err}")),
+                ..Snapshot::default()
             },
         };
 
-        render(&detected, &cpu_temp, gpu_temp, &snapshot, once, started);
+        render(board, &details, &cpu_temp, gpu_temp, &snapshot, once, started);
         if once {
             return Ok(ExitCode::SUCCESS);
         }
@@ -296,8 +275,9 @@ fn run_status(dll: &PawnDll, isa_mutex: &IsaBusMutex, once: bool) -> Result<Exit
 }
 
 fn render(
-    detected: &DetectedChip,
-    cpu_temp: &Result<f32, cpu_temp::MsrTempError>,
+    board: &BoardDescription,
+    details: &str,
+    cpu_temp: &Result<f32, String>,
     gpu_temp: Option<u32>,
     snapshot: &Snapshot,
     once: bool,
@@ -319,29 +299,27 @@ fn render(
     };
 
     let mut text = format!(
-        "fanctl-poc — t+{}s — NCT6687D rev 0x{:02X}, HWM base 0x{:04X}\nCPU package {}   GPU core {}\n\n",
+        "fanctl-poc — t+{}s — {} · {details}\nCPU package {}   GPU core {}\n\n",
         started.elapsed().as_secs(),
-        detected.revision,
-        detected.base_address,
+        board.name,
         cpu_text,
         gpu_text
     );
-    text.push_str("idx  header    label         RPM    PWM %   mode\n");
-    for (index, (header, label)) in CHANNELS.iter().enumerate() {
-        let rpm_text = match snapshot.rpm[index] {
+    text.push_str("idx  header         RPM    PWM %   mode\n");
+    for (index, header) in board.headers.iter().enumerate() {
+        let reading = snapshot.channels[index];
+        let rpm_text = match reading.rpm {
             Some(rpm) => rpm.to_string(),
             None => "-".to_string(),
         };
-        let pwm_text = match snapshot.pwm[index] {
+        let pwm_text = match reading.pwm_out {
             Some(raw) => format!("{:.1}", pwm_percent(raw)),
             None => "-".to_string(),
         };
-        let mode_text = match snapshot.mode_bits {
-            Some(bits) => decode_mode(bits, index).as_str(),
-            None => "-",
-        };
+        let mode_text = control::mode_str(reading.manual);
+        let header = header.name;
         text.push_str(&format!(
-            "{index:<4} {header:<9} {label:<13} {rpm_text:>6}  {pwm_text:>5}  {mode_text}\n"
+            "{index:<4} {header:<12} {rpm_text:>6}  {pwm_text:>5}  {mode_text}\n"
         ));
     }
     if let Some(error) = &snapshot.error {
@@ -355,51 +333,37 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fanctl_hw::nct6687d::FanMode;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
 
-    #[test]
-    fn channel_table_matches_plan() {
-        let expected = [
-            ("CPU_FAN", "Radiator"),
-            ("PUMP_FAN", "Pump"),
-            ("SYS_FAN1", "Back"),
-            ("SYS_FAN2", "Bottom"),
-            ("SYS_FAN3", "(empty)"),
-            ("SYS_FAN4", "Side Middle"),
-            ("SYS_FAN5", "Side"),
-            ("SYS_FAN6", "(empty)"),
-        ];
-        assert_eq!(CHANNELS, expected);
-        // Table indices match the NCT6687D fan/control indices (PLAN.md).
-        for (index, _) in CHANNELS.iter().enumerate() {
-            assert_eq!(decode_mode(1 << index, index), FanMode::Manual);
-        }
+    fn parse_test_args(args: &[String]) -> Result<Action, String> {
+        parse_args(args, &BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product))
     }
+
 
     #[test]
     fn argument_parsing() {
         assert!(matches!(
-            parse_args(&[]),
+            parse_test_args(&[]),
             Ok(Action::Status { once: false })
         ));
         assert!(matches!(
-            parse_args(&["--once".to_string()]),
+            parse_test_args(&["--once".to_string()]),
             Ok(Action::Status { once: true })
         ));
-        assert!(matches!(parse_args(&["--help".to_string()]), Ok(Action::Help)));
-        assert!(matches!(parse_args(&["-h".to_string()]), Ok(Action::Help)));
-        assert!(parse_args(&["bogus".to_string()]).is_err());
-        assert!(parse_args(&["--once".to_string(), "x".to_string()]).is_err());
+        assert!(matches!(parse_test_args(&["--help".to_string()]), Ok(Action::Help)));
+        assert!(matches!(parse_test_args(&["-h".to_string()]), Ok(Action::Help)));
+        assert!(parse_test_args(&["bogus".to_string()]).is_err());
+        assert!(parse_test_args(&["--once".to_string(), "x".to_string()]).is_err());
         // Subcommands parse via control.rs (their own tests cover details).
         assert!(matches!(
-            parse_args(&["set".to_string(), "2".to_string(), "40".to_string()]),
+            parse_test_args(&["set".to_string(), "2".to_string(), "40".to_string()]),
             Ok(Action::Set(_))
         ));
         assert!(matches!(
-            parse_args(&["release".to_string(), "all".to_string()]),
+            parse_test_args(&["release".to_string(), "all".to_string()]),
             Ok(Action::Release(control::ChannelSelection::All))
         ));
-        assert!(parse_args(&["set".to_string(), "9".to_string(), "40".to_string()]).is_err());
-        assert!(parse_args(&["release".to_string(), "9".to_string()]).is_err());
+        assert!(parse_test_args(&["set".to_string(), "9".to_string(), "40".to_string()]).is_err());
+        assert!(parse_test_args(&["release".to_string(), "9".to_string()]).is_err());
     }
 }

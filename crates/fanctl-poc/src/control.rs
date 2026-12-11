@@ -385,69 +385,15 @@ pub fn run_release(
         ChannelSelection::One(index) => vec![index],
     };
 
-    // The whole release is one mutex-held write batch.
-    let mut failures = 0;
-    let mut switched = Vec::new();
-    {
+    let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> {
         let _lock = isa_mutex
             .lock(UPDATE_MUTEX_TIMEOUT_MS)
             .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-        refuse_if_fan_control_running()?;
-        // Recovery can discover manual mode left by a previous version with no record.
-        // Keep every requested header outstanding until its own readback succeeds.
-        for &index in &channels {
-            fanctl_core::ownership::mark_header(index, true).map_err(|e| e.to_string())?;
-        }
-        for &index in &channels {
-            let header = board.headers[index].name;
-            match chip.release_to_auto(index) {
-                Ok(true) => switched.push(index),
-                Ok(false) => {}
-                Err(err) => {
-                    failures += 1;
-                    eprintln!("ERROR: failed to release {header} (idx {index}): {err}");
-                }
-            }
-        }
-    }
-
-    // Before/after report.
-    for &index in &channels {
-        let header = board.headers[index].name;
-        let was_manual = switched.contains(&index);
-        let state = match read_channel_locked(chip, isa_mutex, index) {
-            Ok(state) => state,
-            Err(error) => {
-                failures += 1;
-                eprintln!("{header} (idx {index}): mode unconfirmed: {error}");
-                continue;
-            }
-        };
-        if let Err(error) = fanctl_hw::chip::confirm_auto(state.manual)
-            .and_then(|()| fanctl_core::ownership::mark_header(index, false).map_err(|e| e.to_string())) {
-            failures += 1;
-            eprintln!("{header} (idx {index}): {error}");
-            continue;
-        }
-        let after_mode = match state.manual {
-            Some(false) => "auto",
-            Some(true) => "manual",
-            None => "?",
-        };
-        let before_mode = if was_manual { "manual" } else { after_mode };
-        if was_manual {
-            println!(
-                "{header} (idx {index}): mode {before_mode} → {after_mode} \
-                 (handed back to the BIOS; PWM out {}, RPM {})",
-                state
-                    .pwm_out
-                    .map_or("-".to_string(), |raw| format!("{:.1}%", pwm_percent(raw))),
-                state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
-            );
-        } else {
-            println!("{header} (idx {index}): mode {before_mode} (unchanged)");
-        }
-    }
+        run();
+        Ok(())
+    };
+    let mut ledger = |index: usize, pending: bool| fanctl_core::ownership::mark_header(index, pending).map_err(|e| e.to_string());
+    let failures = release_selected(chip, board, &channels, &mut with_bus, &mut ledger, &refuse_if_fan_control_running)?;
     if failures > 0 {
         return Err(format!(
             "{failures} release operation(s) failed — run `fanctl-poc release all` again \
@@ -455,6 +401,86 @@ pub fn run_release(
         ));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs a closure while holding the ISA bus mutex.
+type WithBus<'a> = dyn FnMut(&mut dyn FnMut()) -> Result<(), String> + 'a;
+
+/// The release batch and report of `run_release`, apart from the bus mutex and the registry.
+/// Every requested header is recorded before its release. A record is cleared only when the
+/// header's release transaction succeeded and a later readback reports automatic mode; a failed
+/// transaction keeps its record even if the mode bit already reads clear.
+fn release_selected(
+    chip: &dyn Chip,
+    board: &BoardDescription,
+    channels: &[usize],
+    with_bus: &mut WithBus<'_>,
+    ledger: &mut dyn FnMut(usize, bool) -> Result<(), String>,
+    refuse: &dyn Fn() -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut failures = 0;
+    let mut released: Vec<(usize, Result<bool, String>)> = Vec::new();
+    let mut batch: Result<(), String> = Ok(());
+    // The whole release is one mutex-held write batch.
+    with_bus(&mut || {
+        batch = (|| {
+            refuse()?;
+            // Recovery can discover manual mode left by a previous version with no record.
+            // Keep every requested header outstanding until its own readback succeeds.
+            for &index in channels {
+                ledger(index, true)?;
+            }
+            for &index in channels {
+                released.push((index, chip.release_to_auto(index)));
+            }
+            Ok(())
+        })();
+    })?;
+    batch?;
+
+    // Before/after report.
+    for (index, release) in released {
+        let header = board.headers[index].name;
+        let was_manual = match release {
+            Ok(was_manual) => was_manual,
+            Err(err) => {
+                failures += 1;
+                eprintln!("ERROR: failed to release {header} (idx {index}): {err}; its recovery record is kept");
+                continue;
+            }
+        };
+        let mut state = Err(String::new());
+        if let Err(error) = with_bus(&mut || state = chip.read_channel(index)) {
+            state = Err(error);
+        }
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                failures += 1;
+                eprintln!("{header} (idx {index}): mode unconfirmed: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = fanctl_hw::chip::confirm_auto(state.manual).and_then(|()| ledger(index, false)) {
+            failures += 1;
+            eprintln!("{header} (idx {index}): {error}");
+            continue;
+        }
+        let after_mode = mode_str(state.manual);
+        if was_manual {
+            println!(
+                "{header} (idx {index}): mode manual → {after_mode} \
+                 (handed back to the BIOS; PWM out {}, RPM {})",
+                state
+                    .pwm_out
+                    .map_or("-".to_string(), |raw| format!("{:.1}%", pwm_percent(raw))),
+                state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
+            );
+        } else {
+            println!("{header} (idx {index}): mode {after_mode} (unchanged)");
+        }
+    }
+    Ok(failures)
 }
 
 // ---------------------------------------------------------------------------
@@ -629,6 +655,60 @@ mod tests {
         assert!(parse_release_args(&["-1".to_string()]).is_err());
         assert!(parse_release_args(&["bogus".to_string()]).is_err());
         assert!(parse_release_args(&["all".to_string(), "2".to_string()]).is_err());
+    }
+
+    /// A chip whose release of `failing` clears the mode bit and then fails its PWM handshake.
+    struct HalfRelease {
+        manual: std::cell::Cell<u8>,
+        failing: usize,
+    }
+
+    impl Chip for HalfRelease {
+        fn detect(_: &fanctl_hw::pawnio::PawnDll) -> Result<Box<dyn Chip + '_>, fanctl_hw::superio::DetectError> {
+            unreachable!()
+        }
+        fn name(&self) -> &'static str { "test" }
+        fn channel_count(&self) -> usize { 8 }
+        fn read_snapshot(&self) -> fanctl_hw::chip::Snapshot { unreachable!() }
+        fn read_channel(&self, channel: usize) -> Result<ChannelReading, String> {
+            Ok(ChannelReading { rpm: Some(900), pwm_out: Some(80), manual: Some(self.manual.get() & (1 << channel) != 0) })
+        }
+        fn save(&self, _: usize) -> Result<SavedChannel, String> { unreachable!() }
+        fn write(&self, _: usize, _: u8) -> Result<(), String> { unreachable!() }
+        fn restore(&self, _: usize, _: &dyn std::any::Any) -> Result<(), String> { unreachable!() }
+        fn release_to_auto(&self, channel: usize) -> Result<bool, String> {
+            let was = self.manual.get() & (1 << channel) != 0;
+            self.manual.set(self.manual.get() & !(1 << channel));
+            if channel == self.failing { Err("PWM command write failed after START".into()) } else { Ok(was) }
+        }
+    }
+
+    #[test]
+    fn a_failed_release_transaction_keeps_its_record_even_when_the_mode_reads_automatic() {
+        let chip = HalfRelease { manual: std::cell::Cell::new(0b0000_0110), failing: 1 };
+        let mut records = 0b0000_0110u32;
+        let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> { run(); Ok(()) };
+        let mut ledger = |index: usize, pending: bool| -> Result<(), String> {
+            if pending { records |= 1 << index } else { records &= !(1 << index) }
+            Ok(())
+        };
+        let failures = release_selected(&chip, TEST_BOARD, &[1, 2], &mut with_bus, &mut ledger, &|| Ok(())).unwrap();
+        assert_eq!(failures, 1);
+        // Header 1 reads automatic, but its transaction failed: the record stays. Header 2 clears.
+        assert_eq!(chip.manual.get(), 0);
+        assert_eq!(records, 0b0000_0010);
+    }
+
+    #[test]
+    fn fan_control_refusal_happens_under_the_bus_before_any_record_or_write() {
+        let chip = HalfRelease { manual: std::cell::Cell::new(0b10), failing: 9 };
+        let mut held = false;
+        let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> { held = true; run(); Ok(()) };
+        let mut ledger = |_: usize, _: bool| -> Result<(), String> { panic!("no record change") };
+        let refused = release_selected(&chip, TEST_BOARD, &[1], &mut with_bus, &mut ledger, &|| Err("Fan Control".into()));
+        assert_eq!(refused, Err("Fan Control".into()));
+        assert!(held);
+        assert_eq!(chip.manual.get(), 0b10);
     }
 
     #[test]

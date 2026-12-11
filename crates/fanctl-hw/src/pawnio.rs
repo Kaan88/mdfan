@@ -291,3 +291,82 @@ pub(crate) fn count_idle_calls(read: impl FnOnce(PawnModule<'_>)) -> usize {
     read(PawnModule { dll: &dll, handle: (&raw mut count).cast() });
     count
 }
+
+/// An in-memory EC behind the page/index/data ports at `base + 4..=6`, for driver tests.
+#[cfg(test)]
+pub(crate) struct FakeEc {
+    pub memory: Vec<u8>,
+    /// Completed EC-space writes, `(address, value)`, in order.
+    pub writes: Vec<(u16, u8)>,
+    /// A data-port write to this EC address fails.
+    pub fail_write_to: Option<u16>,
+    base: u16,
+    page: u8,
+    index: u8,
+}
+
+#[cfg(test)]
+impl FakeEc {
+    pub fn new(base: u16) -> Self {
+        FakeEc { memory: vec![0; 0x10000], writes: Vec::new(), fail_write_to: None, base, page: 0xFF, index: 0 }
+    }
+
+    fn address(&self) -> u16 {
+        (u16::from(self.page) << 8) | u16::from(self.index)
+    }
+
+    fn port(&mut self, name: &CStr, input: &[u64]) -> Result<u64, ()> {
+        let port = input[0] as u16;
+        if name == c"ioctl_pio_inb" {
+            return Ok(if port == self.base + 6 { u64::from(self.memory[usize::from(self.address())]) } else { 0xFF });
+        }
+        let value = input[1] as u8;
+        match port.wrapping_sub(self.base) {
+            4 => self.page = value,
+            5 => self.index = value,
+            6 => {
+                if self.fail_write_to == Some(self.address()) {
+                    return Err(());
+                }
+                let address = self.address();
+                self.memory[usize::from(address)] = value;
+                self.writes.push((address, value));
+            }
+            _ => {}
+        }
+        Ok(0)
+    }
+}
+
+/// Run a driver against [`FakeEc`] through the real module wrapper.
+#[cfg(test)]
+pub(crate) fn with_fake_ec(ec: &mut FakeEc, run: impl FnOnce(PawnModule<'_>)) {
+    unsafe extern "system" fn execute(
+        handle: HANDLE, name: *const c_char, input: *const u64, input_len: usize, output: *mut u64,
+        len: usize, returned: *mut usize,
+    ) -> HRESULT {
+        // SAFETY: the fake handle points to the FakeEc below; the wrapper passes valid slices.
+        unsafe {
+            let ec = &mut *handle.cast::<FakeEc>();
+            let input = std::slice::from_raw_parts(input, input_len);
+            match ec.port(CStr::from_ptr(name), input) {
+                Ok(value) => {
+                    *returned = len;
+                    if len == 1 {
+                        *output = value;
+                    }
+                    0
+                }
+                Err(()) => -1,
+            }
+        }
+    }
+    unsafe extern "system" fn open(_: *mut HANDLE) -> HRESULT { -1 }
+    unsafe extern "system" fn load(_: HANDLE, _: *const u8, _: usize) -> HRESULT { -1 }
+    unsafe extern "system" fn close(_: HANDLE) -> HRESULT { 0 }
+    let dll = PawnDll {
+        open, load, execute, close,
+        _library: libloading::os::windows::Library::this().unwrap().into(),
+    };
+    run(PawnModule { dll: &dll, handle: (ec as *mut FakeEc).cast() });
+}

@@ -83,6 +83,14 @@ pub fn confirm_auto(manual: Option<bool>) -> Result<(), String> {
     }
 }
 
+/// Hand back a header whose saved state is lost and confirm it. `Ok` only when the release
+/// transaction completed and a following read reports automatic mode; a mode bit that reads
+/// clear after a failed transaction does not prove the firmware request finished.
+pub fn release_confirmed(chip: &dyn Chip, channel: usize) -> Result<bool, String> {
+    let was_manual = chip.release_to_auto(channel)?;
+    chip.confirm_auto(channel)?;
+    Ok(was_manual)
+}
 
 pub fn pwm_percent(raw: u8) -> f64 {
     f64::from(raw) * 100.0 / 255.0

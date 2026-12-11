@@ -370,11 +370,9 @@ impl<'a> Registers<'a> {
         let current_pwm_command =
             self.ec_read_byte(FAN_PWM_COMMAND_FIRST + index as u16)?; // current value
         self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_clear(mode, index))?; // :1367
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_START)?; // :1368
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :1369
-        self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, current_pwm_command)?; // :1370
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_COMPLETE)?; // :1371
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :1372
+        // START, the command and COMPLETE (:1368-1372) through the shared helper: a failed
+        // command write still completes the request, and the error reaches the caller.
+        self.request_pwm(|| Ok(self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, current_pwm_command)?))?;
         Ok(true)
     }
 }
@@ -681,6 +679,44 @@ mod register_tests {
         assert_eq!(EC_SPACE_INDEX_REGISTER_OFFSET, 5);
         assert_eq!(EC_SPACE_DATA_REGISTER_OFFSET, 6);
         assert_eq!(EC_SPACE_PAGE_SELECT, 0xFF);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::pawnio::{FakeEc, with_fake_ec};
+
+    const BASE: u16 = 0xA20;
+
+    fn release(ec: &mut FakeEc, index: usize) -> Result<bool, String> {
+        let mut result = None;
+        with_fake_ec(ec, |module| {
+            let registers = Registers::new(LpcPort::attach(&module, 0x4e, 0x4f), BASE);
+            result = Some(registers.release_to_auto(index).map_err(|e| e.to_string()));
+        });
+        result.unwrap()
+    }
+
+    #[test]
+    fn recovery_release_keeps_the_register_order_and_completes_after_a_failed_command() {
+        let mut ec = FakeEc::new(BASE);
+        ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)] = 0b0000_0110;
+        ec.memory[usize::from(FAN_PWM_COMMAND_FIRST) + 2] = 77;
+        assert_eq!(release(&mut ec, 2), Ok(true));
+        assert_eq!(ec.writes, [(2560, 0b0000_0010), (2561, 128), (2602, 77), (2561, 64)]);
+
+        let mut ec = FakeEc::new(BASE);
+        ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)] = 0b0000_0100;
+        ec.memory[usize::from(FAN_PWM_COMMAND_FIRST) + 2] = 77;
+        ec.fail_write_to = Some(2602);
+        assert!(release(&mut ec, 2).is_err());
+        // The mode bit already reads automatic, but the request was still completed.
+        assert_eq!(ec.writes, [(2560, 0), (2561, 128), (2561, 64)]);
+
+        let mut ec = FakeEc::new(BASE);
+        assert_eq!(release(&mut ec, 2), Ok(false));
+        assert!(ec.writes.is_empty());
     }
 }
 

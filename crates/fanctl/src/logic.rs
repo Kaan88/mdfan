@@ -650,17 +650,21 @@ pub fn fan_rows(
             let channel = channel_of(config, i);
             let profile = channel.and_then(|c| c.profile.as_deref());
             let live = || status.map(|s| &s.channels[i]);
-            let taken = driven && live().is_some_and(|c| c.controlled == 1);
+            let taken = driven && live().is_some_and(|c| c.controlled == 1 && c.applied_duty.is_finite());
             let lost = profile
                 .and_then(|p| config.profiles.iter().position(|x| x.name == p))
                 .is_some_and(|k| profile_lost(config, k, missing).is_some());
             let temp = profile
                 .and_then(|p| config.profiles.iter().find(|x| x.name == p))
                 .map_or(f32::NAN, |x| status.map_or(f32::NAN, |s| sensor_value(s, &x.sensor)));
-            let (chip, tone) = fan_chip(profile, taken, taken && lost, temp);
+            let (chip, tone) = if !taken && reading && live().is_some_and(|c| c.manual != 0) {
+                (if live().unwrap().manual == 1 { "Manual" } else { "Unconfirmed" }.into(), RowTone::Warn)
+            } else if !reading && profile.is_none() {
+                ("Unconfirmed".into(), RowTone::Outline)
+            } else { fan_chip(profile, taken, taken && lost, temp) };
             let duty = if taken {
                 live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)
-            } else if reading {
+            } else if reading && live().is_some_and(|c| c.manual == 0) {
                 // The BIOS's own PWM register, while an engine that reads the hardware is up.
                 live().map(|c| Duty::Bios(f32::from(c.pwm_raw) * 100.0 / 255.0)).unwrap_or(Duty::None)
             } else {
@@ -769,7 +773,7 @@ pub struct Live<'a> {
 pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
     let config = live.config;
     let stopped = stopped_message(live.status);
-    let default_off = "Fans are on the motherboard's automatic control.";
+    let default_off = "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.";
     let off = |severity, title: String, message: String| Banner {
         severity,
         title,
@@ -818,6 +822,10 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
             // height; the window disables it from `Live::resuming`.
             action: Some(Action { what: BannerAction::Resume, label: "Resume".into() }),
         },
+        EngineView::Running if live.status.is_some_and(|block| !block.message().is_empty()) => Banner {
+            severity: Severity::Error, title: "Engine reported a problem".into(),
+            message: live.status.unwrap().message().into(), action: None,
+        },
         _ if !missing.is_empty() => return Some(lost_banner(config, missing, live.watch, live.now_ms)),
         EngineView::ConfigError(message) => Banner {
             severity: Severity::Error,
@@ -841,7 +849,6 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
 /// The banner for a hardware reading that stopped reporting.
 fn lost_banner(config: &Config, missing: &[BuiltIn], watch: &[Watch; 2], now_ms: u64) -> Banner {
     let names = join_names(&missing.iter().map(|b| b.label()).collect::<Vec<_>>());
-    let it = if missing.len() == 1 { "it" } else { "them" };
     let ago = missing.iter().filter_map(|b| watch[b.at()].ago_ms(now_ms)).min();
     let title = match ago {
         Some(ms) => format!("{names} stopped reporting {} ago", ago_text(ms)),
@@ -857,10 +864,7 @@ fn lost_banner(config: &Config, missing: &[BuiltIn], watch: &[Watch; 2], now_ms:
     Banner {
         severity: Severity::Warning,
         title,
-        message: format!(
-            "Sensors that read {it} count {it} as 100 \u{b0}C \u{2014} a mix at once, an average once its window has \
-             run out \u{2014} so the fans they drive run at full speed until {it} is back."
-        ),
+        message: "Affected profiles hold the last reading for up to 3 seconds, then request full duty. See the applied duty and RPM below.".into(),
         action,
     }
 }
@@ -887,7 +891,10 @@ pub struct Overview {
 /// names no longer shown are let go.
 pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
     let (config, status, view) = (live.config, live.status, live.view);
-    let missing = missing_builtins(view, status);
+    let mut missing = missing_builtins(view, status);
+    let used = profiles_in_use(config);
+    missing.retain(|source| used.iter().any(|&k| profile_lost(config, k, &[*source]).is_some())
+        && live.watch[source.at()].ago_ms(live.now_ms).is_none_or(|age| age > 3000));
     let alive = view.alive();
     let controlling = view.controlling();
     let no_reading = match view {
@@ -952,10 +959,16 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         .collect();
     hist.retain(&keys);
     let rows = fan_rows(config, status, view, &missing, live.headers);
+    let banner = stall_banner(live, &rows).or_else(|| banner(live, &missing));
+    let fault = matches!(view, EngineView::Running) && banner.as_ref().is_some_and(|b| b.severity == Severity::Error);
     Overview {
-        badge: badge(view, &missing),
-        banner: stall_banner(live, &rows).or_else(|| banner(live, &missing)),
-        summary: if rows.is_empty() { String::new() } else { fan_summary(&rows) },
+        badge: if fault { Some(Badge { label: "Check engine".into(), tone: StatusTone::Error }) } else { badge(view, &missing) },
+        banner,
+        summary: if rows.is_empty() { String::new() } else if !view.reading() {
+            "Header ownership unconfirmed".into()
+        } else if rows.iter().any(|r| r.chip == "Manual" || r.chip == "Unconfirmed") {
+            "Check header ownership".into()
+        } else { fan_summary(&rows) },
         poll: if alive { poll_text(config.poll_interval_ms) } else { String::new() },
         pause: view.can_pause(),
         pausing: live.pausing && view.can_pause(),

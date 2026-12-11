@@ -469,8 +469,9 @@ impl<B: Board> Daemon<B> {
         }
         if self.mode == Mode::Controlling {
             let identifying = self.identify.as_ref().map(|run| run.channel);
+            let prior = self.last_raw;
             self.write_fans(now, description.headers, snapshot.as_ref());
-            self.check_stalls(now, description.headers, snapshot.as_ref(), identifying);
+            self.check_stalls(now, description.headers, snapshot.as_ref(), identifying, &prior);
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
@@ -532,7 +533,7 @@ impl<B: Board> Daemon<B> {
         }
     }
 
-    fn check_stalls(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>, identifying: Option<usize>) {
+    fn check_stalls(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>, identifying: Option<usize>, prior: &[Option<u8>; CHANNEL_COUNT]) {
         for (channel, header) in headers.iter().enumerate() {
             let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
             let watch = &mut self.stalls[channel];
@@ -540,8 +541,9 @@ impl<B: Board> Daemon<B> {
                 *watch = StallWatch::default();
                 continue;
             }
-            let rpm = snapshot.and_then(|s| s.channels[channel].rpm);
-            let Some(duty) = self.last_raw[channel] else {
+            let rpm = snapshot.map(|s| &s.channels[channel])
+                .filter(|reading| reading.manual == Some(true)).and_then(|reading| reading.rpm);
+            let Some(duty) = prior[channel].zip(self.last_raw[channel]).map(|(before, after)| before.min(after)) else {
                 watch.since = None;
                 continue;
             };
@@ -664,11 +666,11 @@ impl<B: Board> Daemon<B> {
         block.tick = self.ticks;
         block.unix_ms = unix_ms;
         block.config_mtime = self.config_mtime;
-        let recent_error = self
+        let recent_error = self.failing.iter().find_map(Option::as_deref).or_else(|| self
             .last_error
             .as_ref()
             .filter(|(_, at)| now.duration_since(*at) < ERROR_SHOWN_FOR)
-            .map(|(text, _)| text.as_str());
+            .map(|(text, _)| text.as_str()));
         let description = self.description;
         let (state, message): (EngineState, String) = match self.mode {
             Mode::Unsupported => return,
@@ -701,6 +703,7 @@ impl<B: Board> Daemon<B> {
         for (channel, status) in block.channels.iter_mut().enumerate() {
             status.stalled = u8::from(controlling && self.stalls[channel].stalled);
             status.rpm_valid = 0;
+            status.manual = 2; // mode unavailable in the current snapshot
             if let Some(snapshot) = snapshot {
                 let reading = snapshot.channels[channel];
                 status.rpm = reading.rpm.unwrap_or(0);
@@ -712,10 +715,8 @@ impl<B: Board> Daemon<B> {
                     status.manual = u8::from(manual);
                 }
             }
-            if !controlling {
-                // Computed, but not on the fan: the BIOS has it.
-                status.applied_duty = f32::NAN;
-            }
+            status.applied_duty = self.last_raw[channel].filter(|_| controlling)
+                .map_or(f32::NAN, |raw| (f32::from(raw) * 100.0 / 255.0).round());
             status.identify = self.identify.as_ref().filter(|run| run.channel == channel && run.spinning).map_or(0, |run| {
                 let left = run.deadline.saturating_duration_since(now).as_secs_f32().ceil();
                 left.clamp(0.0, f32::from(IDENTIFY_SECONDS)) as u8
@@ -968,6 +969,22 @@ mod tests {
         run.board().stopped = 1 << 1;
         run.ticks(11);
         assert!(run.daemon.take_stall_alerts()[1].is_some());
+    }
+
+    #[test]
+    fn a_prewrite_rpm_at_low_duty_does_not_start_the_stall_clock() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.board().stopped = 1;
+        let mut before = run.daemon.last_raw;
+        before[0] = Some(percent_to_raw(20));
+        let now = run.now() + Duration::from_secs(60);
+        let snap = run.board().snapshot();
+        run.daemon.check_stalls(now, TEST_BOARD.headers, snap.as_ref(), None, &before);
+        assert!(run.daemon.stalls[0].since.is_none());
+        before[0] = Some(255);
+        run.daemon.check_stalls(now, TEST_BOARD.headers, snap.as_ref(), None, &before);
+        assert_eq!(run.daemon.stalls[0].since, Some(now));
     }
 
     #[test]
@@ -1306,6 +1323,7 @@ mod tests {
         let mut run = Run::new(Fake { fail_writes: true, ..warm() });
         let status = run.tick();
         assert!(status.message().contains("failed"));
+        assert!(status.channels[0].applied_duty.is_nan(), "failed commands are not reported as applied");
         assert_eq!(run.board().manual, 0, "rollback must finish in the failing tick");
         assert!(!run.daemon.is_taken(0));
         run.board().fail_writes = false;

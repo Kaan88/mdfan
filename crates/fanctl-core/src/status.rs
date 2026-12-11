@@ -64,7 +64,7 @@ pub struct ChannelStatus {
     pub rpm: u16,
     /// PWM output register, 0..=255.
     pub pwm_raw: u8,
-    /// 1 = software (manual) control, 0 = BIOS auto.
+    /// Sampled mode: 1 = manual, 0 = BIOS auto, 2 = no current reading.
     pub manual: u8,
     /// 1 when the config assigns a profile to this channel.
     pub controlled: u8,

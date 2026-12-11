@@ -278,7 +278,7 @@ fn a_dead_engine_is_offered_a_start() {
     let bar = banner(&live(&config, None, &EngineView::Off, &NO_WATCH), &[]).unwrap();
     assert_eq!(bar.severity, Severity::Warning);
     assert_eq!(bar.title, "The engine is not running");
-    assert_eq!(bar.message, "Fans are on the motherboard's automatic control.");
+    assert_eq!(bar.message, "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.");
     let action = bar.action.unwrap();
     assert_eq!(action.label, "Start the engine");
     assert_eq!(action.what, BannerAction::StartEngine);
@@ -489,8 +489,7 @@ fn the_lost_sensor_banner_names_it_says_when_and_offers_the_first_profile_it_dri
     assert_eq!(bar.title, "GPU core stopped reporting 42 s ago");
     assert_eq!(
         bar.message,
-        "Sensors that read it count it as 100 \u{b0}C \u{2014} a mix at once, an average once its window has run out \
-         \u{2014} so the fans they drive run at full speed until it is back."
+        "Affected profiles hold the last reading for up to 3 seconds, then request full duty. See the applied duty and RPM below."
     );
     let action = bar.action.unwrap();
     assert_eq!(action.label, "Show the Case profile");
@@ -504,7 +503,7 @@ fn the_lost_sensor_banner_names_it_says_when_and_offers_the_first_profile_it_dri
     let watch = watching(Some((57.7, NOW - 10_000)), Some((70.3, NOW - 42_000)));
     let bar = banner(&live(&config, Some(&block), &view, &watch), &[BuiltIn::Cpu, BuiltIn::Gpu]).unwrap();
     assert_eq!(bar.title, "CPU package and GPU core stopped reporting 10 s ago");
-    assert!(bar.message.starts_with("Sensors that read them count them as 100 \u{b0}C"));
+    assert!(bar.message.contains("request full duty"));
 }
 
 #[test]
@@ -519,6 +518,20 @@ fn a_lost_sensor_outranks_a_refused_config() {
 }
 
 // ---- the overview model -----------------------------------------------------------------------
+
+#[test]
+fn unused_gpu_is_quiet_and_running_errors_override_the_healthy_badge() {
+    let config = Config::generic();
+    let mut block = example_block(NOW);
+    block.gpu_core = f32::NAN;
+    let mut hist = Histories::new();
+    let model = overview(&live(&config, Some(&block), &EngineView::Running, &NO_WATCH), &mut hist);
+    assert!(model.banner.is_none());
+    block.set_message("writing CPU failed");
+    let model = overview(&live(&config, Some(&block), &EngineView::Running, &NO_WATCH), &mut hist);
+    assert_eq!(model.banner.unwrap().message, "writing CPU failed");
+    assert_eq!(model.badge.unwrap().tone, StatusTone::Error);
+}
 
 #[test]
 fn the_tiles_come_from_the_status_block_and_get_a_history_each() {
@@ -582,7 +595,7 @@ fn without_an_engine_nothing_is_lost_and_nothing_drives() {
     assert!(model.tiles.iter().all(|t| t.value.is_none() && t.lost.is_none() && t.failsafe.is_none()));
     assert_eq!(model.tiles[0].hint, "waiting for the engine");
     assert_eq!(model.tiles[2].kind, "Time average \u{b7} 20 s");
-    assert_eq!(model.summary, "all 8 on BIOS control");
+    assert_eq!(model.summary, "Header ownership unconfirmed");
     assert_eq!(model.poll, "");
     assert!(!model.pause);
     assert!(model.badge.is_none());
@@ -685,6 +698,7 @@ fn with_no_engine_the_rows_say_their_profile_is_off() {
 fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     let config = Config::example();
     let mut block = example_block(NOW);
+    for channel in &mut block.channels { channel.manual = 0; }
     block.state = EngineState::Paused as u32;
     block.set_message("Paused: every fan is on BIOS control until you resume");
     let view = EngineView::Paused(block.message().to_string());

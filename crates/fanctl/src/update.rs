@@ -163,21 +163,7 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
     ensure_setup_idle()?;
     // A system process owns the wait so Setup can replace this helper. Only fixed program
     // text reaches the interpreter. The two paths are native data in the child's environment.
-    let script = r#"$ErrorActionPreference='Stop'
-$PSModuleAutoLoadingPreference='None'
-$path=$env:MDFAN_VERIFIED_SETUP
-$dir=[IO.Path]::GetDirectoryName($path)
-try {
-    $info=[Diagnostics.ProcessStartInfo]::new($path,$env:MDFAN_SETUP_ARGS)
-    $info.WorkingDirectory=$dir
-    $info.UseShellExecute=$false
-    $process=[Diagnostics.Process]::Start($info)
-    [Console]::WriteLine('started')
-    $process.WaitForExit()
-} finally {
-    [IO.File]::Delete($path)
-    [IO.Directory]::Delete($dir)
-}"#;
+    let script = include_str!("../../../installer/run-staged-update.ps1");
     let mut waiter = powershell()?.arg(script).env("MDFAN_VERIFIED_SETUP", &path)
         .env("MDFAN_SETUP_ARGS", SETUP_ARGS).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -327,6 +313,30 @@ windows-x86_64.size: 3\n";
         assert_eq!(verb, wide("runas"));
         assert_eq!(args, wide("--install-update 1.2.3"));
         assert_eq!(SETUP_ARGS, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE");
+    }
+
+    #[test]
+    fn staged_update_cleanup_waits_and_removes_only_its_own_directory() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let sibling = root.path().join("keep");
+        fs::write(&sibling, "keep").unwrap();
+        let system = powershell().unwrap().get_current_dir().unwrap().to_owned();
+        for valid in [true, false] {
+            let dir = root.path().join("stage");
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("fixture.exe");
+            if valid {
+                // A harmless zero-exit child exercises the wait and cleanup without running setup.
+                fs::copy(system.join("cmd.exe"), &path).unwrap();
+            } else {
+                fs::write(&path, b"invalid executable").unwrap();
+            }
+            let result = powershell().unwrap().arg(include_str!("../../../installer/run-staged-update.ps1"))
+                .env("MDFAN_VERIFIED_SETUP", &path).env("MDFAN_SETUP_ARGS", "/d /c exit 0").output().unwrap();
+            assert_eq!(result.status.success(), valid);
+            assert!(!dir.exists());
+            assert!(sibling.exists());
+        }
     }
 
     #[test]

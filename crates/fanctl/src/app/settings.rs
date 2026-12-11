@@ -491,3 +491,24 @@ impl FanApp {
         };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::DemoStatus;
+    use fanctl_core::config::Config;
+
+    #[test]
+    fn a_pending_draft_disables_update_handoff_until_reverted() {
+        let config = Config::example();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.settings.demo = false;
+        app.settings.managed = false;
+        assert!(app.settings_enabled(T::InstallUpdate));
+        app.edit.poll_interval_ms = 3500;
+        app.after_edit();
+        assert!(!app.settings_enabled(T::InstallUpdate));
+        app.do_revert();
+        assert!(app.settings_enabled(T::InstallUpdate));
+    }
+}

@@ -23,7 +23,7 @@ Each table requires `name` and `kind`. Enter the fields for the chosen kind.
 | `exponential_moving_avg` | `source`, `time_window_seconds` | Same inputs, with exponential weighting |
 | `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg` or `sum` |
 
-A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. Files are limited to 1 MiB, 128 sensors, 128 profiles, 128 inputs per mix and 512 points per curve. Selectors are limited to 256 bytes. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
+A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. Files are limited to 1 MiB, 128 sensors, 128 profiles, 128 inputs per mix and 512 points per curve. Selectors are limited to 256 bytes. Validation stops checking a sensor or profile once its name or its input or point list exceeds the limit, quotes at most 31 bytes of a name in a message, and reports at most 32 problems and 4 KiB of text, followed by a count of the rest. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
 
 ## Profiles and functions
 

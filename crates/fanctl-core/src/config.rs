@@ -267,7 +267,7 @@ impl Config {
     }
 
     pub fn validate_for_board(&self, board: Option<&BoardDescription>) -> Result<(), Vec<String>> {
-        let mut errors = Vec::new();
+        let mut errors = Diagnostics::default();
         if self.sensors.len() > 128 || self.profiles.len() > 128 || self.channels.len() > CHANNEL_COUNT {
             return Err(vec!["Configuration exceeds 128 sensors, 128 profiles or 16 channels".into()]);
         }
@@ -279,13 +279,18 @@ impl Config {
 
         let mut known: HashSet<&str> = BUILTIN_SOURCES.into_iter().collect();
         for sensor in &self.sensors {
-            check_name(&mut errors, "sensor", &sensor.name);
+            // An oversized name or input list ends this sensor's checks: its diagnostics would
+            // otherwise repeat a long name once per input.
+            if !check_name(&mut errors, "sensor", &sensor.name) {
+                continue;
+            }
             if known.contains(sensor.name.as_str()) {
                 errors.push(format!("sensor name \"{}\" is used twice or is a built-in source", sensor.name));
             }
             let sources = sensor.kind.sources();
             if sources.len() > 128 {
                 errors.push(format!("sensor \"{}\": at most 128 inputs are supported", sensor.name));
+                continue;
             }
             if sources.is_empty() {
                 errors.push(format!("sensor \"{}\" has no sources", sensor.name));
@@ -293,8 +298,8 @@ impl Config {
             for source in sources {
                 if !known.contains(source) {
                     errors.push(format!(
-                        "sensor \"{}\" reads \"{source}\", which is not a built-in source or a sensor listed before it",
-                        sensor.name
+                        "sensor \"{}\" reads \"{}\", which is not a built-in source or a sensor listed before it",
+                        sensor.name, shown(source)
                     ));
                 }
             }
@@ -312,15 +317,18 @@ impl Config {
 
         let mut profiles: HashMap<&str, &Profile> = HashMap::new();
         for profile in &self.profiles {
-            check_name(&mut errors, "profile", &profile.name);
+            if !check_name(&mut errors, "profile", &profile.name) {
+                continue;
+            }
             if profiles.insert(profile.name.as_str(), profile).is_some() {
                 errors.push(format!("profile name \"{}\" is used twice", profile.name));
             }
             if !known.contains(profile.sensor.as_str()) {
-                errors.push(format!("profile \"{}\" reads unknown sensor \"{}\"", profile.name, profile.sensor));
+                errors.push(format!("profile \"{}\" reads unknown sensor \"{}\"", profile.name, shown(&profile.sensor)));
             }
             if profile.speed_profile.len() > 512 {
                 errors.push(format!("profile \"{}\": at most 512 curve points are supported", profile.name));
+                continue;
             }
             if profile.speed_profile.is_empty() {
                 errors.push(format!("profile \"{}\" has no points", profile.name));
@@ -380,23 +388,24 @@ impl Config {
         let mut seen = [false; CHANNEL_COUNT];
         for channel in &self.channels {
             check_name(&mut errors, "channel", &channel.name);
+            let name = shown(&channel.name);
             let index = usize::from(channel.index);
             if index >= CHANNEL_COUNT {
-                errors.push(format!("channel \"{}\": index {} is outside 0..={}", channel.name, channel.index, CHANNEL_COUNT - 1));
+                errors.push(format!("channel \"{}\": index {} is outside 0..={}", name, channel.index, CHANNEL_COUNT - 1));
                 continue;
             }
             if board.is_some_and(|b| index >= b.headers.len()) {
-                errors.push(format!("channel \"{}\": this board has no header at index {index}", channel.name));
+                errors.push(format!("channel \"{}\": this board has no header at index {index}", name));
             }
             if std::mem::replace(&mut seen[index], true) {
                 errors.push(format!("channel index {} is listed twice", channel.index));
             }
             if channel.min_duty > 100 {
-                errors.push(format!("channel \"{}\": min_duty {} is above 100", channel.name, channel.min_duty));
+                errors.push(format!("channel \"{}\": min_duty {} is above 100", name, channel.min_duty));
             }
             if let Some(profile) = &channel.profile {
                 if !profiles.contains_key(profile.as_str()) {
-                    errors.push(format!("channel \"{}\" uses unknown profile \"{profile}\"", channel.name));
+                    errors.push(format!("channel \"{}\" uses unknown profile \"{}\"", name, shown(profile)));
                 }
                 let floor = board.and_then(|board| board.headers.get(index)).map_or(0, |header| header.min_duty());
                 if channel.min_duty < floor {
@@ -405,7 +414,7 @@ impl Config {
             }
         }
 
-        if errors.is_empty() { Ok(()) } else { Err(errors) }
+        errors.finish()
     }
 
     /// A fuller example for the demo, the screenshots and the tests; not a default. It shows
@@ -518,15 +527,117 @@ impl Config {
     }
 }
 
-fn check_name(errors: &mut Vec<String>, what: &str, name: &str) {
-    if name.trim().is_empty() || name.len() > MAX_NAME_LEN {
-        errors.push(format!("{what} name \"{name}\" must be 1..={MAX_NAME_LEN} bytes"));
+/// At most this many validation messages are kept; the rest are counted.
+pub const MAX_DIAGNOSTICS: usize = 32;
+/// And at most this many bytes of messages in total.
+pub const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+
+/// Validation messages with bounded count and size: a configuration within the file size
+/// limit cannot turn into an unbounded error text inside the engine process.
+#[derive(Default)]
+struct Diagnostics {
+    list: Vec<String>,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl Diagnostics {
+    fn push(&mut self, message: String) {
+        if self.list.len() < MAX_DIAGNOSTICS && self.bytes + message.len() <= MAX_DIAGNOSTIC_BYTES {
+            self.bytes += message.len();
+            self.list.push(message);
+        } else {
+            self.dropped += 1;
+        }
     }
+
+    fn finish(mut self) -> Result<(), Vec<String>> {
+        if self.dropped > 0 {
+            self.list.push(format!("... and {} more problems", self.dropped));
+        }
+        if self.list.is_empty() { Ok(()) } else { Err(self.list) }
+    }
+}
+
+/// A user-supplied name as quoted in a message: cut to a little over the name limit.
+fn shown(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= MAX_NAME_LEN {
+        return name.into();
+    }
+    format!("{}...", &name[..name.floor_char_boundary(MAX_NAME_LEN)]).into()
+}
+
+/// Whether the name is usable; a problem is recorded otherwise.
+fn check_name(errors: &mut Diagnostics, what: &str, name: &str) -> bool {
+    let valid = !name.trim().is_empty() && name.len() <= MAX_NAME_LEN;
+    if !valid {
+        errors.push(format!("{what} name \"{}\" must be 1..={MAX_NAME_LEN} bytes", shown(name)));
+    }
+    valid
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_names_and_collections_give_bounded_diagnostics() {
+        let long = "x".repeat(200_000);
+        let mut config = Config::example();
+        let mix = |sources: Vec<String>| SensorKind::Mix { mix_function: MixFunction::Max, sources };
+        // A long name with many invalid inputs, and a valid name with too many long inputs.
+        config.sensors.push(CustomSensor { name: long.clone(), kind: mix(vec![long.clone(); 100]) });
+        config.sensors.push(CustomSensor { name: "Wide".into(), kind: mix(vec![long.clone(); 129]) });
+        let mut profile = config.profiles[0].clone();
+        profile.name = long.clone();
+        profile.speed_profile = (0..600).map(|i| (f32::from(i as u16) + 1000.0, 200)).collect();
+        config.profiles.push(profile);
+        let mut profile = config.profiles[0].clone();
+        profile.name = "Dense".into();
+        profile.speed_profile = (0..513).map(|i| (f32::from(i as u16) + 1000.0, 200)).collect();
+        config.profiles.push(profile);
+        config.channels[0].profile = Some(long.clone());
+        let errors = config.validate().unwrap_err();
+        assert!(errors.len() <= MAX_DIAGNOSTICS + 1);
+        assert!(errors.iter().map(String::len).sum::<usize>() <= MAX_DIAGNOSTIC_BYTES + 64);
+        assert!(errors.iter().all(|error| error.len() < 200), "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("sensor name \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\" must be")));
+        assert!(errors.iter().any(|e| e == "sensor \"Wide\": at most 128 inputs are supported"));
+        assert!(errors.iter().any(|e| e == "profile \"Dense\": at most 512 curve points are supported"));
+        // No per-input or per-point diagnostics for an entry already refused by its size.
+        assert!(!errors.iter().any(|e| e.starts_with("sensor \"Wide\" reads")));
+        assert!(!errors.iter().any(|e| e.starts_with("profile \"Dense\": temperature")));
+
+        let many = Config { channels: vec![], ..Config::example() };
+        let mut many = many;
+        for i in 0..100 {
+            let mut profile = many.profiles[0].clone();
+            profile.name = format!("P{i}");
+            profile.sensor = "missing".into();
+            many.profiles.push(profile);
+        }
+        let errors = many.validate().unwrap_err();
+        assert_eq!(errors.len(), MAX_DIAGNOSTICS + 1);
+        assert_eq!(errors.last().unwrap(), "... and 68 more problems");
+    }
+
+    #[test]
+    fn names_and_collections_at_their_limits_still_validate() {
+        let mut config = Config::example();
+        let name = "n".repeat(MAX_NAME_LEN);
+        config.sensors.push(CustomSensor {
+            name: name.clone(),
+            kind: SensorKind::Mix { mix_function: MixFunction::Max, sources: vec![BUILTIN_SOURCES[0].to_string(); 128] },
+        });
+        config.profiles[0].speed_profile = (0..512).map(|i| (f32::from(i as u16) * 0.25, 50)).collect();
+        config.profiles[0].name = name.clone();
+        for channel in &mut config.channels {
+            if channel.profile.as_deref() == Some(Config::example().profiles[0].name.as_str()) {
+                channel.profile = Some(name.clone());
+            }
+        }
+        config.validate().unwrap();
+    }
 
     #[test]
     fn rejects_each_missing_standard_setting_with_its_profile_name() {

@@ -102,6 +102,13 @@ entry. Overview names the stalled fans and links to Fans, where each affected ro
 **stalled**. A stopped pump gets its own warning. The alert clears after five seconds of
 reported speed. Monitoring is suspended during Identify and while control is paused.
 
+**Find my fans.** Open the guide from Overview when a header is on BIOS control, or from Fans.
+Start or resume the engine to run each five-second Identify test. The guide shows live RPM and
+suggests whether the fan reports speed based on the change it measures. For each connected fan,
+choose a name and a profile. If you need a Case profile, the guide can add the example case
+curve using CPU package temperature. Review the summary, then load the results as pending
+edits and click **Apply** on Fans to save.
+
 Without the installer:
 
 1. `cargo build --release`.

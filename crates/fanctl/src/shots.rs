@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod render {
-    use crate::app::FanApp;
+    use crate::app::{FanApp, T};
     use crate::demo::DemoStatus;
     use crate::engine::Command;
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
@@ -55,6 +55,45 @@ mod render {
             *deviance = Some(2.5);
         }
         app.refresh_edits_for_test(now);
+    }
+
+    fn setup_shots(tag: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
+        let mut config = Config::generic();
+        config.profiles.retain(|profile| profile.name != "Case");
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        let now = std::time::Instant::now();
+        let press = |app: &mut FanApp, target| app.setup_press_for_test(target, now);
+        app.setup_poll_for_test(now);
+        press(&mut app, T::FindFans);
+        render(&mut app, Page::Fans, &format!("find-fans-header{tag}"), dark, dir, size);
+        for index in 0..8 {
+            press(&mut app, T::SetupPrimary);
+            app.setup_poll_for_test(now);
+            if index == 0 {
+                render(&mut app, Page::Fans, &format!("find-fans-identify{tag}"), dark, dir, size);
+            }
+            for _ in 0..5 {
+                app.setup_poll_for_test(now);
+            }
+            if index == 0 {
+                render(&mut app, Page::Fans, &format!("find-fans-answer{tag}"), dark, dir, size);
+            }
+            if [0, 1, 5].contains(&index) {
+                press(&mut app, T::SetupPrimary);
+                if index == 5 {
+                    app.setup_select_for_test(3);
+                    render(&mut app, Page::Fans, &format!("find-fans-assign{tag}"), dark, dir, size);
+                }
+                press(&mut app, T::SetupPrimary);
+            } else {
+                press(&mut app, T::SetupNo);
+            }
+        }
+        render(&mut app, Page::Fans, &format!("find-fans-summary{tag}"), dark, dir, size);
+        assert!(app.pending.is_empty());
+        press(&mut app, T::SetupPrimary);
+        assert!(!app.pending.is_empty());
+        assert_eq!(app.edit.channels[5].profile.as_deref(), Some("Case"));
     }
 
     #[test]
@@ -136,6 +175,7 @@ mod render {
                 fans.step_for_test(Some(stalled), now);
                 render(&mut fans, Page::Overview, &format!("overview-stalled{tag}"), dark, &dir, size);
                 render(&mut fans, Page::Fans, &format!("fans-stalled{tag}"), dark, &dir, size);
+                setup_shots(&tag, dark, &dir, size);
             }
         }
     }

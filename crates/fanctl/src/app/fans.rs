@@ -25,7 +25,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     } else {
         format!("{count} headers · {used_count} driven by mdfan")
     };
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.right);
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.find_fans.x - 10.0);
+    super::setup::draw_entry(app, p, l, window_focused);
 
     let cols = l.f_cols;
     ui::card(p, &pal, l.f_card);

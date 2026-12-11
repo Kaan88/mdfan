@@ -42,6 +42,14 @@ const ERROR_SHOWN_FOR: Duration = Duration::from_secs(30);
 const STALL_GRACE: Duration = Duration::from_secs(15);
 const STALL_FOR: Duration = Duration::from_secs(10);
 const RECOVERY_FOR: Duration = Duration::from_secs(5);
+const IDENTIFY_DURATION: Duration = Duration::from_secs(IDENTIFY_SECONDS as u64);
+pub const IDENTIFY_POLL_MS: u32 = 500;
+
+struct Identify {
+    channel: usize,
+    deadline: Instant,
+    spinning: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 struct StallWatch {
@@ -150,7 +158,7 @@ pub struct Daemon<B: Board> {
     saved: [Option<B::Saved>; CHANNEL_COUNT],
     /// The last raw value written to each taken header.
     last_raw: [Option<u8>; CHANNEL_COUNT],
-    identify_until: [Option<Instant>; CHANNEL_COUNT],
+    identify: Option<Identify>,
     stalls: [StallWatch; CHANNEL_COUNT],
     alerts: [Option<StallAlert>; CHANNEL_COUNT],
     force_write: bool,
@@ -207,7 +215,7 @@ impl<B: Board> Daemon<B> {
             started: now,
             saved: [const { None }; CHANNEL_COUNT],
             last_raw: [None; CHANNEL_COUNT],
-            identify_until: [None; CHANNEL_COUNT],
+            identify: None,
             stalls: [StallWatch::default(); CHANNEL_COUNT],
             alerts: [const { None }; CHANNEL_COUNT],
             force_write: false,
@@ -230,7 +238,12 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn poll_interval(&self) -> Duration {
-        Duration::from_millis(u64::from(self.config.poll_interval_ms))
+        let ms = if self.identify.is_some() {
+            self.config.poll_interval_ms.min(IDENTIFY_POLL_MS)
+        } else {
+            self.config.poll_interval_ms
+        };
+        Duration::from_millis(u64::from(ms))
     }
 
     /// Whether a header is in manual mode under this engine.
@@ -265,9 +278,11 @@ impl<B: Board> Daemon<B> {
         }
         match request {
             Request::Identify(channel) => {
-                let controlled = self.commands.get(channel).is_some_and(|c| c.controlled);
-                if self.mode == Mode::Controlling && controlled {
-                    self.identify_until[channel] = Some(now + Duration::from_secs(u64::from(IDENTIFY_SECONDS)));
+                if self.mode == Mode::Controlling && self.identify.is_none()
+                    && self.description.is_some_and(|board| channel < board.headers.len())
+                {
+                    self.identify = Some(Identify { channel, deadline: now + IDENTIFY_DURATION, spinning: false });
+                    self.stalls[channel].since = None;
                     (self.log)(&format!("identify {}", self.header_name(channel)));
                 }
             }
@@ -300,7 +315,7 @@ impl<B: Board> Daemon<B> {
     fn take_control(&mut self) {
         self.mode = Mode::Controlling;
         self.force_write = true;
-        self.identify_until = [None; CHANNEL_COUNT];
+        self.identify = None;
     }
 
     /// One poll: Fan Control check, sensors, the engine, the writes, the status block.
@@ -361,8 +376,9 @@ impl<B: Board> Daemon<B> {
 
         let snapshot = self.board.snapshot();
         if self.mode == Mode::Controlling {
+            let identifying = self.identify.as_ref().map(|run| run.channel);
             self.write_fans(now, description.headers, snapshot.as_ref());
-            self.check_stalls(now, description.headers, snapshot.as_ref());
+            self.check_stalls(now, description.headers, snapshot.as_ref(), identifying);
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
@@ -372,19 +388,20 @@ impl<B: Board> Daemon<B> {
 
     fn write_fans(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
         let force = std::mem::take(&mut self.force_write);
+        if self.identify.as_ref().is_some_and(|run| now >= run.deadline) {
+            self.identify = None;
+        }
         for (channel, &header) in headers.iter().enumerate() {
             let command = self.commands[channel];
-            if !command.controlled {
+            let identifying = self.identify.as_ref().is_some_and(|run| run.channel == channel);
+            if !command.controlled && !identifying {
                 // Its profile was removed while taken: back to the BIOS.
                 if self.is_taken(channel) {
                     self.release(channel, now);
                 }
                 continue;
             }
-            if self.identify_until[channel].is_some_and(|until| now >= until) {
-                self.identify_until[channel] = None;
-            }
-            let duty = if self.identify_until[channel].is_some() { Some(100) } else { command.applied_duty };
+            let duty = if identifying { Some(100) } else { command.applied_duty };
             let Some(duty) = duty else { continue };
             let raw = duty_to_raw(header, duty);
             let manual = snapshot.and_then(|s| s.channels[channel].manual);
@@ -393,23 +410,29 @@ impl<B: Board> Daemon<B> {
                 self.stalls[channel].taken_at = None;
                 self.stalls[channel].since = None;
             }
-            if !needs_write(force, self.last_raw[channel], raw, taken, manual) {
-                continue;
-            }
-            if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
-                (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
-            }
-            match self.write(channel, raw) {
-                Ok(()) => {
-                    self.stalls[channel].taken_at.get_or_insert(now);
-                    self.recovered(channel);
+            if needs_write(force, self.last_raw[channel], raw, taken, manual) {
+                if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
+                    (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
                 }
-                Err(error) => self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel))),
+                match self.write(channel, raw) {
+                    Ok(()) => {
+                        self.stalls[channel].taken_at.get_or_insert(now);
+                        self.recovered(channel);
+                    }
+                    Err(error) => {
+                        self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel)));
+                        continue;
+                    }
+                }
+            }
+            if let Some(run) = self.identify.as_mut().filter(|run| run.channel == channel && !run.spinning) {
+                run.deadline = now + IDENTIFY_DURATION;
+                run.spinning = true;
             }
         }
     }
 
-    fn check_stalls(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
+    fn check_stalls(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>, identifying: Option<usize>) {
         for (channel, header) in headers.iter().enumerate() {
             let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
             let watch = &mut self.stalls[channel];
@@ -424,7 +447,7 @@ impl<B: Board> Daemon<B> {
             };
             // A header may gain tach monitoring while already under control.
             watch.taken_at.get_or_insert(now);
-            if watch.observe(now, rpm, duty, self.identify_until[channel].is_some()) {
+            if watch.observe(now, rpm, duty, identifying == Some(channel)) {
                 let alert = StallAlert {
                     pump: header.role == HeaderRole::Pump,
                     fan: configured.unwrap().name.clone(),
@@ -464,7 +487,6 @@ impl<B: Board> Daemon<B> {
             Ok(()) => {
                 self.saved[channel] = None;
                 self.last_raw[channel] = None;
-                self.identify_until[channel] = None;
                 self.stalls[channel] = StallWatch::default();
                 self.recovered(channel);
                 true
@@ -478,6 +500,7 @@ impl<B: Board> Daemon<B> {
 
     /// Gives every taken header back; returns how many failed.
     pub fn release_all(&mut self, now: Instant) -> usize {
+        self.identify = None;
         (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
     }
 
@@ -568,9 +591,11 @@ impl<B: Board> Daemon<B> {
         let controlling = self.mode == Mode::Controlling;
         for (channel, status) in block.channels.iter_mut().enumerate() {
             status.stalled = u8::from(controlling && self.stalls[channel].stalled);
+            status.rpm_valid = 0;
             if let Some(snapshot) = snapshot {
                 let reading = snapshot.channels[channel];
                 status.rpm = reading.rpm.unwrap_or(0);
+                status.rpm_valid = u8::from(reading.rpm.is_some());
                 if let Some(pwm) = reading.pwm_out {
                     status.pwm_raw = pwm;
                 }
@@ -582,8 +607,8 @@ impl<B: Board> Daemon<B> {
                 // Computed, but not on the fan: the BIOS has it.
                 status.applied_duty = f32::NAN;
             }
-            status.identify = self.identify_until[channel].map_or(0, |until| {
-                let left = until.saturating_duration_since(now).as_secs_f32().ceil();
+            status.identify = self.identify.as_ref().filter(|run| run.channel == channel && run.spinning).map_or(0, |run| {
+                let left = run.deadline.saturating_duration_since(now).as_secs_f32().ceil();
                 left.clamp(0.0, f32::from(IDENTIFY_SECONDS)) as u8
             });
         }
@@ -778,7 +803,7 @@ mod tests {
         run.board().stopped = 1;
         run.ticks(25);
         run.daemon.request(Request::Identify(0), run.now());
-        run.ticks(12);
+        run.ticks(13);
         run.board().busy = true;
         assert_eq!(run.tick().channels[0].stalled, 0);
         run.board().busy = false;
@@ -1013,8 +1038,8 @@ mod tests {
         run.daemon.request(Request::Identify(2), now);
         let status = run.tick();
         assert_eq!(run.ops(), vec![Op::Write(2, 255)]);
-        assert_eq!(status.channels[2].identify, 4);
-        run.ticks(4);
+        assert_eq!(status.channels[2].identify, 5);
+        run.ticks(5);
         let ops = run.ops();
         assert_eq!(ops.len(), 1, "back to its duty once: {ops:?}");
         assert!(matches!(ops[0], Op::Write(2, raw) if raw < 255));
@@ -1022,20 +1047,38 @@ mod tests {
     }
 
     #[test]
-    fn identify_ignores_headers_without_a_profile_and_a_paused_engine() {
+    fn identify_takes_one_bios_header_and_restores_it_after_five_seconds() {
         let mut run = Run::new(warm());
         run.tick();
         run.ops();
         let now = run.now();
-        run.daemon.request(Request::Identify(6), now);
         run.daemon.request(Request::Identify(99), now);
-        run.tick();
-        assert_eq!(run.ops(), vec![]);
-        run.daemon.request(Request::Pause, now);
+        run.daemon.request(Request::Identify(6), now);
+        run.daemon.request(Request::Identify(7), now);
+        assert_eq!(run.tick().channels[6].identify, 5);
+        assert_eq!(run.ops(), vec![Op::Take(6), Op::Write(6, 255)]);
+        run.ticks(4);
+        assert!(run.ops().is_empty());
+        assert_eq!(run.tick().channels[6].identify, 0);
+        assert_eq!(run.ops(), vec![Op::Restore(6, 134)]);
+        run.daemon.request(Request::Pause, run.now());
         run.ops();
-        run.daemon.request(Request::Identify(2), now);
+        run.daemon.request(Request::Identify(2), run.now());
         run.tick();
         assert_eq!(run.ops(), vec![]);
+    }
+
+    #[test]
+    fn fan_control_interrupts_an_identify_and_restores_the_temporary_header() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.daemon.request(Request::Identify(6), run.now());
+        assert_eq!(run.tick().channels[6].identify, 5);
+        run.ops();
+        run.board().fan_control = true;
+        assert_eq!(run.tick().channels[6].identify, 0);
+        assert!(run.ops().contains(&Op::Restore(6, 134)));
+        assert!(!run.daemon.is_taken(6));
     }
 
     #[test]

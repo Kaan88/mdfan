@@ -59,6 +59,9 @@ pub struct Layout {
     // Overview
     pub banner: Rect,
     pub banner_action: Option<Rect>,
+    pub setup_banner: Rect,
+    pub find_fans: Rect,
+    pub(super) setup: super::setup::SetupLayout,
     pub plan: logic::TilePlan,
     pub tiles: Vec<Rect>,
     pub fan_card: Rect,
@@ -147,6 +150,7 @@ impl Layout {
             Page::Overview => l.overview(p, app),
             Page::Curves => l.curves(p, app),
             Page::Sensors => l.sensors(p, app),
+            Page::Fans if app.wizard.is_some() => l.setup = super::setup::SetupLayout::new(&l, app),
             Page::Fans => l.fans(p, app),
         }
         if app.page.edits() {
@@ -174,6 +178,9 @@ impl Layout {
             pause: Rect::default(),
             banner: Rect::default(),
             banner_action: None,
+            setup_banner: Rect::default(),
+            find_fans: Rect::default(),
+            setup: super::setup::SetupLayout::default(),
             plan: logic::tile_plan(0.0, 0.0, 0, 0),
             tiles: Vec::new(),
             fan_card: Rect::default(),
@@ -281,6 +288,11 @@ impl Layout {
             self.banner = Rect::new(left, y, width, bar_h);
             self.banner_action = bar.action_rect(p, self.banner, logic::BANNER_ACTION);
             y += bar_h + 10.0;
+        }
+        if app.show_setup_banner() {
+            self.setup_banner = Rect::new(left, y, width, 40.0);
+            self.find_fans = Rect::new(right - 132.0, y + 6.0, 122.0, 28.0);
+            y += self.setup_banner.h + 10.0;
         }
         let sensors = ov.tiles.len().saturating_sub(2);
         let plan = logic::tile_plan(width, self.bottom - y, sensors, ov.rows.len());
@@ -535,6 +547,9 @@ impl Layout {
         let note = logic::fans_note();
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
         let headers = app.headers();
+        if !headers.is_empty() {
+            self.find_fans = Rect::new(self.right - 122.0, self.head.y + 14.0, 122.0, 28.0);
+        }
         let row_space = (max_h - 52.0 - note_h).max(0.0);
         let row_h = (row_space / headers.len().max(1) as f32).floor().clamp(34.0, 52.0);
         let visible = ((row_space / row_h).floor() as usize).min(headers.len());
@@ -595,6 +610,13 @@ impl Layout {
             T::ChipSource(i) => self.s_chips.get(i).copied().unwrap_or_default(),
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),
+            T::FindFans => self.find_fans,
+            T::SetupPrimary => self.setup.primary,
+            T::SetupNo => self.setup.no,
+            T::SetupCancel => self.setup.cancel,
+            T::SetupName => self.setup.name,
+            T::SetupProfile => self.setup.profile,
+            T::SetupTach => self.setup.tach,
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
             T::Graph => self.plot,

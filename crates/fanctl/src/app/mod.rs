@@ -21,6 +21,7 @@ mod icon;
 mod layout;
 mod overview;
 mod sensors;
+mod setup;
 mod ui;
 
 pub use layout::Layout;
@@ -132,6 +133,13 @@ pub enum T {
     ChanMin(u8),
     NoTach(u8),
     Identify(u8),
+    FindFans,
+    SetupPrimary,
+    SetupNo,
+    SetupCancel,
+    SetupName,
+    SetupProfile,
+    SetupTach,
     // The footer
     Apply,
     Revert,
@@ -170,7 +178,7 @@ const NUMBERS: [T; 11 + CHANNEL_COUNT] = {
 };
 /// Every drop-down: the curve's input, the kind of response, the sensor editor's, and each
 /// header's profile.
-const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = {
+const DROPDOWNS: [T; 7 + CHANNEL_COUNT] = {
     let fixed = [
         T::InputDd,
         T::ResponseKind,
@@ -179,33 +187,35 @@ const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = {
         T::MixFn,
         T::AddSource,
     ];
-    let mut targets = [T::ChanProfile(0); 6 + CHANNEL_COUNT];
+    let mut targets = [T::ChanProfile(0); 7 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
         i += 1;
     }
-    while i < targets.len() {
+    while i < targets.len() - 1 {
         targets[i] = T::ChanProfile((i - fixed.len()) as u8);
         i += 1;
     }
+    targets[i] = T::SetupProfile;
     targets
 };
 /// Every text field: the sensor's name and each header's.
-const TEXTS: [T; 1 + CHANNEL_COUNT] = {
+const TEXTS: [T; 2 + CHANNEL_COUNT] = {
     let fixed = [
         T::SensorName,
     ];
-    let mut targets = [T::ChanName(0); 1 + CHANNEL_COUNT];
+    let mut targets = [T::ChanName(0); 2 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
         i += 1;
     }
-    while i < targets.len() {
+    while i < targets.len() - 1 {
         targets[i] = T::ChanName((i - fixed.len()) as u8);
         i += 1;
     }
+    targets[i] = T::SetupName;
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
@@ -238,7 +248,7 @@ const NUM_TIMERS: [&str; 11 + CHANNEL_COUNT] = [
     "chan-min-14",
     "chan-min-15",
 ];
-const TXT_TIMERS: [&str; 1 + CHANNEL_COUNT] = [
+const TXT_TIMERS: [&str; 2 + CHANNEL_COUNT] = [
     "sensor-name",
     "chan-name-0",
     "chan-name-1",
@@ -256,6 +266,7 @@ const TXT_TIMERS: [&str; 1 + CHANNEL_COUNT] = [
     "chan-name-13",
     "chan-name-14",
     "chan-name-15",
+    "setup-name",
 ];
 
 impl T {
@@ -291,7 +302,8 @@ impl T {
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
-            T::Caption(_) | T::Rail | T::Apply | T::Revert => return None,
+            T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
+            T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans => return None,
         })
     }
 
@@ -322,6 +334,7 @@ impl T {
             T::MixFn => 4,
             T::AddSource => 5,
             T::ChanProfile(i) => 6 + usize::from(i),
+            T::SetupProfile => 6 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -330,6 +343,7 @@ impl T {
         Some(match self {
             T::SensorName => 0,
             T::ChanName(i) => 1 + usize::from(i),
+            T::SetupName => 1 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -359,6 +373,11 @@ impl T {
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
+                | T::FindFans
+                | T::SetupPrimary
+                | T::SetupNo
+                | T::SetupCancel
+                | T::SetupTach
                 | T::Apply
                 | T::Revert
         )
@@ -391,6 +410,7 @@ pub struct FanApp {
     /// Why the last Apply was refused.
     errors: Vec<String>,
     pub pending: Pending,
+    wizard: Option<crate::wizard::Wizard>,
     // Selections.
     pub cur_profile: usize,
     /// The Standard responses switched to Direct this session, by profile, so going back to
@@ -499,6 +519,7 @@ impl FanApp {
             load_error,
             errors: Vec::new(),
             pending: Pending::default(),
+            wizard: None,
             cur_profile: 0,
             response_memory: logic::ResponseMemory::default(),
             cur_sensor: None,
@@ -909,6 +930,7 @@ impl FanApp {
                     channel.name = name;
                 }
             }
+            T::SetupName => return,
             _ => {}
         }
         self.after_edit();
@@ -956,6 +978,7 @@ impl FanApp {
                 }
             }
             T::SensorKind | T::SensorSource | T::MixFn | T::AddSource => self.choose_sensor(t, choice),
+            T::SetupProfile => return,
             _ => {}
         }
         self.after_edit();
@@ -1115,6 +1138,8 @@ impl FanApp {
         }
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
+        self.wizard = None;
+        self.dds[T::SetupProfile.dd_slot().unwrap()].close();
         self.page = page;
         self.hover = None;
         self.rail.set_selected(page.index() as u32);
@@ -1461,9 +1486,12 @@ impl FanApp {
             T::NoTach(i) => self.headers().get(usize::from(i)).is_some_and(|header| header.has_tach),
             T::Identify(i) => {
                 self.identify_enabled()
-                    && self.identify_sent[usize::from(i)].is_none()
-                    && self.status.as_ref().is_none_or(|s| s.channels[usize::from(i)].identify == 0)
+                    && !self.identify_busy()
+                    && usize::from(i) < self.headers().len()
             }
+            T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
+                || (self.identify_enabled() && !self.identify_busy()),
+            T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::Apply | T::Revert => !self.pending.is_empty(),
             _ => true,
         }
@@ -1836,6 +1864,12 @@ impl FanApp {
             }
         }
         let check = |t: T| (self.enabled(t, layout) && layout.rect_of(t).is_some_and(|r| r.contains(x, y))).then_some(t);
+        if self.page == Page::Fans && self.wizard.is_some() {
+            return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach].into_iter().find_map(check);
+        }
+        if let Some(hit) = check(T::FindFans) {
+            return Some(hit);
+        }
         if self.page.edits() {
             for t in [T::Apply, T::Revert] {
                 if let Some(hit) = check(t) {
@@ -1997,6 +2031,10 @@ impl FanApp {
                     cx.request_redraw_all();
                 }
             }
+            T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach => {
+                self.setup_action(t, cx.now());
+                cx.request_redraw_all();
+            }
             T::Apply => {
                 self.commit_numbers(|_| true);
                 self.do_apply();
@@ -2022,6 +2060,7 @@ impl FanApp {
         let now = cx.now();
         let now_ms = logic::unix_now_ms();
         let old_status = self.status;
+        let identify_busy = self.identify_busy();
         let old_overview = self.overview.clone();
         let old_input = self.live_input();
         let old_duty = self.live_duty();
@@ -2041,6 +2080,16 @@ impl FanApp {
         self.record_samples(now, now_ms);
         self.rebuild_overview();
 
+        if self.wizard.is_some() {
+            if headers_changed {
+                self.wizard = None;
+            } else {
+                self.update_setup(now);
+            }
+            cx.request_redraw_all();
+            return;
+        }
+
         if headers_changed {
             cx.request_redraw_all();
             return;
@@ -2053,6 +2102,7 @@ impl FanApp {
         if self.page == Page::Overview {
             let banner_moved = old_overview.banner.as_ref().map(|b| (&b.title, &b.message, &b.action))
                 != self.overview.banner.as_ref().map(|b| (&b.title, &b.message, &b.action))
+                || old_overview.rows.iter().any(|row| !row.clickable) != self.show_setup_banner()
                 || old_overview.tiles.len() != self.overview.tiles.len();
             if banner_moved {
                 cx.request_redraw(layout.content);
@@ -2108,14 +2158,16 @@ impl FanApp {
                 }
             }
             Page::Fans => {
+                let identify_changed = identify_busy != self.identify_busy();
                 for i in layout.f_visible.clone() {
-                    if channel_changed(old_status.as_ref(), self.status.as_ref(), i)
-                        || self.identify_sent[i].is_some()
-                    {
+                    let changed = channel_changed(old_status.as_ref(), self.status.as_ref(), i);
+                    if changed {
                         cx.request_redraw(layout.c_reading[i]);
-                        if let Some(button) = layout.c_identify[i] {
-                            cx.request_redraw(button.inset(-2.0));
-                        }
+                    }
+                    if (changed || identify_changed || self.identify_sent[i].is_some())
+                        && let Some(button) = layout.c_identify[i]
+                    {
+                        cx.request_redraw(button.inset(-2.0));
                     }
                 }
             }
@@ -2202,9 +2254,10 @@ impl FanApp {
             Page::Overview => overview::draw(self, p, &layout, window_focused),
             Page::Curves => curves::draw(self, p, &layout, caret_on, window_focused),
             Page::Sensors => sensors::draw(self, p, &layout, caret_on, window_focused),
+            Page::Fans if self.wizard.is_some() => setup::draw(self, p, &layout, caret_on, window_focused),
             Page::Fans => fans::draw(self, p, &layout, caret_on, window_focused),
         }
-        if self.page.edits() {
+        if self.page.edits() && self.wizard.is_none() {
             self.draw_footer(p, &layout, window_focused);
         }
         // Open drop-down lists and field edit menus, over everything, last (rules 3 and 5).
@@ -2231,6 +2284,15 @@ impl FanApp {
         self.focus.begin_frame();
         self.focus.add(T::Rail);
         let mut stops: Vec<T> = Vec::new();
+        if self.page == Page::Fans && self.wizard.is_some() {
+            for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
+                if self.enabled(t, layout) {
+                    self.focus.add(t);
+                }
+            }
+            return;
+        }
+        stops.push(T::FindFans);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
@@ -2738,10 +2800,18 @@ impl FanApp {
                     cx.request_redraw_all();
                     return;
                 }
-                if k.name == Some(KeyName::Escape) && !k.repeat && self.focus.focused().is_some() {
-                    self.set_focus(cx, None);
-                    cx.request_redraw_all();
-                    return;
+                if k.name == Some(KeyName::Escape) && !k.repeat {
+                    if self.wizard.is_some() {
+                        self.setup_action(T::SetupCancel, cx.now());
+                        self.set_focus(cx, None);
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    if self.focus.focused().is_some() {
+                        self.set_focus(cx, None);
+                        cx.request_redraw_all();
+                        return;
+                    }
                 }
                 let Some(t) = self.focus.focused() else { return };
                 let Some(name) = k.name.as_ref() else { return };
@@ -2898,6 +2968,20 @@ pub fn host_config(title: &str) -> HostConfig {
 
 #[cfg(test)]
 impl FanApp {
+    pub fn setup_press_for_test(&mut self, t: T, now: Instant) {
+        self.setup_action(t, now);
+    }
+
+    pub fn setup_poll_for_test(&mut self, now: Instant) {
+        self.status = self.source.poll();
+        self.rebuild_overview();
+        self.update_setup(now);
+    }
+
+    pub fn setup_select_for_test(&mut self, option: usize) {
+        self.dds[T::SetupProfile.dd_slot().unwrap()].select(option);
+    }
+
     /// Applies a single simulated poll at `now_ms`, updating histories, watches and the
     /// Overview model without a host loop.
     pub fn step_for_test(&mut self, block: Option<StatusBlock>, now_ms: u64) {

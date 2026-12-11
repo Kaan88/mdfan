@@ -20,6 +20,9 @@ CPU, pump, or system role. Use the header pinout to record whether it accepts a 
 An empty header or a fan without a speed wire can read 0 RPM on a tach-capable header.
 Stall monitoring requires both the board's tach capability and the connected fan's `tach`
 setting. A failed read does not qualify as a zero-RPM sample.
+Find my fans follows the board table in chip channel order. Identify temporarily takes even
+an unassigned header and restores it when the test ends. The guide uses the header role for
+its initial profile choice and the change in RPM to suggest whether the fan reports speed.
 Record the CPU vendor and family separately from the board and chip.
 
 ## 2. Choose the port

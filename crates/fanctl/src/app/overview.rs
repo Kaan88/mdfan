@@ -77,6 +77,12 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
         };
         infobar::draw_infobar_with(p, &pal, l.banner, &bar, look);
     }
+    if l.setup_banner.w > 0.0 {
+        ui::card(p, &pal, l.setup_banner);
+        p.text(Face::Ui, 13.0, l.setup_banner.x + 14.0, l.setup_banner.cy(),
+            "Find and set up fans on your motherboard headers.", pal.text, l.find_fans.x - l.setup_banner.x - 24.0);
+        super::setup::draw_entry(app, p, l, window_focused);
+    }
 
     // The tiles: the two hardware readings big, the derived sensors smaller.
     let plan = l.plan;

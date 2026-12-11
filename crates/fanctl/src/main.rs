@@ -18,6 +18,7 @@ mod logic;
 mod shots;
 mod shm;
 mod single;
+mod wizard;
 
 use std::ptr;
 

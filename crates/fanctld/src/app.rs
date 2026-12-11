@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::board::RealBoard;
 use crate::config_file::ConfigFile;
-use crate::daemon::{Daemon, Mode, Request};
+use crate::daemon::{Daemon, IDENTIFY_POLL_MS, Mode, Request};
 use crate::shm::Section;
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
@@ -174,7 +174,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match message {
         WM_TIMER if wparam == TICK_TIMER => on_tick(hwnd),
-        MSG_IDENTIFY => request(Request::Identify(wparam)),
+        MSG_IDENTIFY => {
+            request(Request::Identify(wparam));
+            if TIMER_MS.get() > IDENTIFY_POLL_MS {
+                TIMER_MS.set(IDENTIFY_POLL_MS);
+                win::set_timer(hwnd, TICK_TIMER, IDENTIFY_POLL_MS);
+            }
+        }
         MSG_PAUSE => request(Request::Pause),
         MSG_RESUME => request(Request::Resume),
         MSG_EXIT => quit("stopped by the uninstaller"),

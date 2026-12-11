@@ -72,7 +72,8 @@ pub struct ChannelStatus {
     pub identify: u8,
     /// 1 when the engine detected a stall. This uses a zeroed reserved byte of v3.
     pub stalled: u8,
-    pub _pad: u8,
+    /// 1 when RPM was sampled this tick. This uses the other reserved byte of v3.
+    pub rpm_valid: u8,
     /// The profile's duty before step limits and the floor, %; NaN when not controlled.
     pub target_duty: f32,
     /// The duty written this tick, %; NaN when not controlled.
@@ -136,7 +137,7 @@ impl Default for StatusBlock {
                 controlled: 0,
                 identify: 0,
                 stalled: 0,
-                _pad: 0,
+                rpm_valid: 0,
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
@@ -280,6 +281,7 @@ mod tests {
         assert_eq!(offset_of!(StatusBlock, message), 1024);
         assert_eq!(size_of::<StatusBlock>(), 1280);
         assert_eq!(offset_of!(ChannelStatus, stalled), 6);
+        assert_eq!(offset_of!(ChannelStatus, rpm_valid), 7);
         assert_eq!(offset_of!(ChannelStatus, target_duty), 8);
         assert_eq!(size_of::<ChannelStatus>(), 16);
 

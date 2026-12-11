@@ -209,7 +209,7 @@ impl DemoStatus {
                 controlled: 0,
                 identify: 0,
                 stalled: 0,
-                _pad: 0,
+                rpm_valid: 0,
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
@@ -224,6 +224,18 @@ impl DemoStatus {
             let mut padded = [0u8; NAME_LEN];
             write_padded(&mut padded, name);
             block.sensors[slot] = SensorValue { name: padded, value: *value };
+        }
+        for (index, header) in DEMO_BOARD.headers.iter().enumerate() {
+            let reading = &mut block.channels[index];
+            reading.rpm_valid = u8::from(header.has_tach);
+            reading.identify = self.identify[index];
+            reading.manual = u8::from(reading.identify > 0);
+            let example_fan = index == 5;
+            reading.rpm = if example_fan { if reading.manual == 1 { 1680 } else { 700 } } else { 0 };
+            if reading.manual == 1 {
+                reading.pwm_raw = 255;
+            }
+            self.identify[index] = self.identify[index].saturating_sub(1);
         }
         for channel in &self.config.channels {
             let index = usize::from(channel.index);
@@ -246,18 +258,15 @@ impl DemoStatus {
             if self.applied[index].is_nan() {
                 self.applied[index] = target;
             }
-            let identify = self.identify[index] > 0;
+            let identify = block.channels[index].identify;
             let step = f32::from(profile.function.step_size_max).max(1.0);
-            let duty = if identify {
+            let duty = if identify > 0 {
                 100.0
             } else {
                 let from = self.applied[index];
                 from + (target - from).clamp(-step, step)
             };
             self.applied[index] = duty;
-            if identify {
-                self.identify[index] = self.identify[index].saturating_sub(1);
-            }
             let tach = has_speed_signal(header, Some(channel));
             // Paused, the BIOS drives the header at some speed of its own.
             let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
@@ -271,9 +280,9 @@ impl DemoStatus {
                 pwm_raw: duty.map(|duty| (duty * 2.55).round().clamp(0.0, 255.0) as u8).unwrap_or(89),
                 manual,
                 controlled: 1,
-                identify: if identify { self.identify[index] + 1 } else { 0 },
+                identify,
                 stalled: 0,
-                _pad: 0,
+                rpm_valid: u8::from(header.has_tach),
                 target_duty: target,
                 applied_duty: duty.unwrap_or(f32::NAN),
             };
@@ -291,18 +300,18 @@ impl StatusSource for DemoStatus {
         Some(self.block())
     }
 
-    /// The engine's answers, as its own are: an Identify needs a driven header and an engine
-    /// that is controlling; a pause hands the fans to the BIOS and ends every Identify.
+    /// Identify needs a valid header and an engine that is controlling.
     fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Identify(channel) => {
                 let index = usize::from(channel);
-                let driven = self.config.channels.iter().any(|c| usize::from(c.index) == index && c.profile.is_some());
-                if self.mode == Mode::Controlling && index < DEMO_BOARD.headers.len() && driven {
+                if self.mode == Mode::Controlling && index < DEMO_BOARD.headers.len()
+                    && self.identify.iter().all(|&seconds| seconds == 0)
+                {
                     self.identify[index] = IDENTIFY_SECONDS;
                     Ok(())
                 } else {
-                    Err("the engine is not driving that header now".to_string())
+                    Err("Identify is unavailable right now".to_string())
                 }
             }
             Command::Pause => {
@@ -404,7 +413,7 @@ mod tests {
     fn identify_counts_down_from_five_at_full_speed() {
         let mut demo = DemoStatus::new(Config::example());
         advance(&mut demo, 3);
-        assert!(demo.command(Command::Identify(6)).is_err(), "SYS_FAN5 has no profile");
+        assert!(demo.command(Command::Identify(99)).is_err(), "the board has no such header");
         demo.command(Command::Identify(2)).unwrap();
         let block = advance(&mut demo, 1);
         assert_eq!(block.channels[2].identify, IDENTIFY_SECONDS);
@@ -416,6 +425,9 @@ mod tests {
         let block = advance(&mut demo, IDENTIFY_SECONDS as u64);
         assert_eq!(block.channels[2].identify, 0);
         assert!(block.channels[2].applied_duty < 100.0);
+        demo.command(Command::Identify(5)).unwrap();
+        assert_eq!(advance(&mut demo, 1).channels[5].manual, 1);
+        assert_eq!(advance(&mut demo, IDENTIFY_SECONDS.into()).channels[5].manual, 0);
         demo.command(Command::Pause).unwrap();
         assert!(demo.command(Command::Identify(2)).is_err(), "paused: the BIOS has the fans");
     }

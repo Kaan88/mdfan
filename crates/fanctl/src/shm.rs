@@ -7,13 +7,19 @@
 
 use std::time::{Duration, Instant};
 
-use fanctl_core::status::{read_consistent, StatusBlock, MAGIC, SHM_NAME, VERSION};
+use fanctl_core::status::{read_consistent, StatusBlock, MAGIC, VERSION};
+#[cfg(not(test))]
+use fanctl_core::status::SHM_NAME;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
 };
 
 use crate::engine::{self, Command};
+
+// The missing-engine test always opens an absent section, even with a live engine on the desktop.
+#[cfg(test)]
+const SHM_NAME: &str = "Local\\mdfan-status-test-missing";
 
 /// How often the UI retries opening the section while the engine has not made it.
 pub const OPEN_RETRY: Duration = Duration::from_secs(2);

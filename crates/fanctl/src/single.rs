@@ -35,8 +35,8 @@ pub enum Claim {
     Held(Guard),
     /// Another window of this kind is open already: it was raised; exit.
     Other,
-    /// The mutex could not be made: run anyway (two windows are better than none).
-    Failed,
+    /// Exclusion or activation could not be confirmed.
+    Failed(String),
 }
 
 /// Holds the mutex for the window's whole life.
@@ -58,19 +58,20 @@ pub fn claim(name: &str) -> Claim {
     // SAFETY: read right after the call it belongs to.
     let error = unsafe { GetLastError() };
     if handle.is_null() {
-        return Claim::Failed;
+        return Claim::Failed(format!("Could not claim the editor lock: {}", std::io::Error::from_raw_os_error(error as i32)));
     }
     if error == ERROR_ALREADY_EXISTS {
         // SAFETY: our own handle.
         unsafe { CloseHandle(handle) };
-        raise_open_window(name.ends_with("demo"));
-        return Claim::Other;
+        return if wait_for_window(|| raise_open_window(name.ends_with("demo")), || std::thread::sleep(std::time::Duration::from_millis(100))) {
+            Claim::Other
+        } else { Claim::Failed("Another editor holds the lock, but its window did not become available.".into()) };
     }
     Claim::Held(Guard(handle))
 }
 
 /// Restores and brings to the front the already-open window of this kind, if there is one.
-fn raise_open_window(demo: bool) {
+fn raise_open_window(demo: bool) -> bool {
     if let Some(hwnd) = find(demo) {
         // SAFETY: a window handle is safe to use even if it has gone away meanwhile.
         unsafe {
@@ -79,7 +80,17 @@ fn raise_open_window(demo: bool) {
             }
             SetForegroundWindow(hwnd);
         }
+        return true;
     }
+    false
+}
+
+fn wait_for_window(mut activate: impl FnMut() -> bool, mut wait: impl FnMut()) -> bool {
+    for _ in 0..30 {
+        if activate() { return true; }
+        wait();
+    }
+    activate()
 }
 
 /// The first window of another `mdfan.exe` process whose title names this kind of mdfan
@@ -144,6 +155,15 @@ fn process_is_window_exe(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use fanctl_core::control::{image_path_is_window_exe, is_demo_window_title, is_real_window_title};
+
+    #[test]
+    fn activation_waits_for_startup_and_times_out() {
+        let mut calls = 0;
+        assert!(super::wait_for_window(|| { calls += 1; calls == 4 }, || {}));
+        let mut waits = 0;
+        assert!(!super::wait_for_window(|| false, || waits += 1));
+        assert_eq!(waits, 30);
+    }
 
     #[test]
     fn the_real_and_the_demo_window_are_told_apart() {

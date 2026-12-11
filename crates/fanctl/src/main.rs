@@ -125,12 +125,11 @@ fn main() {
     }
     let args = parse_args();
     // One window per kind: claim the mutex before anything else. When another window of this
-    // kind is open already, it was raised and this one exits. A failed mutex is no reason to
-    // refuse to open.
+    // kind is open already, wait briefly for its window to become available.
     let claim = match single::claim(if args.demo { DEMO_WINDOW_MUTEX } else { WINDOW_MUTEX }) {
         single::Claim::Other => return,
-        single::Claim::Held(guard) => Some(guard),
-        single::Claim::Failed => None,
+        single::Claim::Held(guard) => guard,
+        single::Claim::Failed(error) => { tell(&error, true); std::process::exit(1); }
     };
     let board = if args.demo {
         BoardIdentity::from_strings(DEMO_BOARD.manufacturer, DEMO_BOARD.product)

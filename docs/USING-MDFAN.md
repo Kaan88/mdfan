@@ -80,3 +80,5 @@ The `managed\mdfan` marker in Hub’s per-user data directory makes the window d
 Fan Control imports round each minimum up and give a follower the highest minimum in its chain. Offset or proportional Follow assignments stay on BIOS control and appear in the import notes.
 
 History uses matching line patterns in the plot and legend. High contrast uses the theme text color for every trace.
+
+Opening the window again raises the existing editor. A second launch waits up to three seconds for an editor that is starting and reports an error if it cannot confirm the editor lock or locate its window.

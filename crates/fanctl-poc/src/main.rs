@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
 
-use fanctl_core::board::{BoardDescription, BoardIdentity};
+use fanctl_core::board::{BoardDescription, BoardIdentity, HeaderRole};
 use fanctl_hw::chip::{Chip, Snapshot, detect_for_board, pwm_percent};
 use fanctl_hw::cpu_temp;
 use fanctl_hw::gpu_temp::GpuTemp;
@@ -305,7 +305,8 @@ fn render(
         cpu_text,
         gpu_text
     );
-    text.push_str("idx  header         RPM    PWM %   mode\n");
+    text.push_str("idx  header       label           RPM    PWM %   mode\n");
+    let mut system_number = 0;
     for (index, header) in board.headers.iter().enumerate() {
         let reading = snapshot.channels[index];
         let rpm_text = match reading.rpm {
@@ -317,9 +318,17 @@ fn render(
             None => "-".to_string(),
         };
         let mode_text = control::mode_str(reading.manual);
+        let label = match header.role {
+            HeaderRole::Cpu => "CPU cooler".into(),
+            HeaderRole::Pump => "Pump".into(),
+            HeaderRole::System => {
+                system_number += 1;
+                format!("System {system_number}")
+            }
+        };
         let header = header.name;
         text.push_str(&format!(
-            "{index:<4} {header:<12} {rpm_text:>6}  {pwm_text:>5}  {mode_text}\n"
+            "{index:<4} {header:<12} {label:<13} {rpm_text:>6}  {pwm_text:>5}  {mode_text}\n"
         ));
     }
     if let Some(error) = &snapshot.error {

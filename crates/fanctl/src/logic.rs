@@ -723,7 +723,7 @@ pub struct Banner {
     pub action: Option<Action>,
 }
 
-/// `names` as a person lists them: "Back", "Back and Bottom", "Back, Bottom and Side".
+/// `names` as a person lists them: "Rear", "Rear and Top", "Rear, Front, and Top".
 pub fn join_names(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -1175,6 +1175,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 response_delay: a_delay,
                 deviance_decreasing: a_deviance_down,
                 response_delay_decreasing: a_delay_down,
+                ignore_hysteresis_at_limits: a_limits,
             },
             FunctionKind::Standard {
                 deviance: b_deviance,
@@ -1182,6 +1183,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 response_delay: b_delay,
                 deviance_decreasing: b_deviance_down,
                 response_delay_decreasing: b_delay_down,
+                ignore_hysteresis_at_limits: b_limits,
             },
         ) => {
             u32::from(a_deviance != b_deviance)
@@ -1189,6 +1191,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 + u32::from(a_delay != b_delay)
                 + u32::from(a_deviance_down != b_deviance_down)
                 + u32::from(a_delay_down != b_delay_down)
+                + u32::from(a_limits != b_limits)
         }
         _ => 1,
     };
@@ -1337,6 +1340,9 @@ pub struct Response {
     pub skip_up: u8,
     /// The same going down, when it differs from the one going up.
     pub skip_down: Option<u8>,
+    /// Fan Control's "Ignore hysteresis at limits": at the curve's ends the hysteresis band
+    /// no longer holds the duty (the response delay still does).
+    pub at_limits: bool,
 }
 
 /// The engine's own step sizes: (least up, most up, least down, most down). A least-down of 0
@@ -1364,6 +1370,7 @@ pub fn response(f: &Function) -> Option<Response> {
         response_delay,
         deviance_decreasing,
         response_delay_decreasing,
+        ignore_hysteresis_at_limits,
         ..
     } = &f.kind
     else {
@@ -1381,6 +1388,7 @@ pub fn response(f: &Function) -> Option<Response> {
         step_down: down_max,
         skip_up: up_min,
         skip_down: (down_min != up_min).then_some(down_min),
+        at_limits: ignore_hysteresis_at_limits.unwrap_or(false),
     })
 }
 
@@ -1413,6 +1421,7 @@ fn make_standard(f: &mut Function) {
             response_delay: Some(DELAY_DEFAULT),
             deviance_decreasing: None,
             response_delay_decreasing: None,
+            ignore_hysteresis_at_limits: None,
         };
     }
     if let FunctionKind::Standard { deviance, only_downward, response_delay, .. } = &mut f.kind {
@@ -1487,6 +1496,16 @@ pub fn set_skip_up(f: &mut Function, value: u8) {
 pub fn set_skip_down(f: &mut Function, value: u8) {
     make_standard(f);
     f.step_size_min_decreasing = value.max(1);
+}
+
+/// Sets "skip the wait at the curve's ends".
+/// Off is stored as "left out" (`None`), the engine's reading of it, so a config that never
+/// used the flag does not grow the key when it is switched off again.
+pub fn set_at_limits(f: &mut Function, on: bool) {
+    make_standard(f);
+    if let FunctionKind::Standard { ignore_hysteresis_at_limits, .. } = &mut f.kind {
+        *ignore_hysteresis_at_limits = on.then_some(true);
+    }
 }
 
 /// The Standard responses the window switched to "Direct", one slot per profile, so switching

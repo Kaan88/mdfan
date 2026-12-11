@@ -4,7 +4,7 @@
 //!   cargo run --release -p fanctl-engine --example replay -- <trace.csv> [--config <file.toml>]
 //!            [--out <merged.csv>]
 //!
-//! Without `--config` the built-in balanced profile is used. Rows where Fan Control was not
+//! Without `--config` the built-in example profile is used. Rows where Fan Control was not
 //! running, or a channel was not in manual mode, are excluded from that channel's comparison; rows
 //! with the bus busy still advance the engine (the temperatures were read) but are not compared.
 
@@ -120,7 +120,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let trace = trace.ok_or("usage: replay <trace.csv> [--config <file.toml>] [--out <merged.csv>]")?;
     let config = match &config_file {
         Some(path) => Config::from_toml(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?,
-        None => Config::balanced(),
+        None => Config::example(),
     };
     let rows = parse_trace(&std::fs::read_to_string(&trace).map_err(|e| format!("{trace}: {e}"))?)?;
     if rows.is_empty() {
@@ -183,7 +183,7 @@ fn run(args: &[String]) -> Result<(), String> {
         span,
         fc_rows,
         gaps,
-        config_file.as_deref().unwrap_or("built-in balanced")
+        config_file.as_deref().unwrap_or("built-in example")
     );
     println!("Δ = ours − Fan Control, in duty %\n");
     for i in 0..CHANNEL_COUNT {

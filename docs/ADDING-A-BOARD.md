@@ -30,7 +30,8 @@ Record the CPU vendor and family separately from the board and chip.
    Supply the display name, the exact manufacturer and product strings, the driver name, and the
    headers in chip channel order. Both registry strings must match, case-insensitively. Use board
    silkscreen names. Header roles supply the CPU and pump assignments to board-aware code, and
-   every pump role enforces a 50% floor.
+   every pump role enforces a 50% floor. The built-in config uses CPU temperature to drive
+   the CPU and pump headers and leaves the other headers to the BIOS.
 3. The engine and the diagnostic CLI check the detected chip against that description before
    enabling control. Keep the number of described channels within the driver's capacity and the
    shared status limit of 16. Run the read-only verification in step 4 before any writes.

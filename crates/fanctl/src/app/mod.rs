@@ -34,6 +34,7 @@ use fanctl_core::config::{
 };
 use fanctl_core::status::StatusBlock;
 use mdshared_ui::controls::button::{self, Kind, Look as ButtonLook};
+use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::chip::Chip;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::number::{self, NumberField};
@@ -111,6 +112,8 @@ pub enum T {
     StepDown,
     SkipUp,
     SkipDown,
+    /// "Skip the wait at the curve's ends" (a Standard response only).
+    LimitCheck,
     // Sensors
     SensorRow(usize),
     AddSensor,
@@ -274,7 +277,8 @@ impl T {
             | T::DelayDown
             | T::StepDown
             | T::SkipUp
-            | T::SkipDown => Page::Curves,
+            | T::SkipDown
+            | T::LimitCheck => Page::Curves,
             T::SensorRow(_)
             | T::AddSensor
             | T::RemoveSensor
@@ -348,6 +352,7 @@ impl T {
                 | T::FanRow(_)
                 | T::Profile(_)
                 | T::RemovePoint
+                | T::LimitCheck
                 | T::SensorRow(_)
                 | T::AddSensor
                 | T::RemoveSensor
@@ -1855,6 +1860,9 @@ impl FanApp {
                 if let Some(hit) = check(T::RemovePoint) {
                     return Some(hit);
                 }
+                if let Some(hit) = check(T::LimitCheck) {
+                    return Some(hit);
+                }
             }
             Page::Sensors => {
                 for t in [T::AddSensor, T::RemoveSensor] {
@@ -1953,6 +1961,12 @@ impl FanApp {
             }
             T::RemovePoint => {
                 self.remove_point();
+                cx.request_redraw_all();
+            }
+            T::LimitCheck => {
+                let on = !self.cur_response().is_some_and(|response| response.at_limits);
+                self.edit_response(|f| logic::set_at_limits(f, on));
+                self.after_edit();
                 cx.request_redraw_all();
             }
             T::SensorRow(i) => {
@@ -2221,6 +2235,7 @@ impl FanApp {
                 }
                 stops.extend([T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
                 stops.extend(RESPONSE);
+                stops.push(T::LimitCheck);
                 stops.push(T::ResponseKind);
             }
             Page::Sensors => {
@@ -2299,6 +2314,19 @@ impl FanApp {
             disabled: !self.enabled(t, layout),
             high_contrast: self.high_contrast,
             ..ButtonLook::default()
+        }
+    }
+
+    /// The resting/hover/pressed/focused look of a check box `t`, checked against this frame's
+    /// `layout` (its `rect` is the one to test the pointer against).
+    pub(super) fn checkbox_look(&self, t: T, layout: &Layout, window_focused: bool) -> ChoiceLook {
+        let r = layout.rect_of(t).unwrap_or_default();
+        ChoiceLook {
+            hovered: self.pointer.is_some_and(|(x, y)| r.contains(x, y)),
+            pressed: self.pressed.shows_pressed(&t, self.hover.as_ref()),
+            focused: self.focus.ring_visible(t) && window_focused,
+            disabled: !self.enabled(t, layout),
+            high_contrast: self.high_contrast,
         }
     }
 
@@ -2893,13 +2921,13 @@ mod tests {
     #[test]
     fn the_minimum_window_lays_nothing_over_the_footer() {
         let mut app = FanApp::new(
-            Config::balanced(),
+            Config::example(),
             false,
             None,
-            Box::new(DemoStatus::new(Config::balanced())),
+            Box::new(DemoStatus::new(Config::example())),
             None,
         );
-        let mut demo = DemoStatus::new(Config::balanced());
+        let mut demo = DemoStatus::new(Config::example());
         let now = logic::unix_now_ms();
         for k in 0..10 {
             let block = demo.poll();

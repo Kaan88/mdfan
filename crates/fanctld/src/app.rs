@@ -120,11 +120,17 @@ fn shutdown(reason: &str) {
     }
 }
 
-/// Opens the window, unelevated: `explorer.exe` (by its full path, never one from this folder)
-/// hands the start to the running shell, which is not elevated, so the window does not inherit
-/// this process's rights. A missing window is logged and shown in the status, not in a message
-/// box: this runs inside the window procedure.
+/// Opens the window, unelevated: an mdfan window that is open already is raised (restored when
+/// minimised and brought to the front) instead of a second one being started. Otherwise
+/// `explorer.exe` (by its full path, never one from this folder) hands the start to the running
+/// shell, which is not elevated, so the window does not inherit this process's rights. A
+/// missing window is logged and shown in the status, not in a message box: this runs inside the
+/// window procedure.
 fn open_window() {
+    if let Some(hwnd) = win::find_mdfan_window() {
+        win::raise_window(hwnd);
+        return;
+    }
     let Some(path) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(WINDOW_EXE))) else {
         return;
     };

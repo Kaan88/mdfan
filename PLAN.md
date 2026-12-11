@@ -13,13 +13,13 @@ Goal: prove that a small Rust program can read and set fans on this machine with
 
 | idx | header | label | notes |
 |---|---|---|---|
-| 0 | CPU_FAN | Radiator | reports RPM |
+| 0 | CPU_FAN | CPU cooler | reports RPM |
 | 1 | PUMP_FAN | Pump | reports RPM |
-| 2 | SYS_FAN1 | Back | reports RPM |
-| 3 | SYS_FAN2 | Bottom | budget fan, **always reads 0 RPM** |
+| 2 | SYS_FAN1 | case fan | reports RPM |
+| 3 | SYS_FAN2 | case fan | budget fan, **always reads 0 RPM** |
 | 4 | SYS_FAN3 | (empty) | nothing connected |
-| 5 | SYS_FAN4 | Side Middle | **always reads 0 RPM** |
-| 6 | SYS_FAN5 | Side | **always reads 0 RPM** |
+| 5 | SYS_FAN4 | case fan | **always reads 0 RPM** |
+| 6 | SYS_FAN5 | case fan | **always reads 0 RPM** |
 | 7 | SYS_FAN6 | (empty) | nothing connected |
 
 ## Hardware access

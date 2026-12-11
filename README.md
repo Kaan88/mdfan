@@ -24,7 +24,7 @@ ported from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/Libre
 | `fanctl-poc` CLI: read temperatures, RPM, PWM and mode | **Works**, verified on the board against HWiNFO |
 | `fanctl-poc set` / `release`: manual duty, then hand back to the BIOS | Built and reviewed against LHM; **not yet run on hardware** |
 | `fanctl-poc log`: record everything as CSV (for comparing with Fan Control) | Works |
-| `fanctl-engine`: sensors, curves, hysteresis, step limits (CoolerControl port) | **Done**, 109 tests; checked line by line against CoolerControl |
+| `fanctl-engine`: sensors, curves, hysteresis, step limits (CoolerControl port) | **Done**, 121 tests; checked line by line against CoolerControl |
 | `mdfan` window (`crates/fanctl`, `mdfan.exe`): four pages, live values from the status block, edits apply when you click Apply | **Done**; still runs alone with `--demo` data |
 | `fanctld`: the engine process (`mdfan-engine.exe`) that actually drives the fans | **Built and unit-tested**; not yet run against real fans |
 
@@ -57,7 +57,7 @@ exists while its window is open. See [APP-PLAN.md](APP-PLAN.md).
 | Crate | What it is |
 |---|---|
 | [`crates/fanctl-hw`](crates/fanctl-hw) | PawnIO, Super I/O detection, the NCT6687D register map (read, manual write, restore), the Intel package temperature (MSR) and the NVIDIA core temperature (NVML). **The board-specific part.** |
-| [`crates/fanctl-core`](crates/fanctl-core) | The config format (TOML, CoolerControl's field names), its validation, the default profile, and the shared-memory status block between engine and UI |
+| [`crates/fanctl-core`](crates/fanctl-core) | The config format (TOML, CoolerControl's field names), its validation, the built-in default a new install starts from and an example config, and the shared-memory status block between engine and UI |
 | [`crates/fanctl-engine`](crates/fanctl-engine) | The engine, ported from CoolerControl: time average, EMA and mix sensors, graph curves, hysteresis and response delay (with separate up and down values, and a change applied only once it held for the whole delay: mdfan changes, see [the findings](docs/FANCONTROL-FINDINGS.md)), step limits, the safety latch, "a missing temperature counts as 100 °C". Pure logic, no hardware |
 | [`crates/fanctl`](crates/fanctl) | The window, `mdfan.exe`, on the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit: Overview, Curves, Sensors, Fans. It maps the status block read-only and sends the engine a few window messages (see `crates/fanctl-core/src/control.rs`) |
 | [`crates/fanctld`](crates/fanctld) | The engine process, `mdfan-engine.exe`: reads the CPU/GPU temperatures and the chip, ticks the engine, writes a header only when needed, publishes the status block, reloads the config when it changes, owns the tray icon. `mdfan-engine install` / `uninstall` manage the elevated logon task |
@@ -88,6 +88,15 @@ mdfan. Uninstalling runs `mdfan-engine uninstall --quiet`: the fans go back to t
 Your config in `%APPDATA%\mdfan` is kept. The logon task is registered for the user who runs the setup: run it from
 your own account, not by entering a different administrator's password at the UAC prompt.
 
+**What a new install controls.** With no config file yet, the engine and the window start from the built-in default
+(`Config::generic()` in `crates/fanctl-core`): the CPU header and the pump follow curves on a 20-second CPU average,
+and SYS_FAN1..SYS_FAN6 stay on the BIOS's automatic control — what is plugged into a system header is unknown, and
+on this board three of them report no tach (see [the board page](docs/boards/msi-mpg-z790-carbon-wifi.md)). There is
+deliberately no GPU sensor in the default: a GPU reading needs an NVIDIA card, and a missing reading counts as
+100 °C, which would send every fan to full speed on machines without one. Open mdfan, assign your headers on the
+Fans page, shape the curves on Curves, and click Apply: that saves `%APPDATA%\mdfan\config.toml`, and the engine
+reloads the file within a second. `docs/config.example.toml` is that same default as a file.
+
 Without the installer:
 
 1. `cargo build --release`.
@@ -99,7 +108,8 @@ Without the installer:
 4. To stop or remove: Exit in the tray's menu hands the fans back to the BIOS for this session; `mdfan-engine
    uninstall` (administrator) also removes the logon task.
 
-Where things live: the config at `%APPDATA%\mdfan\config.toml` (the built-in default is used while there is no file),
+Where things live: the config at `%APPDATA%\mdfan\config.toml` (while there is no file, the built-in default —
+`Config::generic()`, a safe CPU-only start — is used by the engine and the window alike),
 and the engine log at `%LOCALAPPDATA%\mdfan\engine.log` (moved to `engine.old.log` once it passes 1 MB).
 
 **Fan Control:** mdfan checks for `FanControl.exe` every tick and pauses itself while it runs — every fan is left to

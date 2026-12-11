@@ -12,6 +12,7 @@
 
 use fanctl_core::config::CHANNEL_COUNT;
 use mdshared_ui::controls::button::{self, Kind};
+use mdshared_ui::controls::checkbox;
 use mdshared_ui::controls::chip::HEIGHT as CHIP_H;
 use mdshared_ui::controls::display::{StatusBadge, StatusTone, status_badge_width};
 use mdshared_ui::dropdown::DROPDOWN_H;
@@ -86,6 +87,8 @@ pub struct Layout {
     /// The response's number fields: deviance up, delay up, step up, deviance down, delay
     /// down, step down, skip up, skip down (each zero-width when not shown).
     pub resp_fields: [Rect; 8],
+    /// "Skip the wait at the curve's ends" (a Standard response only).
+    pub limit_check: Rect,
     pub kind_dd: Rect,
     pub resp_note: Rect,
     // Sensors
@@ -195,6 +198,7 @@ impl Layout {
             resp_caption: Rect::default(),
             resp_labels: [Rect::default(); 2],
             resp_fields: [Rect::default(); 8],
+            limit_check: Rect::default(),
             kind_dd: Rect::default(),
             resp_note: Rect::default(),
             list: Rect::default(),
@@ -329,7 +333,8 @@ impl Layout {
 
         let stacked = width < STACK_BELOW;
         self.stacked = stacked;
-        let settings_h = if stacked { 198.0 } else { 150.0 };
+        // Both layouts give the ends switch its own row under the response sentences.
+        let settings_h = if stacked { 230.0 } else { 196.0 };
         let plot_y = sel_y + 42.0;
         let plot_h = (self.footer_top - 14.0 - settings_h - 12.0 - plot_y).max(120.0);
         self.plot_card = Rect::new(left, plot_y, width, plot_h);
@@ -417,6 +422,11 @@ impl Layout {
                 self.resp_fields[7] = Rect::new(down_x, skip_cy - 14.0, SENTENCE_FIELD_W, 28.0);
             }
         }
+
+        // "Skip the wait at the curve's ends", on its own row under the sentences.
+        let check_label = "Skip the wait at the curve's ends";
+        let check_y = if stacked { ry + 96.0 } else { ry + 128.0 };
+        self.limit_check = checkbox::rect(p, Rect::new(rx, check_y, (inner.right() - rx).max(0.0), 28.0), check_label);
     }
 
     // ---- Sensors -----------------------------------------------------------------------------
@@ -597,6 +607,7 @@ impl Layout {
             T::StepDown => self.resp_fields[5],
             T::SkipUp => self.resp_fields[6],
             T::SkipDown => self.resp_fields[7],
+            T::LimitCheck => self.limit_check,
             T::SensorRow(i) => self.sensor_rows.get(i).copied().unwrap_or_default(),
             T::AddSensor => self.add_sensor,
             T::RemoveSensor => self.remove_sensor,

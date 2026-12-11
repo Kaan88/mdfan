@@ -37,3 +37,72 @@ pub const TASK_NAME: &str = "mdfan engine";
 /// The two programs, side by side in one folder.
 pub const ENGINE_EXE: &str = "mdfan-engine.exe";
 pub const WINDOW_EXE: &str = "mdfan.exe";
+
+/// The main window's title. Both the window's own single-instance check and the engine's tray
+/// "Open" find it by this prefix (`is_window_title`); the demo window appends " (demo)", which
+/// the real window's check refuses so the two can run side by side.
+pub const WINDOW_TITLE: &str = "mdfan";
+
+/// The named mutexes saying a window of this user session is open already: the real one and
+/// the demo's, so the demo may run alongside the real window.
+pub const WINDOW_MUTEX: &str = "Local\\mdfan-window";
+pub const DEMO_WINDOW_MUTEX: &str = "Local\\mdfan-window-demo";
+
+/// Whether a top-level window's title names the mdfan window (`mdfan`, `mdfan (demo)`, …).
+pub fn is_window_title(title: &str) -> bool {
+    title.starts_with(WINDOW_TITLE)
+}
+
+/// Whether `title` names a real (non-demo) mdfan window.
+pub fn is_real_window_title(title: &str) -> bool {
+    is_window_title(title) && !is_demo_window_title(title)
+}
+
+/// Whether `title` names the demo window.
+pub fn is_demo_window_title(title: &str) -> bool {
+    title.starts_with(&format!("{WINDOW_TITLE} (demo)"))
+}
+
+/// Whether a full image path (UTF-16, no NUL) names the window program, whatever folder it
+/// lives in: its file name is `mdfan.exe`, case-insensitively over the ASCII of its name.
+pub fn image_path_is_window_exe(path: &[u16]) -> bool {
+    const EXE: [char; 9] = ['m', 'd', 'f', 'a', 'n', '.', 'e', 'x', 'e'];
+    let name = path.rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16).next().unwrap_or(&[]);
+    name.len() == EXE.len()
+        && std::iter::zip(name, EXE).all(|(a, b)| {
+            char::from_u32(u32::from(*a)).is_some_and(|c| c.to_ascii_lowercase() == b)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_titles_match_by_prefix_and_the_demo_is_told_apart() {
+        assert!(is_window_title("mdfan"));
+        assert!(is_window_title("mdfan (demo)"));
+        assert!(is_window_title("mdfan (demo) \u{b7} Curves"), "a suffix of its own is fine");
+        // The prefix is deliberately loose; the finder also checks the process is mdfan.exe.
+        assert!(is_window_title("mdfanish"));
+        assert!(is_real_window_title("mdfan"));
+        assert!(!is_real_window_title("mdfan (demo)"));
+        assert!(!is_real_window_title("mdfan (demo) \u{b7} Curves"));
+        assert!(!is_real_window_title("not mdfan"));
+        assert!(is_demo_window_title("mdfan (demo)"));
+        assert!(!is_demo_window_title("mdfan"));
+    }
+
+    #[test]
+    fn an_image_path_is_the_window_exe_by_its_file_name_alone() {
+        let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert!(image_path_is_window_exe(&text("C:\\Program Files\\mdfan\\mdfan.exe")));
+        assert!(image_path_is_window_exe(&text("C:\\tools\\MDFAN.EXE")));
+        assert!(image_path_is_window_exe(&text("mdfan.exe")));
+        assert!(image_path_is_window_exe(&text("D:/x/mdfan.exe")));
+        assert!(!image_path_is_window_exe(&text("C:\\x\\mdfan-engine.exe")));
+        assert!(!image_path_is_window_exe(&text("C:\\x\\mdfanish.exe")));
+        assert!(!image_path_is_window_exe(&text("C:\\x\\")));
+        assert!(!image_path_is_window_exe(&[]));
+    }
+}

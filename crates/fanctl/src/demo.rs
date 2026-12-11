@@ -334,19 +334,19 @@ mod tests {
     /// controlled channels carry duties and the three tach'd fans report speeds.
     #[test]
     fn demo_blocks_change_each_tick_and_stay_valid() {
-        let mut demo = DemoStatus::new(Config::balanced());
+        let mut demo = DemoStatus::new(Config::example());
         let first = demo.poll().unwrap();
         assert_eq!(first.state(), EngineState::Running);
         assert_eq!(first.pid, 4242);
-        assert_eq!(first.sensor_count, 4); // the balanced config's four custom sensors
+        assert_eq!(first.sensor_count, 3); // the example config's three custom sensors
         assert!(!first.cpu_package.is_nan() && !first.gpu_core.is_nan());
         std::thread::sleep(std::time::Duration::from_millis(2));
         let second = demo.poll().unwrap();
         assert_eq!(second.tick, first.tick + 1);
         assert!(second.unix_ms >= first.unix_ms);
-        // Channels 0, 1, 2 are controlled fans with tachs; 4 and 7 are BIOS.
+        // Channels 0, 1, 2 are controlled fans with tachs; 5, 6 and 7 are BIOS.
         for (i, c) in second.channels.iter().enumerate() {
-            let profiled = Config::balanced().channels.iter().any(|ch| ch.index as usize == i && ch.profile.is_some());
+            let profiled = Config::example().channels.iter().any(|ch| ch.index as usize == i && ch.profile.is_some());
             assert_eq!(c.controlled, u8::from(profiled));
             if profiled {
                 assert!(!c.applied_duty.is_nan());
@@ -367,7 +367,7 @@ mod tests {
     /// run out, and the fans that read it follow: the shape of the lost-sensor screen.
     #[test]
     fn a_lost_reading_reaches_the_sensors_that_read_it_and_their_fans() {
-        let mut demo = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 4);
+        let mut demo = DemoStatus::losing(Config::example(), Some(BuiltIn::Gpu), 4);
         let block = advance(&mut demo, 3);
         assert!(!block.gpu_core.is_nan());
         let block = advance(&mut demo, 1);
@@ -386,25 +386,25 @@ mod tests {
         assert!(waited > 1 && waited <= 10, "waited {waited} ticks");
         assert_eq!(value(&block, "Case Temp"), FAILSAFE);
         assert!(value(&block, "CPU Avg") < 70.0, "CPU Avg reads only the CPU");
-        // The four Case fans are on the failsafe: their target is full speed at once, and they
-        // ramp there at the profile's step.
-        for index in [2usize, 3, 5, 6] {
+        // The three Case fans are on the failsafe: their target is full speed at once, and
+        // they ramp there at the profile's step.
+        for index in [2usize, 3, 4] {
             assert_eq!(block.channels[index].target_duty, 100.0);
         }
         let block = advance(&mut demo, 14);
-        for index in [2usize, 3, 5, 6] {
+        for index in [2usize, 3, 4] {
             assert_eq!(block.channels[index].applied_duty, 100.0);
         }
-        assert!(block.channels[0].target_duty < 100.0, "the Radiator reads the CPU only");
+        assert!(block.channels[0].target_duty < 100.0, "the CPU fan reads the CPU only");
     }
 
     /// Identify runs one header at full speed for five seconds, and only while the engine
     /// controls the fans.
     #[test]
     fn identify_counts_down_from_five_at_full_speed() {
-        let mut demo = DemoStatus::new(Config::balanced());
+        let mut demo = DemoStatus::new(Config::example());
         advance(&mut demo, 3);
-        assert!(demo.command(Command::Identify(4)).is_err(), "SYS_FAN3 has no profile");
+        assert!(demo.command(Command::Identify(6)).is_err(), "SYS_FAN5 has no profile");
         demo.command(Command::Identify(2)).unwrap();
         let block = advance(&mut demo, 1);
         assert_eq!(block.channels[2].identify, IDENTIFY_SECONDS);
@@ -424,7 +424,7 @@ mod tests {
     /// takes them again.
     #[test]
     fn pause_and_resume_follow_the_engine() {
-        let mut demo = DemoStatus::new(Config::balanced());
+        let mut demo = DemoStatus::new(Config::example());
         advance(&mut demo, 2);
         demo.command(Command::Pause).unwrap();
         let block = advance(&mut demo, 1);
@@ -444,7 +444,7 @@ mod tests {
     /// A mix that reads a hardware reading directly is on the failsafe the tick it is lost.
     #[test]
     fn a_mix_of_a_lost_hardware_reading_is_the_failsafe_at_once() {
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.sensors.push(fanctl_core::config::CustomSensor {
             name: "Coldest".into(),
             kind: SensorKind::Mix {

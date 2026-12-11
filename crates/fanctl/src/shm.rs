@@ -47,11 +47,16 @@ pub struct ShmStatus {
     last_good: Option<StatusBlock>,
     /// The last attempt to open the section; `None` before the first.
     last_open: Option<Instant>,
+    name: &'static str,
     error: Option<String>,
 }
 
 impl ShmStatus {
     pub fn new(board: BoardIdentity) -> Self {
+        Self::named(board, SHM_NAME)
+    }
+
+    fn named(board: BoardIdentity, name: &'static str) -> Self {
         ShmStatus {
             board,
             map: std::ptr::null_mut(),
@@ -59,6 +64,7 @@ impl ShmStatus {
             last_good: None,
             last_open: None,
             error: None,
+            name,
         }
     }
 
@@ -67,9 +73,9 @@ impl ShmStatus {
     fn open(&mut self) -> bool {
         self.last_open = Some(Instant::now());
         self.error = None;
-        let map = open_mapping(SHM_NAME);
+        let map = open_mapping(self.name);
         if map.is_null() {
-            let previous = open_mapping(PREVIOUS_SHM_NAME);
+            let previous = if self.name == SHM_NAME { open_mapping(PREVIOUS_SHM_NAME) } else { std::ptr::null_mut() };
             if !previous.is_null() {
                 let version = mapping_header(previous).map_or(2, |(_, version)| version);
                 self.error = Some(version_error(version));
@@ -186,10 +192,14 @@ mod tests {
     use super::*;
 
     /// A missing engine: the open is refused, the retry clock holds it off for OPEN_RETRY, and
-    /// polling stays `None` without crashing. (Nothing creates the section in the test.)
+    /// polling stays `None` without crashing. The test opens a name nothing creates, so an
+    /// engine running on the machine does not change the outcome.
     #[test]
     fn a_missing_engine_polls_none_and_paces_its_retries() {
-        let mut shm = ShmStatus::new(BoardIdentity::from_strings("Test vendor", "Test board"));
+        let mut shm = ShmStatus::named(
+            BoardIdentity::from_strings("Test vendor", "Test board"),
+            "Local\\mdfan-status-test-never-created",
+        );
         assert!(shm.poll().is_none());
         assert!(shm.last_open.is_some());
         // Inside the retry window: no second attempt.

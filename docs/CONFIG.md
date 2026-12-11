@@ -43,10 +43,10 @@ A single point is valid. The runtime normalizes the curve to nondecreasing duty 
 | `step_size_min_decreasing` | 0 | Downward minimum, 0–100. Zero reuses both upward sizes |
 | `step_size_max_decreasing` | 0 | Downward maximum per tick, 0–100. With a separate downward minimum, zero sets the maximum equal to that minimum |
 | `threshold_hopping` | true | Allows the inactivity latch to cross the temperature band and minimum duty difference |
-| `bypass_min_at_extremes` | false | Allows a sub-minimum duty change to a target of exactly 0% or 100%. The maximum step still applies |
+| `bypass_min_at_extremes` | false | Allows a sub-minimum duty change to a target of exactly 0% or 100%. Use a nonzero maximum at least as large as the minimum to keep latch changes within it |
 | `kind` | Identity | Nested table described below |
 
-The validator checks each size independently. Choose a nonzero maximum at least as large as the corresponding minimum for predictable stepping. Put the kind discriminator in its own table.
+The validator checks each size independently. If a nonzero maximum is smaller than its minimum, the latch can admit a sub-minimum change larger than that maximum. Choose matching bounds or use zero for a fixed step. Put the kind discriminator in its own table.
 
 ```toml
 [profile.function.kind]

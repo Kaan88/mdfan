@@ -20,7 +20,7 @@
 ; Where the built window exe comes from. /DMdfanExe=<path> swaps in a stand-in, so the script
 ; can be compile-checked while the window itself is not building.
 #ifndef MdfanExe
-  #define MdfanExe "..\target\release\mdfan.exe"
+  #error Missing Cargo executable paths. Use tools/build-installer.ps1.
 #endif
 
 #ifndef InstallCheck
@@ -64,8 +64,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#MdfanExe}"; DestDir: "{app}"; DestName: "mdfan.exe"; Flags: ignoreversion
-Source: "..\target\release\mdfan-engine.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\fanctl-poc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RecoveryExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\logo\mdfan.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion

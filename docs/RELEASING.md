@@ -6,7 +6,7 @@ The repository owner publishes a Windows x64 installer, a standalone updater man
 
 1. Set `[workspace.package].version` in the root Cargo.toml and update Cargo.lock. The release tag must be exactly `v<version>`. The manifest generator accepts three numeric components and an optional dot-separated alphanumeric prerelease suffix, for example `0.2.0-rc.1`.
 2. On Windows with Rust MSVC and the Windows SDK, run `cargo build --release`, `cargo test --workspace` and `cargo clippy --workspace --all-targets`. Inspect the build output for resource compiler warnings. Check executable file versions and icons. Regenerate and inspect headless screenshots when the window changes with `cargo test -p fanctl -- --ignored shots`.
-3. Compile the setup with Inno Setup 6 installed. The script builds all three executables and compiles the installer without launching it. It expects the final release binaries under workspace `target\release`. Check that they are from this build if Cargo has a customized cache or artifact location.
+3. Compile the setup with Inno Setup 6 installed. The script builds all three executables and compiles the installer without launching it. It obtains each executable path from Cargo's compiler-artifact messages and checks the embedded product version against the requested installer version before invoking ISCC.
 
    ```powershell
    ./tools/build-installer.ps1

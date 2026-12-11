@@ -182,7 +182,9 @@ impl HistoryBlock {
     /// stays busy, the previous snapshot is kept. The return value reports a changed snapshot.
     pub fn read(&self, pid: u32, history: &mut History) -> bool {
         for _ in 0..3 {
-            let before = self.seq.load(Ordering::Acquire);
+            // Relaxed plus a fence: the window reads a read-only view (see status::read_consistent).
+            let before = self.seq.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
             if before & 1 != 0 {
                 std::hint::spin_loop();
                 continue;

@@ -228,7 +228,10 @@ pub unsafe fn publish(dst: *mut StatusBlock, value: &StatusBlock) {
 pub unsafe fn read_consistent(src: *const StatusBlock) -> Option<StatusBlock> {
     let src = unsafe { &*src.cast::<[AtomicU32; WORDS]>() };
     for _ in 0..8 {
-        let before = src[SEQUENCE].load(Ordering::Acquire);
+        // Relaxed plus a fence: only small Relaxed loads are documented as valid on read-only
+        // memory (std::sync::atomic, "Atomic accesses to read-only memory").
+        let before = src[SEQUENCE].load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
         if before & 1 != 0 { std::hint::spin_loop(); continue; }
         let words: [u32; WORDS] = std::array::from_fn(|i| {
             if i == SEQUENCE { before } else { src[i].load(Ordering::Relaxed) }

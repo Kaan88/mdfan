@@ -98,6 +98,7 @@ impl ProcessList {
     fn contains(&self, used: usize, exe: &str) -> Option<bool> {
         let base = self.buffer.as_ptr().cast::<u8>();
         let mut offset = 0;
+        let header = if self.legacy { size_of::<SYSTEM_PROCESS_INFORMATION>() } else { size_of::<BasicProcessInformation>() };
         loop {
             // SAFETY: each header fits inside the initialized system reply. Its image name is
             // length-delimited and points inside the same allocation for the life of this query.
@@ -139,6 +140,11 @@ impl ProcessList {
             }
             if next == 0 {
                 return Some(false);
+            }
+            // A row always follows the whole previous header; a smaller step would read a
+            // header overlapping this one, possibly a false terminator. Treat it as unknown.
+            if (next as usize) < header {
+                return None;
             }
             offset = offset.checked_add(next as usize)?;
         }
@@ -185,6 +191,29 @@ fn completed_scan(error: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_offset_inside_the_current_header_makes_the_scan_unknown() {
+        let size = size_of::<BasicProcessInformation>();
+        let mut processes = ProcessList { buffer: vec![0; 3 * size / size_of::<usize>()], ..Default::default() };
+        let row = |next: u32| BasicProcessInformation {
+            next,
+            pid: std::ptr::null_mut(),
+            parent: std::ptr::null_mut(),
+            sequence: 0,
+            image: UNICODE_STRING { Length: 0, MaximumLength: 0, Buffer: std::ptr::null_mut() },
+        };
+        let base = processes.buffer.as_mut_ptr().cast::<u8>();
+        // SAFETY: both rows fit in the three-row buffer.
+        unsafe {
+            base.cast::<BasicProcessInformation>().write_unaligned(row(8));
+            base.add(size).cast::<BasicProcessInformation>().write_unaligned(row(0));
+        }
+        assert_eq!(processes.contains(3 * size, "FanControl.exe"), None);
+        // SAFETY: as above.
+        unsafe { base.cast::<BasicProcessInformation>().write_unaligned(row(size as u32)) };
+        assert_eq!(processes.contains(3 * size, "FanControl.exe"), Some(false));
+    }
 
     #[test]
     fn interrupted_enumeration_is_unknown() {

@@ -159,10 +159,28 @@ fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32
     }
 }
 
-/// Removes the task. The running engine is stopped first by the caller.
+/// Removes the task. The running engine is stopped first by the caller. A task that is already
+/// gone (a failed install, an earlier uninstall) counts as removed; any other scheduler or
+/// permission failure does not.
 pub fn uninstall() -> Result<String, String> {
-    schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
+    let definition = crate::win::system_dir().map(|dir| dir.join("Tasks").join(TASK_NAME));
+    let deleted = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
+    task_removed(deleted, || definition.ok_or_else(|| std::io::Error::other("no system folder"))?.try_exists())?;
     Ok("mdfan no longer starts at logon. No recorded hand-backs remain outstanding.".to_string())
+}
+
+/// Whether the task is gone: deleted now, or the delete failed because Task Scheduler has no
+/// definition for it (its file under System32\Tasks is absent). Scheduler error text is
+/// localized, so the file decides.
+fn task_removed(deleted: Result<String, String>, present: impl FnOnce() -> std::io::Result<bool>) -> Result<(), String> {
+    match deleted {
+        Ok(_) => Ok(()),
+        Err(error) => match present() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(error),
+            Err(check) => Err(format!("{error} (checking the task definition: {check})")),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +199,14 @@ mod tests {
         b.state = EngineState::Failed as u32;
         b.set_message("Unsupported board");
         assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));
+    }
+
+    #[test]
+    fn an_absent_task_counts_as_removed_and_other_failures_do_not() {
+        assert_eq!(task_removed(Ok(String::new()), || panic!("not checked")), Ok(()));
+        assert_eq!(task_removed(Err("ERROR: not found".into()), || Ok(false)), Ok(()));
+        assert_eq!(task_removed(Err("ERROR: Access is denied.".into()), || Ok(true)), Err("ERROR: Access is denied.".into()));
+        assert!(task_removed(Err("ERROR".into()), || Err(std::io::Error::other("denied"))).unwrap_err().contains("denied"));
     }
 
     #[test]

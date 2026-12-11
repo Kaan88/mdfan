@@ -1,0 +1,88 @@
+# Engine configuration reference
+
+One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the board default. The defaults below apply when **individual TOML keys are omitted**. An empty document parses as an empty configuration and releases assigned headers.
+
+## Top level
+
+| Key | Type and default | Meaning |
+|---|---|---|
+| `poll_interval_ms` | Integer, 1000 | Normal engine poll period, 500–5000 ms inclusive |
+| `[[sensor]]` | Array of tables, empty | Derived sensors, evaluated in order |
+| `[[profile]]` | Array of tables, empty | Named curves and response functions |
+| `[[channel]]` | Array of tables, empty | Assignments by zero-based chip channel index. Omitted physical headers use BIOS control |
+
+Sensor, profile and channel names must contain a non-whitespace character and fit in 31 UTF-8 bytes. References use exact, case-sensitive names. Sensor names must be unique among all sensors and built-ins. Profile names must be unique among profiles. Channel indices must be unique. Duplicate channel display names pass validation.
+
+## Sensors
+
+Each table requires `name` and `kind`. Enter the fields for the chosen kind.
+
+| `kind` | Required keys | Values |
+|---|---|---|
+| `time_average` | `source`, `time_window_seconds` | One source name and a window of 1–300 seconds |
+| `exponential_moving_avg` | `source`, `time_window_seconds` | Same inputs, with exponential weighting |
+| `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg` or `sum` |
+
+A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. There is no configured sensor-count validation limit. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
+
+## Profiles and functions
+
+| Key in `[[profile]]` | Required | Meaning |
+|---|---|---|
+| `name` | Yes | Profile name used by channel assignments |
+| `sensor` | Yes | One built-in or derived sensor name |
+| `speed_profile` | Yes | Nonempty array of `[temperature, duty]` pairs. Temperatures must be finite, strictly increasing and in 0–150 °C. Duty is an integer from 0 to 100 |
+| `function` | No | Nested response table. Omission uses the defaults below |
+
+A single point is valid. The runtime normalizes the curve to nondecreasing duty and inserts 100 °C / 100%, including when the file specifies less duty at 100 °C. For interpolation, timing and worked examples see [How profiles work](PROFILES.md).
+
+| Key in `[profile.function]` | Default | Meaning and allowed range |
+|---|---|---|
+| `step_size_min` | 2 | Skip smaller upward duty differences, 1–100 percentage points |
+| `step_size_max` | 100 | Maximum rise per tick, 0–100. Zero sets the maximum equal to the minimum |
+| `step_size_min_decreasing` | 0 | Downward minimum, 0–100. Zero reuses both upward sizes |
+| `step_size_max_decreasing` | 0 | Downward maximum per tick, 0–100. With a separate downward minimum, zero sets the maximum equal to that minimum |
+| `threshold_hopping` | true | Allows the inactivity latch to cross the temperature band and minimum duty difference |
+| `bypass_min_at_extremes` | false | Allows a sub-minimum duty change to a target of exactly 0% or 100%. Use a nonzero maximum at least as large as the minimum to keep latch changes within it |
+| `kind` | Identity | Nested table described below |
+
+The validator checks each size independently. If a nonzero maximum is smaller than its minimum, the latch can admit a sub-minimum change larger than that maximum. Choose matching bounds or use zero for a fixed step. Put the kind discriminator in its own table.
+
+```toml
+[profile.function.kind]
+f_type = "standard"
+deviance = 2.0
+response_delay = 3
+only_downward = false
+deviance_decreasing = 4.0
+response_delay_decreasing = 8
+ignore_hysteresis_at_limits = true
+```
+
+| Key in `[profile.function.kind]` | Default or requirement | Meaning |
+|---|---|---|
+| `f_type` | Required when the table is present | `identity` (Direct) or `standard` (Smoothed) |
+| `deviance` | Supply for Standard | Upward temperature band in °C, 0–20 |
+| `response_delay` | Supply for Standard | Upward delay in seconds, integer 0–255 |
+| `only_downward` | Supply for Standard | Boolean. When true, a rise bypasses temperature filtering. The engine also accepts the newest reading when its curve duty would stay within the downward minimum of the last applied duty |
+| `deviance_decreasing` | Inherits `deviance` | Downward band in °C, 0–20 |
+| `response_delay_decreasing` | Inherits `response_delay` | Downward delay in seconds, integer 0–255 |
+| `ignore_hysteresis_at_limits` | false | Bypass the temperature band after a sustained rise to the configured top end or fall to the bottom end |
+
+**Supply all three of `deviance`, `response_delay` and `only_downward` for Standard.** The parser currently accepts omissions, but the processor skips every tick if any is missing. A previously driven fan can remain at its last duty. With Identity, omit the Standard fields. Top-level, profile, function and channel tables reject unknown keys. The sensor and function-kind variant fields lack that strict unknown-key check.
+
+## Channels
+
+| Key in `[[channel]]` | Default or requirement | Meaning |
+|---|---|---|
+| `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). The current validator accepts unused indices within 0–15 and the engine skips them |
+| `name` | Required | Display name |
+| `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
+| `min_duty` | 0 | Minimum commanded duty in percent, integer 0–100. A pump with an assigned profile requires at least 50 |
+| `tach` | true | The connected fan supplies a speed signal. Use false for **No tach**. Speed display and stall monitoring also depend on the physical header’s tach capability |
+
+The supported board’s generated Default lists every header. CPU headers start on CPU with a 30% floor, pump headers on Pump with a 60% floor and system headers on BIOS with a zero floor. CPU, Pump and Case all use the 20-second CPU average, asymmetric Smoothed settings shown above, and 4-point rises / 2-point falls per tick with a one-point minimum in both directions.
+
+## Saving and migration
+
+Window and tray writers lock `configurations.lock` during store operations. Saved TOML and the selector use a newly created temporary file, sync and rename. If replacing a configuration that the window initially failed to load, Apply also attempts a sibling backup named `<name>.toml.bad-<pid>-<id>`. Hand edits to an active file should be saved as a complete replacement. Close and reopen the window before editing a hand-modified configuration. For initialization, rejected reloads and file naming see [Using mdfan](USING-MDFAN.md).

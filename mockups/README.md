@@ -1,10 +1,6 @@
-# mdfan mockups
+# Historical mdfan mockups
 
-Still-picture mockups of **mdfan**, the Windows fan-control app (`crates/fanctl`), redrawn with
-the same author's UI toolkit: a design proposal for a rebuilt interface. The current UI was called "a
-bit ugly and rudimentary"; these pictures are what a rebuild could look like, using the same
-toolkit's palettes, widgets and fonts and the app's brand colours (navy `#10162E`, teal
-`#12B5C9`, off-white `#F4F2EE`).
+These static drawings document the design work that preceded the rebuilt window. For the implemented pages, configuration guide and current demo images, see [Using mdfan](../docs/USING-MDFAN.md) and the [window screenshots](../crates/fanctl/screenshots).
 
 ```sh
 cd mockups
@@ -23,9 +19,7 @@ and five driven headers on the supported board (MSI MPG Z790 Carbon WiFi, NCT668
 sample data CPU_FAN, PUMP_FAN and SYS_FAN1 have a tach: the CPU fan, the Pump and Rear report
 speeds, and Front and Top show "no tach".
 
-**Not yet reviewed by the owner.** A worker agent drew the first set; a second pass by
-another agent made the usability changes listed under "Usability pass" below. Both looked at
-every PNG and iterated. The owner has seen the first set, not the second.
+The descriptions below refer to the historical drawings.
 
 ## Screens and files
 

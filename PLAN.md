@@ -1,6 +1,6 @@
-# fanctl-poc: plan
+# Historical plan for fanctl-poc
 
-> Historical working plan of the proof of concept (phases 1 and 2 are done; see the README for the state). Paths under `reference/` are local copies of third-party sources that are not committed: see [NOTICE.md](NOTICE.md) for where to get them.
+> Archived PoC design. The phases, example wiring and commands below describe the original experiment. Use the [README](README.md) for installation, recovery and current hardware verification, and [NOTICE.md](NOTICE.md) for the upstream sources.
 
 Goal: prove that a small Rust program can read and set fans on this machine without Fan Control. It's a proof of concept, not a replacement yet.
 

@@ -39,7 +39,8 @@ Record the CPU vendor and family separately from the board and chip.
    the CPU and pump headers and leaves the other headers to the BIOS.
    For a connected fan without a speed signal, check **No tach** on the Fans page and click
    **Apply**, or set `tach = false` in that fan’s `[[channel]]` entry. The setting defaults to true.
-3. The engine and the diagnostic CLI check the detected chip against that description before
+3. Exercise `Config::generic_for`, board-aware validation and the Fan Control importer with the new channel order. The importer uses `/lpc/<chip>/control/<index>` in chip order. Include a below-floor pump, a BIOS-only pump assigned via Find my fans, a tachless fan and an out-of-range index. Check the generated Default against the intended physical assignments. See [profile behavior](PROFILES.md) and [configuration validation](CONFIG.md).
+4. The engine and the diagnostic CLI check the detected chip against that description before
    enabling control. Keep the number of described channels within the driver's capacity and the
    shared status limit of 16. Run the read-only verification in step 4 before any writes.
 
@@ -98,7 +99,7 @@ when adding a CPU temperature source. Keep the NCT6687D and existing config test
 
 If the window changes, regenerate its headless PNGs with
 `cargo test -p fanctl -- --ignored shots`. When changing the status layout, bump the format
-version and mapping name and test the size, field offsets, and version refusal.
+version and mapping name for an incompatible layout and test the size, field offsets, and version refusal. The status v3 limit is 16 physical headers and 16 custom sensors. History v1 has 16 fan slots and 32 sensor slots including CPU and GPU. Verify both mappings reject incompatible readers and history uses board order after a configuration switch.
 
 ## 4. Verify on the board (owner only)
 
@@ -114,7 +115,7 @@ version and mapping name and test the size, field offsets, and version refusal.
 3. Prepare a config with appropriate profiles and floors for the verified header roles. Start the
    engine only after single-header control and restoration work. Verify the reported board,
    controls and roles in the window. Check pause, resume, and normal exit, including that the
-   fans return to BIOS auto. Keep the pump at 50% or higher.
+   fans return to BIOS auto. Verify Identify on a BIOS-controlled system header, loss and return of a sensor, Fan Control handover, and sleep/resume. Record mode readback after hand-back and any recovery needed. Keep the pump at 50% or higher. Separate the actual engine/installer results from fake-board test results in the board page.
 
 ## Pull request checklist
 

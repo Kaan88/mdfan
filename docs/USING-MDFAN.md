@@ -1,0 +1,76 @@
+# Using mdfan
+
+## Configurations and pending edits
+
+Open **Configurations** at the top of the navigation rail. Each named configuration is a complete set of fan assignments, curves, response settings, derived sensors and a poll interval. Use **New** to copy the saved configuration, then select the copy to work on it. You can rename a configuration, including the active one, and delete an inactive one. Names are case-insensitive Windows filename stems of 1–40 ASCII letters, digits, spaces, hyphens or underscores. Outer whitespace is trimmed and Windows device names are reserved.
+
+![Configuration switcher and saved configurations](../crates/fanctl/screenshots/configurations.png)
+
+Changes on Curves, Sensors and Fans accumulate together. **Apply** validates and saves them to the configuration being edited. **Revert** restores that window’s saved copy. Switching with pending edits offers to apply them to the original file or discard them. The engine tray’s **Configuration** submenu checks the last accepted name. A window with pending edits can prevent a tray switch. If the selector changes externally while edits are pending, resolve those edits on the original configuration.
+
+The files are in `%APPDATA%\mdfan\configs\`. The sibling `active.txt` contains the selected name without the extension. On initialization, if the selector is absent, mdfan uses an existing `configs\Default.toml`. If Default is absent too, it copies the old `config.toml` byte for byte, or generates board defaults when there is no legacy file. Only then does it write the selector. Migration keeps the original, including an invalid legacy file.
+
+The engine checks the selector and selected file every 500 ms independently of its hardware poll. Accepted edits take effect on a tick. Read, parse and validation failures during operation keep the last accepted configuration in memory. At startup there is no previous in-memory configuration, so a failed load on a supported board falls back to its built-in CPU and pump assignments. A syntactically valid but incomplete document can pass validation. For hand editing, save the whole document via atomic replacement and reload it in the window before making further edits. [TOML reference](CONFIG.md)
+
+## Fans and Find my fans
+
+Each row corresponds to a physical header. Assign a profile to enable control, enter a descriptive name and choose a minimum duty the connected fan can sustain. Choose **BIOS control** and Apply to release a previously assigned header. A controlled pump always has at least a 50% floor. Check **No tach** for a connected fan without an RPM signal. It can still follow PWM changes. A missing reading, a measured zero and a header configured with no tach have different meanings.
+
+**Identify** requests full duty on one header for about five seconds. The engine must be controlling. It saves the header before its first write and, after the test, returns to the profile or restores BIOS control for a previously unassigned header. Pause cancels the test. Observe the actual fan and speed response.
+
+1. Open **Find my fans** from Fans, or from the Overview prompt when there are BIOS-controlled headers. The guide starts with a copy of your current edits.
+2. Start the test for the displayed physical header. The guide can test an unassigned header too. It waits for the engine’s Identify countdown. If the engine stops or the request times out, resume control and retry.
+3. Answer whether a fan spun up. **No** stages BIOS control for that header, even if it previously had a profile. **Yes** lets you name it, select a profile or BIOS control, and correct the speed-signal suggestion. The suggested speed signal requires a valid baseline and a measured rise of at least 50 RPM. A fan already near full speed may still have a working tach.
+4. The suggested profile follows the CPU, pump or system role. If a system header needs a Case profile and none exists, **Create Case profile** uses the example Case curve on raw CPU package temperature. Check the pump minimum on Fans if you are assigning a previously unconfigured pump.
+5. Review the summary and load it into pending edits. Choose **Apply** to save or **Revert** to discard pending edits. Canceling the guide before accepting the summary discards the guide’s draft.
+
+![Find my fans review before applying assignments](../crates/fanctl/screenshots/find-fans-summary.png)
+
+## Stall alerts
+
+A controlled, tach-enabled header gets a 15-second grace period. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. Five seconds of valid positive speed clear an active alert. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
+
+## Sensors and history
+
+Use Sensors to add, rename or edit a derived sensor. For an average choose the source and seconds. For a mix choose the function and sources. Point a profile at the resulting name on Curves. The number on a live sensor comes from the running configuration. [Examples and missing-input behavior](PROFILES.md)
+
+**History** shows up to the last hour of the current engine session, including time when the window was closed. Select temperature and fan **Series**, switch fan measurements between duty and RPM, and choose 5, 15, 30 or 60 minutes. Hover for values. The default shows both raw temperatures and the first fan’s duty over five minutes. Fan duty here is the sampled chip PWM output. A sensor or RPM read that is unavailable leaves a gap. With polls slower than one second, skipped seconds also leave gaps. The engine keeps reading while paused.
+
+Raw temperatures and physical header readings survive an accepted configuration change. Fan labels update to the accepted names. Changing the derived sensor definitions invalidates earlier custom readings so a line cannot splice two definitions. Restarting the engine starts a new history. The ring is in memory and the engine log contains events rather than a recording of the graph.
+
+![Sensor editor and history graph](../crates/fanctl/screenshots/sensors.png)
+
+## Import from Fan Control
+
+In **Settings → Configuration → Import from Fan Control…**, select a JSON configuration from Fan Control’s `Configurations` folder. Read both **Carried over** and **Not carried**. **Cancel** preserves existing edits. **Use this** stages the converted configuration in place of pending edits. Inspect sensors, curves, assignments, tach settings and floors, then choose **Apply** or **Revert**. To preserve the existing configuration as another preset, copy it in Configurations first.
+
+| In the export | What mdfan does |
+|---|---|
+| Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum mixes. File, offset, unsupported sources, cycles and dependent curves are reported |
+| Graph, linear, flat duty | Converts to points on a percentage curve. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
+| Directional hysteresis, delays, ignore at limits | Imports supported response fields and uses mdfan’s sustained-window behavior |
+| Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
+| Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers use the leader’s step limits and keep their own minimum. Offset and proportional following have no equivalent |
+| Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
+| RPM-based, mix-of-curves, Trigger or Auto curves | Unsupported. Temperature mixes are a separate supported sensor feature |
+| Start/stop boosts, per-control offset, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
+
+## Engine, tray and recovery
+
+The **mdfan engine** scheduled task starts `mdfan-engine.exe` elevated at the installing user’s interactive logon. The task allows battery operation and has no execution time limit. The window’s **Start the engine** runs this task. The tray can open the window, switch configurations, pause, resume or exit. Opening the window again normally raises the existing one. Demo and live windows have separate single-instance mutexes.
+
+The engine checks the board identity before opening hardware and verifies chip name and capacity. If any configured sensor or profile reads GPU core, startup can wait up to 30 seconds for NVML, keeping control with the BIOS during the wait. An unavailable CPU or GPU reading then follows the missing-sensor rules. The default needs no GPU reading.
+
+During control, the engine saves each header before its first write. It tries to restore automatic mode when an assignment is removed, on Pause, Fan Control detection, tray Exit, a handled panic, uninstall and Windows session end. A paused engine retries failed hand-backs at roughly five-second intervals. It checks for `FanControl.exe` every hardware poll and resumes after that process exits if Fan Control caused the pause. A manual pause lasts until resumed. Pause mdfan before launching Fan Control to avoid a handover race. On wake the engine requests fresh writes at the next poll. There is no explicit hand-back on suspend.
+
+**If a fan stays at one duty after exit**, inspect the engine log and use the [owner recovery procedure](../README.md#upgrade-uninstall-and-recover). Forced termination and failed restore operations can leave manual mode active. A stale or missing status block cannot establish which mode the chip is in.
+
+For a manual installation, put all three release executables together in an administrator-writable-only Program Files folder. From an administrator terminal in that folder, `mdfan-engine install` registers and starts the task, `mdfan-engine stop` requests a graceful stop, and `mdfan-engine uninstall` requests a stop and removes the task. These commands accept `--quiet`. Closing the window only closes the editor.
+
+## Settings and updates
+
+Choose Acrylic (default), Mica or Off in **Appearance**. The window saves appearance and placement separately from fan configurations. **About** shows the version and links to the repository, config folder and logs.
+
+Automatic update checks default to on. A live window checks at startup at most once per 24 hours and also offers **Check now**. An offer is for a newer Windows x64 release with the expected installer filename and repository URL. The window checks the listed byte length (at most 128 MiB) and SHA-256 before asking Windows to elevate the installer. Save edits before choosing Install. The updater passes `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE`, closes the window after launch, and setup requests an unelevated reopen through Explorer. Check Overview and the engine log after the update.
+
+The `managed\mdfan` marker in Hub’s per-user data directory makes the window display **Updates are managed by Hub** and leave checking and installation to Hub. Demo mode disables updates. [Release assets and Hub manifest](RELEASING.md)

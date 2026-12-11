@@ -1,0 +1,44 @@
+# How profiles work
+
+A profile answers three questions. Which temperature matters? What duty should the fan reach at that temperature? How quickly should it get there? Choose the **input sensor**, draw the **curve**, and set the **response** on Curves. Assign the result to one or more headers on Fans. Choose **Apply** to save. A configuration contains all profiles, sensors and assignments together.
+
+![Input, curve points and directional response controls](../crates/fanctl/screenshots/curves-dark.png)
+
+## From temperature to fan duty
+
+1. Read CPU package and GPU core, then evaluate derived sensors in file order. A profile reads one of those values.
+2. **Direct** uses the current input each tick. **Smoothed** first decides which temperature has held long enough to use.
+3. Interpolate between curve points and round to the nearest whole percent. Below the first point, use its duty. The engine makes falling duty segments level, adds a 100 °C / 100% point, and never reduces duty farther along the curve.
+4. Apply the directional duty step rules. The first computed duty can go straight to its target. Later ticks can move partway, skip a small change or hold.
+5. Clamp the result to the individual fan’s minimum and the board’s pump minimum. Response state belongs to each assigned header. These floors affect the written duty, while the step calculation remembers the duty **before** the floor.
+
+For example, two system fans share a profile with points at 60 °C / 40% and 70 °C / 60%. At an accepted 65 °C the target is 50%. Once the response settles, a fan with a 30% minimum receives 50%, and one with a 55% minimum receives 55%. A header assigned **BIOS control** takes its duty from the motherboard. On the reference board the default CPU minimum is 30%, the configured pump minimum is 60%, and the independent pump safety floor is 50%.
+
+## Speed up, slow down and skip small changes
+
+A Smoothed profile tracks the last temperature it accepted. To speed up normally, every reading in the up window must exceed that temperature **plus** the up threshold. It accepts the **lowest** reading in that window. To slow down, every reading in the down window must fall below the accepted temperature **minus** the down threshold. It accepts the **highest** reading in that window. Equality with the threshold holds the previous target. The startup reading can establish an initial duty immediately.
+
+For example, start at an accepted 60 °C / 40%, with a 2 °C up threshold, 3-second up delay and 4-point up step at the normal one-second poll. Readings of 65, 67 and 66 °C sustain at least 65 °C. On the third sample the curve above targets 50%. The fan advances through 44%, 48%, then 50% if the target holds and the minimum step is one point. A single 67 °C spike surrounded by 60 °C readings does not meet that window. For a fall from an accepted 65 °C with a 4 °C threshold and eight-sample delay, eight readings at 60 °C qualify. A 2-point down limit then takes 50% through 48%, 46%, 44%, 42% and 40%.
+
+**Skip changes smaller than** sets the minimum difference from the last computed duty, in percentage points. With a 3-point minimum, a move from 40% to 42% normally holds. The optional threshold-hopping latch can admit a small sustained change after inactivity (normally about 30–60 seconds’ worth of ticks). TOML can also permit a final sub-minimum step to exactly 0% or 100%. The maximum step still applies. With hopping disabled the latch can reapply the last accepted temperature.
+
+**Skip the wait at the curve’s ends** relaxes the temperature threshold. The directional **delay and duty step limits still apply**. Suppose the last accepted input was 89 °C, the last drawn point is 90 °C / 100%, and the up band is 2 °C. With the option enabled, three readings at 90 °C satisfy a three-sample up delay and qualify for the endpoint even though the rise is only 1 °C. The lower endpoint works in the falling direction. The automatically added 100 °C point does not define this option’s endpoints. A single-point curve has no distinct pair of ends.
+
+Direct skips the temperature threshold and delay. Switching to Direct in the window retains the duty step settings, even though their editors disappear. Returning to Smoothed can restore its temperature settings from window memory. To follow a curve in one step on each tick, use a one-point minimum change and a 100-point maximum change in each direction.
+
+**Timing.** All duty steps are per engine tick. The window’s “% a second” label corresponds to the default 1,000 ms poll. At a 2,000 ms poll, a 4-point step gives roughly two percentage points per second. Delay windows use the configured duration divided by the poll period, rounded up to 1–255 samples. Sensor windows also count samples. An Identify test temporarily polls faster, which can speed up other fans’ responses.
+
+## Choosing the input
+
+- **CPU package** or **GPU core** responds to the corresponding raw reading.
+- **Time average** uses the mean of available samples in its window. At a one-second poll, a 20-second window holds up to 20 readings and starts with those available. For example, ten samples at 50 °C followed by ten at 70 °C give 60 °C.
+- **Exponential moving average** recomputes a weighted average over valid samples in the window, oldest first. With a three-sample window the weight of each new sample is ½. Readings of 50, 60 and 70 °C yield 62.5 °C.
+- **Mix** combines earlier sensors or raw inputs. For a shared case profile, take the maximum of a CPU average of 62 °C and a GPU average of 74 °C. The curve sees 74 °C. Other choices are minimum, arithmetic mean, sum (clamped to 0–150 °C) and delta (maximum minus minimum).
+
+## What happens when a sensor disappears?
+
+An absent or non-finite raw input feeding a profile counts as **100 °C**. A mix directly referencing an absent input returns 100 °C for the entire mix. A time average or EMA can still use the valid samples left in its window. It returns 100 °C once there are none. At one tick per second a full 20-sample CPU average can therefore take 20 missing samples to reach the fallback.
+
+A derived fallback is itself a numeric value. For example, a minimum mix of a failed average at 100 °C and a healthy sensor at 45 °C yields 45 °C. A maximum mix of those readings yields 100 °C. When a profile actually receives 100 °C, its normalized curve requests full duty **once the response accepts that input**. Hysteresis, delay and step limits can still hold or slow the output. See the [release review](review/REVIEW-2026-12-12.md) for cases that can suppress a rise indefinitely.
+
+The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.

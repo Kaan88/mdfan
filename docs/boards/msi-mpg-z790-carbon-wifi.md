@@ -8,9 +8,9 @@ The board mdfan was written for. Use this page as the template for a new board's
 | Super I/O | Nuvoton **NCT6687D**, chip ID `0xD592` (revision `0x92`), config ports `0x4E`/`0x4F`, HWM base `0x0A20` |
 | Variant note | LHM reports `nct6687d`. Later MSI boards (B840/B850/B860/X870/Z890) use the `NCT6687DR` variant with the same ID; LHM tells them apart by board model |
 | CPU temperature | Intel i7-14700KF: package temperature from MSRs `0x1A2` (TjMax) and `0x1B1` (package thermal status), via the PawnIO `IntelMSR` module |
-| GPU temperature | NVIDIA RTX 4070 Ti SUPER, core temperature from NVML (user mode, no driver needed) |
+| GPU temperature | NVIDIA RTX 4070 Ti SUPER, device 0 core temperature from the NVIDIA driver’s user-mode NVML library |
 | Access | PawnIO `LpcIO` module; every access holds `Global\Access_ISABUS.HTP.Method` |
-| Status | Read verified against HWiNFO. `set` / `release` reviewed against LHM, not yet run on hardware; the engine (`mdfan-engine.exe`) also not yet run against real fans |
+| Status | Diagnostic reads verified against HWiNFO. Manual writes, restoration and the controlling engine are built and unit-tested, not run on hardware |
 
 Firmware identity, read with `reg query` from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`:
 
@@ -51,7 +51,7 @@ The sequences (save the default, set manual, restore) are in `crates/fanctl-hw/s
 
 ## Evidence
 
-Fan readings from a historical `fanctl-poc --once` snapshot with Fan Control running its `balanced` profile.
+Fan readings from a historical `fanctl-poc --once` snapshot while Fan Control was running. Manual mode in this capture reflects the other controller. The first mdfan write and restore checks remain pending.
 
 ```
 Detected NCT6687D (chip ID 0xD592, revision 0x92) at 0x4E/0x4F, HWM base 0x0A20

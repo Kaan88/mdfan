@@ -30,7 +30,7 @@ use functions::{
     standard_pre_process, threshold_post_process, ChainData, LatchState, StandardState,
     ThresholdState,
 };
-use sensors::{resolve_sensor_slot, SampleWindow, SensorState};
+use sensors::{resolve_sensor_slot, SensorState};
 
 /// Temperature inputs for one tick; `None` when a reading is missing this tick. A missing
 /// reading is treated as 100 °C downstream (CoolerControl's `EMERGENCY_MISSING_TEMP`), so fans
@@ -270,23 +270,24 @@ impl Engine {
     pub fn reconfigure(&mut self, config: &Config) {
         let mut next = Engine::with_headers(config, self.headers);
         next.last_good = self.last_good;
+        let mut unchanged = std::collections::HashSet::from([
+            fanctl_core::config::SOURCE_CPU_PACKAGE.to_owned(),
+            fanctl_core::config::SOURCE_GPU_CORE.to_owned(),
+        ]);
         for sensor in &mut next.sensors {
-            let Some(sample_count) = sensor.window.as_ref().map(SampleWindow::sample_count) else {
-                continue;
-            };
-            let kept = self.sensors.iter().find(|old| {
-                old.name == sensor.name
-                    && old.kind == sensor.kind
-                    && old.window.as_ref().map(SampleWindow::sample_count) == Some(sample_count)
-            });
-            if let Some(old) = kept {
+            if self.poll_rate == next.poll_rate
+                && sensor.kind.sources().iter().all(|name| unchanged.contains(*name))
+                && let Some(old) = self.sensors.iter().find(|old| old.name == sensor.name && old.kind == sensor.kind)
+            {
                 sensor.window = old.window.clone();
+                unchanged.insert(sensor.name.clone());
             }
         }
         for (index, channel) in next.channels.iter_mut().enumerate() {
             let Some(new_channel) = channel else { continue };
             let Some(old_channel) = self.channels[index].as_ref() else { continue };
-            let same_profile = self.poll_rate == next.poll_rate
+            let same_profile = unchanged.contains(&next.profiles[new_channel.profile_index].config.sensor)
+                && self.poll_rate == next.poll_rate
                 && self.profiles[old_channel.profile_index].config
                     == next.profiles[new_channel.profile_index].config;
             if same_profile {
@@ -1364,6 +1365,22 @@ mod tests {
         let output = runner.tick(Some(40.0), Some(40.0));
         let cpu_avg = sensor_value(output, "CPU Avg");
         assert!((cpu_avg - 40.0).abs() < 1e-6, "the NaN tick was skipped, not averaged in: {cpu_avg}");
+    }
+
+    #[test]
+    fn redefining_a_source_resets_its_distant_window_and_profile() {
+        let mut cfg = Config::example();
+        cfg.sensors.push(CustomSensor { name: "Outer".into(), kind: SensorKind::TimeAverage {
+            source: cfg.sensors[2].name.clone(), time_window_seconds: 20,
+        } });
+        cfg.profiles[0].sensor = "Outer".into();
+        let mut runner = Runner::new(&cfg);
+        for _ in 0..20 { runner.tick(Some(40.0), Some(40.0)); }
+        cfg.sensors[0].kind = SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 5 };
+        runner.engine.reconfigure(&cfg);
+        let output = runner.tick(Some(40.0), Some(100.0));
+        assert_eq!(sensor_value(output, "Outer"), 100.0);
+        assert_eq!(output.channels[0].applied_duty, Some(100));
     }
 
     #[test]

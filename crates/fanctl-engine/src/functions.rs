@@ -23,7 +23,7 @@ use fanctl_core::config::{Function, FunctionKind};
 use crate::curve::interpolate_profile;
 use crate::ProcessedProfile;
 
-const MIN_TEMP_HIST_STACK_SIZE: u8 = 1;
+const MIN_TEMP_HIST_STACK_SIZE: usize = 1;
 const MAX_DUTY_SAMPLE_SIZE: usize = 20;
 const DEFAULT_MAX_NO_DUTY_SET_SECONDS: f64 = 30.;
 const MIN_NO_DUTY_SET_SECONDS: f64 = 30.;
@@ -86,8 +86,8 @@ pub(crate) fn ignore_hysteresis_at_limits(function: &Function) -> bool {
 }
 
 fn window_len(response_delay_secs: u8, poll_rate: f64) -> usize {
-    let len = (f64::from(response_delay_secs) / poll_rate).ceil() as u8;
-    usize::from(MIN_TEMP_HIST_STACK_SIZE.max(len))
+    let len = (f64::from(response_delay_secs) / poll_rate).ceil() as usize;
+    MIN_TEMP_HIST_STACK_SIZE.max(len)
 }
 
 /// The up and down response windows, in poll cycles. Derived once when a profile is scheduled.
@@ -115,8 +115,7 @@ pub(crate) struct StandardState {
     /// How many of the newest readings a rise / a fall must hold for (mdfan addition).
     up_window: usize,
     down_window: usize,
-    /// The last temperature a duty was computed from; `0.` is the "nothing applied yet"
-    /// sentinel, exactly as in CoolerControl.
+    /// Last accepted temperature. The empty history identifies an unseeded state.
     pub(crate) last_applied_temp: f64,
     last_applied_duty: Option<u8>,
 }
@@ -212,51 +211,18 @@ pub(crate) fn standard_pre_process(
     data: &mut ChainData,
     source_value: Option<f64>,
 ) {
-    fill_temp_stack(state, source_value);
-
-    if state.temp_hist_stack.len() > state.ideal_stack_size {
-        state.temp_hist_stack.pop_front();
-    } else if state.last_applied_temp == 0.
-        && state.temp_hist_stack.len() < state.ideal_stack_size
-    {
-        // Very first run after boot/wakeup, let's apply something right away
-        if let Some(&temp_to_apply) = state.temp_hist_stack.front() {
-            data.temp = Some(temp_to_apply);
-            state.last_applied_temp = temp_to_apply;
-        }
+    let reading = source_value.unwrap_or(EMERGENCY_MISSING_TEMP);
+    let first = state.temp_hist_stack.is_empty();
+    state.temp_hist_stack.push_back(reading);
+    if first {
+        state.last_applied_temp = reading;
+        data.temp = Some(reading);
         return;
     }
-
-    apply_hysteresis(state, data);
-}
-
-/// CoolerControl's `fill_temp_stack`.
-///
-/// NOTE(port): the first-application branch is seeded from the source device's reading history
-/// (`temp_tail`). This engine keeps no device history, so the stack starts with this tick's
-/// reading and fills as ticks arrive — the same shape CoolerControl has on a just-started daemon
-/// where the history is shorter than the stack.
-fn fill_temp_stack(state: &mut StandardState, source_value: Option<f64>) {
-    if state.last_applied_temp == 0. {
-        // this is needed for the first application
-        state.temp_hist_stack.clear();
-        match source_value {
-            Some(current_temp_celsius) => {
-                state.temp_hist_stack.push_back(current_temp_celsius);
-            }
-            None => {
-                // The temperature sensor is missing: the emergency temp applies right away.
-                state.temp_hist_stack.push_back(EMERGENCY_MISSING_TEMP);
-            }
-        }
-    } else {
-        let current_temp_celsius = source_value.unwrap_or(EMERGENCY_MISSING_TEMP);
-        state.temp_hist_stack.push_back(current_temp_celsius);
+    if state.temp_hist_stack.len() > state.ideal_stack_size {
+        state.temp_hist_stack.pop_front();
     }
-    debug_assert!(
-        !state.temp_hist_stack.is_empty(),
-        "temp stack must not be empty after fill"
-    );
+    apply_hysteresis(state, data);
 }
 
 /// CoolerControl's `apply_hysteresis`, with mdfan's decision rule.
@@ -285,7 +251,10 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
     let last = state.last_applied_temp;
     let held = held_temp(state);
     let at_curve_limit = held_at_curve_limit(state, data);
-    if data.safety_latch_triggered {
+    if at_curve_limit.is_some() || held > last + deviance_up || held < last - deviance_down || (held >= 100.0 && held > last) {
+        data.temp = Some(held);
+        state.last_applied_temp = held;
+    } else if data.safety_latch_triggered {
         if data.profile.config.function.threshold_hopping {
             // Hop over the band: apply whatever level has held, however small the change.
             data.temp = Some(held);
@@ -294,9 +263,7 @@ fn apply_hysteresis(state: &mut StandardState, data: &mut ChainData) {
             // Re-apply the last applied temp, which keeps the hysteresis thresholds.
             data.temp = Some(last);
         }
-    } else if at_curve_limit.is_some() || held > last + deviance_up || held < last - deviance_down {
-        data.temp = Some(held);
-        state.last_applied_temp = held;
+
     } else if should_continue_stepping(state, data) {
         // Replay the accepted temp so the step limiter can take its
         // next step. The stack and last_applied_temp stay untouched,
@@ -382,7 +349,8 @@ fn should_bypass_for_upward_temp(state: &mut StandardState, data: &mut ChainData
         } else {
             function.step_size_min_decreasing
         };
-        target_duty > last_applied_duty.saturating_sub(step_decrease_min)
+        (newest_temp_celsius >= state.last_applied_temp || target_duty >= last_applied_duty)
+            && target_duty > last_applied_duty.saturating_sub(step_decrease_min)
     };
     if temp_rising || duty_not_dropping() {
         state.temp_hist_stack.clear();
@@ -1473,6 +1441,23 @@ mod tests {
         };
         let size = calc_ideal_stack_size(&function, 1.0);
         assert_eq!(size, usize::from(MIN_TEMP_HIST_STACK_SIZE));
+    }
+
+    #[test]
+    fn full_response_delay_and_first_sample_are_representable() {
+        assert_eq!(super::window_len(255, 0.5), 510);
+        let mut profile = bypass_profile(5, linear_curve());
+        profile.config.function.threshold_hopping = false;
+        let mut state = StandardState::new(1);
+        let mut data = bypass_test_data(&profile);
+        data.safety_latch_triggered = true;
+        super::standard_pre_process(&mut state, &mut data, Some(90.0));
+        assert_eq!(data.temp, Some(90.0));
+        let mut state = StandardState::new(4);
+        super::standard_pre_process(&mut state, &mut data, Some(0.0));
+        data.temp = None;
+        super::standard_pre_process(&mut state, &mut data, Some(80.0));
+        assert_ne!(data.temp, Some(80.0));
     }
 
     #[test]

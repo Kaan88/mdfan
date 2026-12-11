@@ -42,3 +42,5 @@ The engine remembers the last finite CPU and GPU readings separately. A missing 
 On the first poll beyond three seconds, every controlled profile depending on the failed source commands **100% immediately**. A source with no good sample enters this state on its first control tick. The failure propagates through averages, EMA and every mix. A healthy 45 °C input in a minimum mix cannot mask a failed input. Unaffected profiles keep their normal response. When valid readings return, normal filtering and downward step limits resume from full duty.
 
 The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.
+
+Response windows start with the first valid temperature, including zero. At a 500 ms poll, a 255-second delay spans 510 polls. Changing a sensor source resets every dependent average and profile response.

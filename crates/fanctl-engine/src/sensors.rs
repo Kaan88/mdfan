@@ -50,9 +50,6 @@ impl SampleWindow {
         }
     }
 
-    pub(crate) fn sample_count(&self) -> usize {
-        self.sample_count
-    }
 
     fn push(&mut self, sample: Option<f64>) {
         debug_assert!(self.sample_count >= 1);

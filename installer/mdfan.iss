@@ -74,6 +74,10 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
+[UninstallDelete]
+; Written by the standalone updater's waiter after Setup exits.
+Type: files; Name: "{app}\update-result.txt"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"; Tasks: desktopicon

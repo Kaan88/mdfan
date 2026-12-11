@@ -369,6 +369,16 @@ impl FanApp {
 
     pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
         self.refresh_hub();
+        if !self.settings.demo
+            && let Some(failed) = update::failed_update()
+        {
+            // Reported by the elevated waiter after the window closed for the update: open on
+            // Settings so the result is the first thing shown.
+            self.settings.status = failed;
+            self.settings.error = true;
+            self.page = super::Page::Settings;
+            return;
+        }
         if !self.settings.can_update() {
             return;
         }

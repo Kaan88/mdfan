@@ -24,6 +24,8 @@ const MANIFEST_URL: &str = "https://github.com/Kaan88/mdfan/releases/latest/down
 const MAX_SETUP_BYTES: u64 = 128 * 1024 * 1024;
 const SETUP_MUTEX: &str = r"Global\mdfan-setup";
 const SETUP_ARGS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE";
+/// Written into the installation folder by the elevated waiter once Setup has exited.
+pub const RESULT_FILE: &str = "update-result.txt";
 
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -164,8 +166,12 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
     // A system process owns the wait so Setup can replace this helper. Only fixed program
     // text reaches the interpreter. The two paths are native data in the child's environment.
     let script = include_str!("../../../installer/run-staged-update.ps1");
+    let result = root.join(RESULT_FILE);
+    let _ = fs::remove_file(&result);
     let mut waiter = powershell()?.arg(script).env("MDFAN_VERIFIED_SETUP", &path)
-        .env("MDFAN_SETUP_ARGS", SETUP_ARGS).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        .env("MDFAN_SETUP_ARGS", SETUP_ARGS).env("MDFAN_UPDATE_RESULT", &result)
+        .env("MDFAN_UPDATE_VERSION", offer.version.to_string())
+        .stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let mut line = String::new();
     io::BufReader::new(waiter.stdout.take().unwrap()).read_line(&mut line).map_err(|e| e.to_string())?;
     if line.trim() != "started" {
@@ -174,6 +180,27 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
     }
     let _ = dir.keep(); // The waiter's finally block owns these two exact paths.
     Ok(())
+}
+
+/// The outcome of the last standalone update, recorded by the waiter after the window closed:
+/// a message when Setup failed and this window is still older than the version it installed.
+pub fn failed_update() -> Option<String> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_owned();
+    let text = fs::read_to_string(dir.join(RESULT_FILE)).ok()?;
+    failed_update_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)
+}
+
+fn failed_update_message(text: &str, current: &Version) -> Option<String> {
+    let field = |name: &str| text.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('=')).map(str::trim);
+    let version = Version::parse(field("version")?).ok()?;
+    if version <= *current {
+        return None; // Installed after all, or an older record.
+    }
+    match field("exit") {
+        Some("0") => None,
+        Some("") | None => Some(format!("The update to mdfan {version} did not finish: Setup could not be started or waited for. mdfan {current} is still installed.")),
+        Some(code) => Some(format!("The update to mdfan {version} failed: Setup exited with code {code}. mdfan {current} is still installed; see the engine log or run the installer again.")),
+    }
 }
 
 fn verify_setup(path: &Path, setup: &Download) -> Result<(), String> {
@@ -331,12 +358,31 @@ windows-x86_64.size: 3\n";
             } else {
                 fs::write(&path, b"invalid executable").unwrap();
             }
+            let record = root.path().join(RESULT_FILE);
             let result = powershell().unwrap().arg(include_str!("../../../installer/run-staged-update.ps1"))
-                .env("MDFAN_VERIFIED_SETUP", &path).env("MDFAN_SETUP_ARGS", "/d /c exit 0").output().unwrap();
+                .env("MDFAN_VERIFIED_SETUP", &path).env("MDFAN_SETUP_ARGS", "/d /c exit 3")
+                .env("MDFAN_UPDATE_RESULT", &record).env("MDFAN_UPDATE_VERSION", "9.9.9").output().unwrap();
             assert_eq!(result.status.success(), valid);
             assert!(!dir.exists());
             assert!(sibling.exists());
+            // Setup's own exit code reaches the durable record, written after cleanup.
+            let text = fs::read_to_string(&record).unwrap();
+            let expected = if valid { "exit=3" } else { "exit=\r\n" };
+            assert!(text.contains("version=9.9.9") && text.contains(expected), "{text:?}");
+            let current = Version::parse("1.0.0").unwrap();
+            assert!(failed_update_message(&text, &current).unwrap().contains("9.9.9"));
         }
+    }
+
+    #[test]
+    fn a_failed_update_is_reported_until_the_newer_version_runs() {
+        let current = Version::parse("1.2.2").unwrap();
+        let failed = failed_update_message("version=1.2.3\r\nexit=1\r\n", &current).unwrap();
+        assert!(failed.contains("1.2.3") && failed.contains("code 1") && failed.contains("1.2.2"));
+        assert!(failed_update_message("version=1.2.3\r\nexit=\r\n", &current).unwrap().contains("did not finish"));
+        assert!(failed_update_message("version=1.2.3\r\nexit=0\r\n", &current).is_none());
+        assert!(failed_update_message("version=1.2.3\r\nexit=1\r\n", &Version::parse("1.2.3").unwrap()).is_none());
+        assert!(failed_update_message("garbage", &current).is_none());
     }
 
     #[test]

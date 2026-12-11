@@ -40,6 +40,7 @@ target\release\mdfan.exe --demo           # the window with sample data, no hard
 |---|---|
 | `crates/fanctl-hw` | hardware access: PawnIO, Super I/O detection, chip register maps, CPU/GPU temperatures. **Board-specific; your work goes here** |
 | `crates/fanctl-core` | config format, validation, the shared-memory status block (the contract between engine and UI) |
+| `crates/fanctl-core/src/fancontrol_import.rs` | pure converter from Fan Control JSON to a validated mdfan config and import notes |
 | `crates/fanctl-engine` | the CoolerControl engine port; pure logic, board-independent |
 | `crates/fanctl` | the window, `mdfan.exe` (markdown-shared-rs toolkit; follow that toolkit's `docs/PORTING.md`) |
 | `crates/fanctld` | the engine process, `mdfan-engine.exe`: runs elevated from the "mdfan engine" logon task, drives the fans, owns the tray icon; never run it yourself |

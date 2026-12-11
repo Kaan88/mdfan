@@ -4,4 +4,5 @@
 
 pub mod config;
 pub mod control;
+pub mod fancontrol_import;
 pub mod status;

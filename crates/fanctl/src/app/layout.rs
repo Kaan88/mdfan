@@ -67,6 +67,8 @@ pub struct Layout {
     // Curves
     pub selector: Rect,
     pub segs: Vec<Rect>,
+    pub profile_picker: Rect,
+    pub import: Rect,
     pub drives: Rect,
     pub stacked: bool,
     pub plot_card: Rect,
@@ -176,6 +178,8 @@ impl Layout {
             grid: logic::fan_grid(Rect::default(), 0),
             selector: Rect::default(),
             segs: Vec::new(),
+            profile_picker: Rect::default(),
+            import: Rect::default(),
             drives: Rect::default(),
             stacked: false,
             plot_card: Rect::default(),
@@ -311,13 +315,22 @@ impl Layout {
         self.bottom = self.footer_top;
         let sel_y = self.content.y + 50.0;
         let labels: Vec<&str> = app.edit.profiles.iter().map(|profile| profile.name.as_str()).collect();
+        let import_w = button::width(p, super::import::LABEL, Kind::Secondary);
+        let mut import_x = left;
         if !labels.is_empty() {
-            // The picker keeps most of the row; the rest says what the profile drives.
-            let bar_w = segments::bar_width(p, &labels).min((width * 0.6).max(120.0));
-            self.selector = Rect::new(left, sel_y, bar_w, 30.0);
-            self.segs = segments::selector_rects(p, self.selector, &labels);
+            let available = (width * 0.6).min(width - import_w - 12.0);
+            let bar_w = segments::bar_width(p, &labels);
+            if bar_w <= available {
+                self.selector = Rect::new(left, sel_y, bar_w, 30.0);
+                self.segs = segments::selector_rects(p, self.selector, &labels);
+                import_x = self.selector.right() + 12.0;
+            } else {
+                self.profile_picker = Rect::new(left, sel_y, available.min(236.0), 30.0);
+                import_x = self.profile_picker.right() + 12.0;
+            }
         }
-        let drives_x = if self.selector.w > 0.0 { self.selector.right() + 18.0 } else { left };
+        self.import = Rect::new(import_x, sel_y, import_w, 30.0);
+        let drives_x = self.import.right() + 16.0;
         self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
 
         let stacked = width < STACK_BELOW;
@@ -565,12 +578,14 @@ impl Layout {
     /// a target that is hit-tested elsewhere (the caption buttons, the rail, a chip's button).
     pub fn rect_of(&self, t: T) -> Option<Rect> {
         Some(match t {
-            T::Caption(_) | T::Rail => return None,
+            T::Caption(_) | T::Rail | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
             T::ChipSource(i) => self.s_chips.get(i).copied().unwrap_or_default(),
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
+            T::ProfilePicker => self.profile_picker,
+            T::Import => self.import,
             T::Graph => self.plot,
             T::PointTemp => self.point_temp,
             T::PointDuty => self.point_duty,

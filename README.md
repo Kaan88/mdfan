@@ -112,6 +112,20 @@ panic, the end of the Windows session) gives the fans back by itself.
 Honest status: the engine has not yet run against real fans. Taking and giving back headers is unit-tested against a
 fake board; the first hardware run is the owner's.
 
+## Moving from Fan Control
+
+Open **Curves → Import from Fan Control…** and choose a configuration JSON from Fan Control's
+`Configurations` folder. Review the **Carried over** and **Not carried** lists, then click
+**Use this** to stage the imported settings. This replaces any pending edits. Review the
+profiles, sensors and header assignments, then click **Apply** to save or **Revert** to discard.
+**Cancel** closes the import review without changing your edits.
+
+The importer maps NCT6687D controls by hardware ID. It carries graph, linear and flat curves,
+sync assignments, compatible temperature sensors, hysteresis, ramp rates and per-header minimums.
+Disabled controls and headers whose curves cannot be imported stay on BIOS control. Mix curves,
+start/stop settings and optional missing-sensor behavior appear in the review. mdfan uses its
+100 °C failsafe for missing readings.
+
 ## Building and running
 
 Requirements: Windows 10/11 x64, Rust (edition 2024), and the [PawnIO](https://github.com/namazso/PawnIO) driver

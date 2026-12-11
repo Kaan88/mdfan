@@ -18,6 +18,7 @@
 mod curves;
 mod fans;
 mod icon;
+mod import;
 mod layout;
 mod overview;
 mod sensors;
@@ -62,6 +63,7 @@ const WAIT: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 pub enum Message {
     Started(Result<(), String>),
+    ImportReady(Result<fanctl_core::fancontrol_import::Import, String>),
 }
 
 /// A caption button of the title row (the toolkit's `WinButton` is not `Hash`).
@@ -96,6 +98,8 @@ pub enum T {
     FanRow(usize),
     // Curves
     Profile(usize),
+    ProfilePicker,
+    Import,
     Graph,
     PointTemp,
     PointDuty,
@@ -130,6 +134,9 @@ pub enum T {
     // The footer
     Apply,
     Revert,
+    ImportScope,
+    ImportCancel,
+    ImportUse,
 }
 
 /// The response's eight number fields, in the order the layout places them.
@@ -160,7 +167,8 @@ const NUMBERS: [T; 11 + CHANNEL_COUNT] = [
 ];
 /// Every drop-down: the curve's input, the kind of response, the sensor editor's, and each
 /// header's profile.
-const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = [
+const PROFILE_PICKER_SLOT: usize = 6 + CHANNEL_COUNT;
+const DROPDOWNS: [T; 7 + CHANNEL_COUNT] = [
     T::InputDd,
     T::ResponseKind,
     T::SensorKind,
@@ -175,6 +183,7 @@ const DROPDOWNS: [T; 6 + CHANNEL_COUNT] = [
     T::ChanProfile(5),
     T::ChanProfile(6),
     T::ChanProfile(7),
+    T::ProfilePicker,
 ];
 /// Every text field: the sensor's name and each header's.
 const TEXTS: [T; 1 + CHANNEL_COUNT] = [
@@ -229,6 +238,8 @@ impl T {
         Some(match self {
             T::Pause | T::BannerAction | T::FanRow(_) => Page::Overview,
             T::Profile(_)
+            | T::ProfilePicker
+            | T::Import
             | T::Graph
             | T::PointTemp
             | T::PointDuty
@@ -254,7 +265,8 @@ impl T {
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::Identify(_) => Page::Fans,
-            T::Caption(_) | T::Rail | T::Apply | T::Revert => return None,
+            T::Caption(_) | T::Rail | T::Apply | T::Revert
+            | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
         })
     }
 
@@ -285,6 +297,7 @@ impl T {
             T::MixFn => 4,
             T::AddSource => 5,
             T::ChanProfile(i) => 6 + usize::from(i),
+            T::ProfilePicker => PROFILE_PICKER_SLOT,
             _ => return None,
         })
     }
@@ -315,6 +328,7 @@ impl T {
                 | T::BannerAction
                 | T::FanRow(_)
                 | T::Profile(_)
+                | T::Import
                 | T::RemovePoint
                 | T::SensorRow(_)
                 | T::AddSensor
@@ -352,6 +366,7 @@ pub struct FanApp {
     /// Why the last Apply was refused.
     errors: Vec<String>,
     pub pending: Pending,
+    import_dialog: Option<import::ImportDialog>,
     // Selections.
     pub cur_profile: usize,
     /// The Standard responses switched to Direct this session, by profile, so going back to
@@ -455,6 +470,7 @@ impl FanApp {
             load_error,
             errors: Vec::new(),
             pending: Pending::default(),
+            import_dialog: None,
             cur_profile: 0,
             response_memory: logic::ResponseMemory::default(),
             cur_sensor: None,
@@ -589,6 +605,10 @@ impl FanApp {
         let options = self.sensor_options(missing.as_deref());
         let selected = self.sensor_option_index(&sensor).unwrap_or(options.len() - 1);
         self.dds[0] = Dropdown::new(options, selected);
+        self.dds[PROFILE_PICKER_SLOT] = Dropdown::new(
+            self.edit.profiles.iter().enumerate().map(|(i, profile)| (i, profile.name.clone())),
+            self.cur_profile,
+        );
         self.sync_response();
         self.sync_point_fields();
     }
@@ -879,6 +899,7 @@ impl FanApp {
     /// A choice in one of the drop-downs.
     fn choose(&mut self, t: T, choice: usize) {
         match t {
+            T::ProfilePicker => self.select_profile(choice),
             T::InputDd => {
                 let value = self.sensor_option_value(choice);
                 // The "(missing: …)" entry names no source: choosing it changes nothing.
@@ -1764,8 +1785,10 @@ impl FanApp {
                 if let Some(i) = mdshared_ui::segments::selector_at(&layout.segs, x, y) {
                     return Some(T::Profile(i));
                 }
-                if let Some(hit) = check(T::RemovePoint) {
-                    return Some(hit);
+                for t in [T::Import, T::RemovePoint] {
+                    if let Some(hit) = check(t) {
+                        return Some(hit);
+                    }
                 }
             }
             Page::Sensors => {
@@ -1863,6 +1886,7 @@ impl FanApp {
                 self.select_profile(k);
                 cx.request_redraw_all();
             }
+            T::Import => self.begin_import(cx),
             T::RemovePoint => {
                 self.remove_point();
                 cx.request_redraw_all();
@@ -2094,6 +2118,10 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(mut dialog) = self.import_dialog.take() {
+            dialog.draw(p, self, page, window_focused);
+            self.import_dialog = Some(dialog);
+        }
         self.focus.end_frame();
         self.layout = Some(layout);
     }
@@ -2115,7 +2143,7 @@ impl FanApp {
                 for i in 0..layout.segs.len() {
                     stops.push(T::Profile(i));
                 }
-                stops.extend([T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
+                stops.extend([T::ProfilePicker, T::Import, T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
                 stops.extend(RESPONSE);
                 stops.push(T::ResponseKind);
             }
@@ -2331,6 +2359,11 @@ impl App for FanApp {
                 self.rebuild_overview();
                 cx.request_redraw_all();
             }
+            Message::ImportReady(result) => {
+                self.show_import(result);
+                self.update_ime(cx);
+                cx.request_redraw_all();
+            }
         }
     }
 
@@ -2399,6 +2432,9 @@ impl App for FanApp {
 
 impl FanApp {
     fn handle_event(&mut self, cx: &mut Cx<'_, Message>, e: Event, layout: &mut Option<Layout>) {
+        if self.import_event(cx, &e) {
+            return;
+        }
         if press::is_lost(&e) {
             self.let_go();
         }

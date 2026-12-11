@@ -11,6 +11,7 @@ mod render {
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
     use fanctl_core::config::{Config, FunctionKind};
+    use fanctl_core::fancontrol_import;
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
@@ -55,6 +56,29 @@ mod render {
             *deviance = Some(2.5);
         }
         app.refresh_edits_for_test(now);
+    }
+
+    fn import_review() -> FanApp {
+        let json = br#"{"FanControl":{
+            "FanCurves":[
+                {"Name":"CPU curve","SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/22","NickName":"CPU Package"},
+                 "Points":["27,24","62,51","87,100"]},
+                {"Name":"Rear follows CPU","SelectedControl":{"Identifier":"/lpc/nct6687d/control/0"}},
+                {"Name":"Case mix","SelectedFanCurves":[{"Name":"CPU curve"},{"Name":"Rear follows CPU"}]}
+            ],
+            "Controls":[
+                {"NickName":"CPU fan","Enable":true,"Identifier":"/lpc/nct6687d/control/0",
+                 "SelectedFanCurve":{"Name":"CPU curve"},"MinimumPercent":26,"SelectedStart":41},
+                {"NickName":"Rear","Enable":true,"Identifier":"/lpc/nct6687d/control/2",
+                 "SelectedFanCurve":{"Name":"Rear follows CPU"},"MinimumPercent":33},
+                {"NickName":"Front","Enable":false,"Identifier":"/lpc/nct6687d/control/3"}
+            ]
+        }}"#;
+        let import = fancontrol_import::from_json(json).unwrap();
+        let config = Config { channels: logic::expand_channels(import.config.channels.clone()), ..import.config.clone() };
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.show_import(Ok(import));
+        app
     }
 
     #[test]
@@ -112,6 +136,9 @@ mod render {
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
+                if tag.is_empty() {
+                    render(&mut import_review(), Page::Curves, "import-summary", dark, &dir, size);
+                }
 
                 // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
                 render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);

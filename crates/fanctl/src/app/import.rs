@@ -19,13 +19,14 @@ pub(super) const LABEL: &str = "Import from Fan Control…";
 impl FanApp {
     pub(super) fn begin_import(&self, cx: &mut Cx<'_, Message>) {
         let proxy = cx.proxy();
+        let board = self.description();
         platform::pick_files_async(None, "Fan Control JSON", &["json"], move |paths| {
             let result = match paths.as_slice() {
                 [] => return,
                 [path] if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) => {
                     std::fs::read(path)
                         .map_err(|e| format!("Could not read the selected JSON file. {e}"))
-                        .and_then(|bytes| fancontrol_import::from_json(&bytes))
+                        .and_then(|bytes| fancontrol_import::from_json(&bytes, board))
                 }
                 _ => Err("Select one Fan Control .json file.".into()),
             };
@@ -59,7 +60,7 @@ impl FanApp {
 
     fn stage_import(&mut self, config: Config) {
         self.edit = Config {
-            channels: logic::expand_channels(config.channels),
+            channels: logic::expand_channels(config.channels, self.description()),
             ..config
         };
         self.cur_profile = 0;
@@ -365,10 +366,11 @@ fn draw_list(p: &mut Painter, pal: &Palette, column: Rect, notes: &[Note], scrol
 mod tests {
     use super::*;
     use crate::demo::DemoStatus;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
 
     #[test]
     fn cancel_preserves_the_edit_and_use_stages_it_for_apply_or_revert() {
-        let original = Config::balanced();
+        let original = Config::example();
         let mut app = FanApp::new(
             original.clone(),
             false,
@@ -380,14 +382,14 @@ mod tests {
         app.sync_all();
         let pending = app.edit.clone();
         let input = br#"{"FanControl":{"FanCurves":[{"Name":"Flat","Percent":42}],"Controls":[]}}"#;
-        app.show_import(fancontrol_import::from_json(input));
+        app.show_import(fancontrol_import::from_json(input, Some(TEST_BOARD)));
         app.finish_import(false);
         assert_eq!(app.edit, pending);
-        app.show_import(fancontrol_import::from_json(input));
+        app.show_import(fancontrol_import::from_json(input, Some(TEST_BOARD)));
         app.finish_import(true);
         assert_eq!(app.saved, original);
         assert_eq!(app.edit.profiles[0].name, "Flat");
-        assert_eq!(app.edit.channels.len(), fanctl_core::config::CHANNEL_COUNT);
+        assert_eq!(app.edit.channels.len(), TEST_BOARD.headers.len());
         assert!(logic::apply_enabled(&app.pending));
         app.do_revert();
         assert_eq!(app.edit, original);

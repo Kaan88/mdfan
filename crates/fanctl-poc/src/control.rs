@@ -15,18 +15,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPPROCESS,
 };
 
-use fanctl_hw::nct6687d::Nct6687D;
-use fanctl_hw::superio::{LpcPort, detect_nct6687d};
-use fanctl_hw::pawnio::PawnDll;
+use fanctl_core::board::BoardDescription;
+use fanctl_hw::chip::{ChannelReading, Chip, SavedChannel, pwm_percent};
 use fanctl_hw::isa_mutex::IsaBusMutex;
-use crate::{CHANNELS, CTRL_C_PRESSED, DETECT_MUTEX_TIMEOUT_MS, RESTORE_DONE, UPDATE_MUTEX_TIMEOUT_MS};
+use crate::{CTRL_C_PRESSED, RESTORE_DONE, UPDATE_MUTEX_TIMEOUT_MS};
 
-/// The pump header (`PUMP_FAN`, idx 1) has a higher minimum (PLAN.md).
-pub const PUMP_INDEX: usize = 1;
 /// Minimum percent for every channel except the pump.
 pub const MIN_PERCENT: f64 = 20.0;
-/// Minimum percent for the pump (idx 1).
-pub const PUMP_MIN_PERCENT: f64 = 50.0;
 /// Maximum percent for every channel.
 pub const MAX_PERCENT: f64 = 100.0;
 /// Default `--for` duration of `set` (seconds).
@@ -52,31 +47,16 @@ pub fn percent_to_raw(percent: f64) -> u8 {
     (percent * 2.55).round().clamp(0.0, 255.0) as u8
 }
 
-/// Safety limits for `set`: idx 0..=7, percent 20..=100 (pump 50..=100),
+/// Safety limits for `set`: board header index, percent 20..=100 (pump 50..=100),
 /// duration 1..=120 s. Returns the raw PWM value on success.
-pub fn validate_set_request(index: usize, percent: f64, seconds: u64) -> Result<u8, String> {
-    if index > 7 {
-        return Err(format!(
-            "invalid channel index {index}: must be 0..=7 (0 CPU_FAN, 1 PUMP_FAN, 2 SYS_FAN1 ... 7 SYS_FAN6)"
-        ));
-    }
+pub fn validate_set_request(board: &BoardDescription, index: usize, percent: f64, seconds: u64) -> Result<u8, String> {
+    let header = board.headers.get(index).ok_or_else(|| invalid_index(board, index))?;
     if !percent.is_finite() {
         return Err(format!("invalid percent {percent}: must be a finite number"));
     }
-    let min = if index == PUMP_INDEX {
-        PUMP_MIN_PERCENT
-    } else {
-        MIN_PERCENT
-    };
+    let min = f64::from(header.min_duty()).max(MIN_PERCENT);
     if !(min..=MAX_PERCENT).contains(&percent) {
-        let pump_note = if index == PUMP_INDEX {
-            " (the pump header PUMP_FAN requires 50..=100)"
-        } else {
-            ""
-        };
-        return Err(format!(
-            "percent {percent} out of range: must be {min}..={MAX_PERCENT}{pump_note}"
-        ));
+        return Err(format!("percent {percent} out of range for {}: must be {min}..={MAX_PERCENT}", header.name));
     }
     if seconds == 0 || seconds > MAX_DURATION_SECS {
         return Err(format!(
@@ -103,9 +83,9 @@ pub struct SetRequest {
 }
 
 /// Parse and validate `set <idx> <percent> [--for <seconds>]`.
-pub fn parse_set_args(args: &[String]) -> Result<SetRequest, String> {
+pub fn parse_set_args(args: &[String], board: &BoardDescription) -> Result<SetRequest, String> {
     let usage = "usage: fanctl-poc set <idx> <percent> [--for <seconds>]  \
-                 (idx 0-7, percent 20-100, pump 50-100, duration 1-120 s, default 15 s)";
+                 (percent 20-100, pump 50-100, duration 1-120 s, default 15 s)";
     if args.len() < 2 || args.len() > 4 {
         return Err(format!("{usage}\n\nexpected: set <idx> <percent> [--for <seconds>]"));
     }
@@ -138,7 +118,7 @@ pub fn parse_set_args(args: &[String]) -> Result<SetRequest, String> {
     if !rest.is_empty() {
         return Err(format!("unexpected argument {:?}: {usage}", rest[0]));
     }
-    let raw = validate_set_request(index, percent, seconds)?;
+    let raw = validate_set_request(board, index, percent, seconds)?;
     Ok(SetRequest {
         index,
         percent,
@@ -148,8 +128,8 @@ pub fn parse_set_args(args: &[String]) -> Result<SetRequest, String> {
 }
 
 /// Parse and validate `release <idx>|all`.
-pub fn parse_release_args(args: &[String]) -> Result<ChannelSelection, String> {
-    let usage = "usage: fanctl-poc release <idx>|all  (idx 0-7)";
+pub fn parse_release_args(args: &[String], board: &BoardDescription) -> Result<ChannelSelection, String> {
+    let usage = "usage: fanctl-poc release <idx>|all";
     if args.len() != 1 {
         return Err(format!("{usage}\n\nexpected exactly one argument: <idx> or all"));
     }
@@ -159,8 +139,8 @@ pub fn parse_release_args(args: &[String]) -> Result<ChannelSelection, String> {
             let index = other
                 .parse::<usize>()
                 .map_err(|_| format!("invalid channel index {other:?}: {usage}"))?;
-            if index > 7 {
-                return Err(format!("invalid channel index {index}: must be 0..=7 or \"all\""));
+            if index >= board.headers.len() {
+                return Err(invalid_index(board, index));
             }
             Ok(ChannelSelection::One(index))
         }
@@ -224,17 +204,18 @@ pub fn is_fan_control_running() -> bool {
 /// already ran and disarmed; on Ctrl+C, panic (unwind) or `?` error paths it
 /// performs the restore.
 pub struct RestoreGuard<'a> {
-    chip: &'a Nct6687D<'a>,
+    chip: &'a dyn Chip,
+    board: &'a BoardDescription,
     isa_mutex: &'a IsaBusMutex,
-    /// `(channel index, saved initial PWM command)` pairs, one per channel.
-    saved: Vec<(usize, u8)>,
+    saved: Vec<(usize, SavedChannel)>,
     active: bool,
 }
 
 impl<'a> RestoreGuard<'a> {
-    pub fn new(chip: &'a Nct6687D<'a>, isa_mutex: &'a IsaBusMutex) -> Self {
+    pub fn new(chip: &'a dyn Chip, isa_mutex: &'a IsaBusMutex, board: &'a BoardDescription) -> Self {
         Self {
             chip,
+            board,
             isa_mutex,
             saved: Vec::new(),
             active: true,
@@ -244,9 +225,9 @@ impl<'a> RestoreGuard<'a> {
     /// Register a channel whose default was saved (so the restore guard will
     /// restore it). Marks a restore as pending, which unblocks the
     /// CTRL_CLOSE_EVENT handler only after the restore ran.
-    pub fn record_saved(&mut self, index: usize, initial_pwm_command: u8) {
+    pub fn record_saved(&mut self, index: usize, saved: SavedChannel) {
         if !self.saved.iter().any(|&(i, _)| i == index) {
-            self.saved.push((index, initial_pwm_command));
+            self.saved.push((index, saved));
             RESTORE_DONE.store(false, Ordering::Relaxed);
         }
     }
@@ -275,14 +256,12 @@ impl<'a> RestoreGuard<'a> {
     /// failures are printed loudly with recovery advice.
     fn restore_saved_channels(&mut self) -> usize {
         let mut failures = 0;
-        for &(index, pwm) in &self.saved {
-            let header = CHANNELS
-                .get(index)
-                .map_or("?", |&(header, _)| header);
+        for (index, saved) in &self.saved {
+            let header = self.board.headers[*index].name;
             match self.isa_mutex.lock(UPDATE_MUTEX_TIMEOUT_MS) {
-                Ok(_guard) => match self.chip.restore_default_fan_control(index, pwm) {
+                Ok(_guard) => match self.chip.restore(*index, saved.as_ref()) {
                     Ok(()) => println!(
-                        "Restored {header} (idx {index}) to BIOS auto (PWM command {pwm})"
+                        "Restored {header} (idx {index}) to BIOS auto"
                     ),
                     Err(err) => {
                         failures += 1;
@@ -327,37 +306,20 @@ impl Drop for RestoreGuard<'_> {
 // ---------------------------------------------------------------------------
 
 /// `fanctl-poc set <idx> <percent> [--for <seconds>]`.
-pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> Result<ExitCode, String> {
-    refuse_if_fan_control_running()?;
-    let (detected, lpc_module) = detect_under_mutex(dll, isa_mutex)?;
-    let nct = Nct6687D::new(
-        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
-        detected.base_address,
-    );
-    let (header, label) = CHANNELS[request.index];
+pub fn run_set(chip: &dyn Chip, isa_mutex: &IsaBusMutex, board: &BoardDescription, request: SetRequest) -> Result<ExitCode, String> {
+    let header = board.headers[request.index].name;
 
-    // One mutex-held batch: save default + switch to manual
-    // (`Nct677X.cs:691-739` — save at `:697`, sequence at `:722-733`).
-    let mut guard = RestoreGuard::new(&nct, isa_mutex);
-    let (was_manual, initial_pwm) = {
-        let _lock = isa_mutex
-            .lock(UPDATE_MUTEX_TIMEOUT_MS)
-            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-        nct.save_default_fan_control(request.index)
-            .map_err(|err| format!("failed to read the current defaults: {err}"))?
-    };
-    guard.record_saved(request.index, initial_pwm);
-    println!(
-        "Saved default for {header} (idx {}, {label}): mode {}, PWM command {}",
-        request.index,
-        if was_manual { "manual" } else { "auto" },
-        initial_pwm
-    );
+    // Arm the restore before switching to manual mode.
+    let mut guard = RestoreGuard::new(chip, isa_mutex, board);
     {
         let _lock = isa_mutex
             .lock(UPDATE_MUTEX_TIMEOUT_MS)
             .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-        nct.set_control_manual(request.index, request.raw)
+        refuse_if_fan_control_running()?;
+        let saved = chip.save(request.index)
+            .map_err(|err| format!("failed to read the current defaults: {err}"))?;
+        guard.record_saved(request.index, saved);
+        chip.write(request.index, request.raw)
             .map_err(|err| format!("failed to set the channel: {err}"))?;
     }
     println!(
@@ -367,7 +329,7 @@ pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> R
 
     // Monitor loop: one line per second, Ctrl+C checked every 50 ms.
     let started = Instant::now();
-    print_channel_line(&nct, isa_mutex, request.index, started)?;
+    print_channel_line(chip, isa_mutex, request.index, header, started)?;
     let mut interrupted = false;
     'monitor: for _ in 1..=request.seconds {
         for _ in 0..(Duration::from_secs(1).as_millis() / MONITOR_SLICE.as_millis()) {
@@ -377,7 +339,7 @@ pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> R
             }
             std::thread::sleep(MONITOR_SLICE);
         }
-        print_channel_line(&nct, isa_mutex, request.index, started)?;
+        print_channel_line(chip, isa_mutex, request.index, header, started)?;
     }
     if interrupted {
         println!("Ctrl+C — restoring {} (idx {}) to BIOS auto...", header, request.index);
@@ -387,7 +349,7 @@ pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> R
     guard.restore_now()?;
 
     // Final state after the restore (one last read).
-    let state = read_channel_locked(&nct, isa_mutex, request.index)?;
+    let state = read_channel_locked(chip, isa_mutex, request.index)?;
     println!(
         "After restore: {header} (idx {}) mode {}, PWM out {}, RPM {}",
         request.index,
@@ -398,7 +360,7 @@ pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> R
         },
         state
             .pwm_out
-            .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+            .map_or("-".to_string(), |raw| format!("{:.1}%", pwm_percent(raw))),
         state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
     );
     Ok(ExitCode::SUCCESS)
@@ -406,19 +368,13 @@ pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> R
 
 /// `fanctl-poc release <idx>|all`.
 pub fn run_release(
-    dll: &PawnDll,
+    chip: &dyn Chip,
     isa_mutex: &IsaBusMutex,
+    board: &BoardDescription,
     selection: ChannelSelection,
 ) -> Result<ExitCode, String> {
-    refuse_if_fan_control_running()?;
-    let (detected, lpc_module) = detect_under_mutex(dll, isa_mutex)?;
-    let nct = Nct6687D::new(
-        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
-        detected.base_address,
-    );
-
     let channels: Vec<usize> = match selection {
-        ChannelSelection::All => (0..CHANNELS.len()).collect(),
+        ChannelSelection::All => (0..board.headers.len()).collect(),
         ChannelSelection::One(index) => vec![index],
     };
 
@@ -429,9 +385,10 @@ pub fn run_release(
         let _lock = isa_mutex
             .lock(UPDATE_MUTEX_TIMEOUT_MS)
             .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+        refuse_if_fan_control_running()?;
         for &index in &channels {
-            let (header, _) = CHANNELS[index];
-            match nct.release_to_auto(index) {
+            let header = board.headers[index].name;
+            match chip.release_to_auto(index) {
                 Ok(true) => switched.push(index),
                 Ok(false) => {}
                 Err(err) => {
@@ -444,9 +401,9 @@ pub fn run_release(
 
     // Before/after report.
     for &index in &channels {
-        let (header, label) = CHANNELS[index];
+        let header = board.headers[index].name;
         let was_manual = switched.contains(&index);
-        let state = read_channel_locked(&nct, isa_mutex, index)?;
+        let state = read_channel_locked(chip, isa_mutex, index)?;
         let after_mode = match state.manual {
             Some(false) => "auto",
             Some(true) => "manual",
@@ -455,15 +412,15 @@ pub fn run_release(
         let before_mode = if was_manual { "manual" } else { after_mode };
         if was_manual {
             println!(
-                "{header} (idx {index}, {label}): mode {before_mode} → {after_mode} \
+                "{header} (idx {index}): mode {before_mode} → {after_mode} \
                  (handed back to the BIOS; PWM out {}, RPM {})",
                 state
                     .pwm_out
-                    .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+                    .map_or("-".to_string(), |raw| format!("{:.1}%", pwm_percent(raw))),
                 state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
             );
         } else {
-            println!("{header} (idx {index}, {label}): mode {before_mode} (unchanged)");
+            println!("{header} (idx {index}): mode {before_mode} (unchanged)");
         }
     }
     if failures > 0 {
@@ -480,7 +437,7 @@ pub fn run_release(
 // ---------------------------------------------------------------------------
 
 /// "manual" / "auto" / "-" for a mode-bit Option.
-fn mode_str(manual: Option<bool>) -> &'static str {
+pub(crate) fn mode_str(manual: Option<bool>) -> &'static str {
     match manual {
         Some(true) => "manual",
         Some(false) => "auto",
@@ -488,7 +445,7 @@ fn mode_str(manual: Option<bool>) -> &'static str {
     }
 }
 
-fn refuse_if_fan_control_running() -> Result<(), String> {
+pub(crate) fn refuse_if_fan_control_running() -> Result<(), String> {
     if is_fan_control_running() {
         Err(format!(
             "{FAN_CONTROL_PROCESS} is running. Close Fan Control first, then run the command again."
@@ -498,44 +455,37 @@ fn refuse_if_fan_control_running() -> Result<(), String> {
     }
 }
 
-/// Detection under the ISA bus mutex, same pattern as the status command.
-fn detect_under_mutex<'a>(
-    dll: &'a PawnDll,
-    isa_mutex: &IsaBusMutex,
-) -> Result<(fanctl_hw::superio::DetectedChip, fanctl_hw::pawnio::PawnModule<'a>), String> {
-    let _lock = isa_mutex
-        .lock(DETECT_MUTEX_TIMEOUT_MS)
-        .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-    detect_nct6687d(dll).map_err(|err| err.to_string())
+fn invalid_index(board: &BoardDescription, index: usize) -> String {
+    format!("invalid channel index {index}: {} has {} headers, starting at index 0", board.name, board.headers.len())
 }
 
 fn read_channel_locked(
-    nct: &Nct6687D<'_>,
+    chip: &dyn Chip,
     isa_mutex: &IsaBusMutex,
     index: usize,
-) -> Result<fanctl_hw::nct6687d::ChannelState, String> {
+) -> Result<ChannelReading, String> {
     let _lock = isa_mutex
         .lock(UPDATE_MUTEX_TIMEOUT_MS)
         .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-    nct.read_channel(index).map_err(|err| err.to_string())
+    chip.read_channel(index)
 }
 
 /// One monitor line: elapsed time, RPM, PWM out %, mode.
 fn print_channel_line(
-    nct: &Nct6687D<'_>,
+    chip: &dyn Chip,
     isa_mutex: &IsaBusMutex,
     index: usize,
+    header: &str,
     started: Instant,
 ) -> Result<(), String> {
-    let state = read_channel_locked(nct, isa_mutex, index)?;
-    let (header, _) = CHANNELS[index];
+    let state = read_channel_locked(chip, isa_mutex, index)?;
     println!(
         "t+{:>2}s  {header} (idx {index}): RPM {:>5}  PWM out {:>6}  mode {}",
         started.elapsed().as_secs(),
         state.rpm.map_or("-".to_string(), |rpm| rpm.to_string()),
         state
             .pwm_out
-            .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+            .map_or("-".to_string(), |raw| format!("{:.1}%", pwm_percent(raw))),
         mode_str(state.manual)
     );
     Ok(())
@@ -548,6 +498,15 @@ fn print_channel_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
+
+    fn parse_set_args(args: &[String]) -> Result<SetRequest, String> {
+        super::parse_set_args(args, TEST_BOARD)
+    }
+
+    fn parse_release_args(args: &[String]) -> Result<ChannelSelection, String> {
+        super::parse_release_args(args, TEST_BOARD)
+    }
 
     #[test]
     fn percent_to_raw_matches_round_times_2_55() {
@@ -567,30 +526,30 @@ mod tests {
     #[test]
     fn set_request_validation() {
         // Index bounds.
-        assert!(validate_set_request(0, 40.0, 15).is_ok());
-        assert!(validate_set_request(7, 40.0, 15).is_ok());
-        assert!(validate_set_request(8, 40.0, 15).is_err());
-        assert!(validate_set_request(99, 40.0, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 0, 40.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 7, 40.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 8, 40.0, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 99, 40.0, 15).is_err());
         // Percent bounds per channel.
-        assert!(validate_set_request(2, 20.0, 15).is_ok());
-        assert!(validate_set_request(2, 19.9, 15).is_err());
-        assert!(validate_set_request(2, 100.0, 15).is_ok());
-        assert!(validate_set_request(2, 100.1, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, 20.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 2, 19.9, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, 100.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 2, 100.1, 15).is_err());
         // Pump rule: idx 1 needs 50..=100.
-        assert!(validate_set_request(PUMP_INDEX, 49.9, 15).is_err());
-        assert!(validate_set_request(PUMP_INDEX, 50.0, 15).is_ok());
-        assert!(validate_set_request(PUMP_INDEX, 100.0, 15).is_ok());
-        assert!(validate_set_request(PUMP_INDEX, 20.0, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 1, 49.9, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 1, 50.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 1, 100.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 1, 20.0, 15).is_err());
         // Non-pump channels may go below 50.
-        assert!(validate_set_request(2, 20.0, 15).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 2, 20.0, 15).is_ok());
         // Duration bounds.
-        assert!(validate_set_request(2, 40.0, 1).is_ok());
-        assert!(validate_set_request(2, 40.0, MAX_DURATION_SECS).is_ok());
-        assert!(validate_set_request(2, 40.0, 0).is_err());
-        assert!(validate_set_request(2, 40.0, MAX_DURATION_SECS + 1).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, 40.0, 1).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 2, 40.0, MAX_DURATION_SECS).is_ok());
+        assert!(validate_set_request(TEST_BOARD, 2, 40.0, 0).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, 40.0, MAX_DURATION_SECS + 1).is_err());
         // Non-finite percent.
-        assert!(validate_set_request(2, f64::NAN, 15).is_err());
-        assert!(validate_set_request(2, f64::INFINITY, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, f64::NAN, 15).is_err());
+        assert!(validate_set_request(TEST_BOARD, 2, f64::INFINITY, 15).is_err());
     }
 
     #[test]

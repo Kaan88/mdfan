@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use crate::config::CHANNEL_COUNT;
 
 /// Shared-memory section name (per logon session).
-pub const SHM_NAME: &str = "Local\\mdfan-status-v2";
+pub const SHM_NAME: &str = "Local\\mdfan-status-v3";
+pub const PREVIOUS_SHM_NAME: &str = "Local\\mdfan-status-v2";
 pub const MAGIC: u32 = 0x4643_544C; // "FCTL"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Most custom sensors reported.
 pub const MAX_SENSORS: usize = 16;
 pub const NAME_LEN: usize = 32;
 pub const TEXT_LEN: usize = 256;
+pub const BOARD_NAME_LEN: usize = 128;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,7 +60,7 @@ pub struct SensorValue {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelStatus {
-    /// Measured RPM (0 for the fans without a readable tach).
+    /// Measured RPM. A zero or unavailable reading is encoded as 0.
     pub rpm: u16,
     /// PWM output register, 0..=255.
     pub pwm_raw: u8,
@@ -98,6 +100,9 @@ pub struct StatusBlock {
     pub cpu_package: f32,
     /// GPU core °C; NaN when unavailable.
     pub gpu_core: f32,
+    pub channel_count: u32,
+    pub _pad: u32,
+    pub board_name: [u8; BOARD_NAME_LEN],
     pub sensors: [SensorValue; MAX_SENSORS],
     pub channels: [ChannelStatus; CHANNEL_COUNT],
     /// The last config or hardware error, UTF-8, NUL-padded.
@@ -118,6 +123,9 @@ impl Default for StatusBlock {
             config_mtime: 0,
             cpu_package: f32::NAN,
             gpu_core: f32::NAN,
+            channel_count: 0,
+            _pad: 0,
+            board_name: [0; BOARD_NAME_LEN],
             sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; MAX_SENSORS],
             channels: [ChannelStatus {
                 rpm: 0,
@@ -137,6 +145,19 @@ impl Default for StatusBlock {
 impl StatusBlock {
     pub fn state(&self) -> EngineState {
         EngineState::from_u32(self.state)
+    }
+
+    pub fn set_board(&mut self, name: &str, channel_count: usize) {
+        write_padded(&mut self.board_name, name);
+        self.channel_count = channel_count.min(CHANNEL_COUNT) as u32;
+    }
+
+    pub fn board_name(&self) -> &str {
+        str_from_padded(&self.board_name)
+    }
+
+    pub fn channel_count(&self) -> usize {
+        (self.channel_count as usize).min(CHANNEL_COUNT)
     }
 
     pub fn message(&self) -> &str {
@@ -221,10 +242,15 @@ mod tests {
     fn publish_then_read_round_trips() {
         let mut shared = Box::new(StatusBlock::default());
         let mut value = StatusBlock { tick: 42, cpu_package: 55.5, ..StatusBlock::default() };
+        value.set_board("Test board", 16);
+        value.channels[15].rpm = 1800;
         value.set_message("ok");
         unsafe { publish(&mut *shared, &value) };
         let read = unsafe { read_consistent(&*shared) }.unwrap();
         assert_eq!(read.tick, 42);
+        assert_eq!(read.board_name(), "Test board");
+        assert_eq!(read.channel_count(), 16);
+        assert_eq!(read.channels[15].rpm, 1800);
         assert_eq!(read.message(), "ok");
         assert_eq!(read.seq % 2, 0);
     }
@@ -239,6 +265,17 @@ mod tests {
     #[test]
     fn layout_size_is_stable() {
         // Changing the layout means bumping VERSION and SHM_NAME.
-        assert_eq!(std::mem::size_of::<StatusBlock>(), 48 + 8 + 16 * 36 + 8 * 16 + 256);
+        use std::mem::{offset_of, size_of};
+        assert_eq!(VERSION, 3);
+        assert_eq!(CHANNEL_COUNT, 16);
+        assert_eq!(offset_of!(StatusBlock, version), 4);
+        assert_eq!(offset_of!(StatusBlock, channel_count), 56);
+        assert_eq!(offset_of!(StatusBlock, board_name), 64);
+        assert_eq!(offset_of!(StatusBlock, channels), 768);
+        assert_eq!(offset_of!(StatusBlock, message), 1024);
+        assert_eq!(size_of::<StatusBlock>(), 1280);
+
+        let old = StatusBlock { version: 2, ..StatusBlock::default() };
+        assert!(unsafe { read_consistent(&old) }.is_none());
     }
 }

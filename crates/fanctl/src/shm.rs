@@ -7,9 +7,8 @@
 
 use std::time::{Duration, Instant};
 
-use fanctl_core::status::{read_consistent, StatusBlock, MAGIC, VERSION};
-#[cfg(not(test))]
-use fanctl_core::status::SHM_NAME;
+use fanctl_core::board::BoardIdentity;
+use fanctl_core::status::{read_consistent, StatusBlock, MAGIC, PREVIOUS_SHM_NAME, SHM_NAME, VERSION};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
@@ -17,15 +16,15 @@ use windows_sys::Win32::System::Memory::{
 
 use crate::engine::{self, Command};
 
-// The missing-engine test always opens an absent section, even with a live engine on the desktop.
-#[cfg(test)]
-const SHM_NAME: &str = "Local\\mdfan-status-test-missing";
-
 /// How often the UI retries opening the section while the engine has not made it.
 pub const OPEN_RETRY: Duration = Duration::from_secs(2);
 
 /// Where a status comes from: the shared memory, or a fake block in `--demo`.
 pub trait StatusSource {
+    fn board_identity(&self) -> BoardIdentity;
+
+    fn error(&self) -> Option<&str> { None }
+
     /// One read per tick: a consistent copy of the block, or `None` when there is none to read
     /// (the section missing, or a block that kept torn for every attempt).
     fn poll(&mut self) -> Option<StatusBlock>;
@@ -40,6 +39,7 @@ pub trait StatusSource {
 
 /// The engine's shared memory, opened lazily.
 pub struct ShmStatus {
+    board: BoardIdentity,
     map: HANDLE,
     view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     /// The last consistent block, kept across a torn read so the UI does not flash
@@ -47,15 +47,24 @@ pub struct ShmStatus {
     last_good: Option<StatusBlock>,
     /// The last attempt to open the section; `None` before the first.
     last_open: Option<Instant>,
+    name: &'static str,
+    error: Option<String>,
 }
 
 impl ShmStatus {
-    pub fn new() -> Self {
+    pub fn new(board: BoardIdentity) -> Self {
+        Self::named(board, SHM_NAME)
+    }
+
+    fn named(board: BoardIdentity, name: &'static str) -> Self {
         ShmStatus {
+            board,
             map: std::ptr::null_mut(),
             view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS::default(),
             last_good: None,
             last_open: None,
+            error: None,
+            name,
         }
     }
 
@@ -63,17 +72,36 @@ impl ShmStatus {
     /// failed another way, which is retried on the same clock).
     fn open(&mut self) -> bool {
         self.last_open = Some(Instant::now());
-        let mut name: Vec<u16> = SHM_NAME.encode_utf16().collect();
-        name.push(0);
-        // SAFETY: `name` is a NUL-terminated UTF-16 string; a read-only file mapping needs no
-        // security descriptor. The handle and view are kept in `self` and released in `Drop`.
-        let map = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+        self.error = None;
+        let map = open_mapping(self.name);
         if map.is_null() {
+            let previous = if self.name == SHM_NAME { open_mapping(PREVIOUS_SHM_NAME) } else { std::ptr::null_mut() };
+            if !previous.is_null() {
+                let version = mapping_header(previous).map_or(2, |(_, version)| version);
+                self.error = Some(version_error(version));
+                // SAFETY: previous is our open handle.
+                unsafe { CloseHandle(previous) };
+            }
             return false;
         }
-        // SAFETY: `map` is the file mapping just opened; the view is unmapped in `Drop`.
-        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) };
+        let Some((magic, version)) = mapping_header(map) else {
+            self.error = Some("The engine status header could not be read.".into());
+            unsafe { CloseHandle(map) };
+            return false;
+        };
+        if (magic, version) != (MAGIC, VERSION) {
+            if magic == MAGIC {
+                self.error = Some(version_error(version));
+            } else if magic != 0 {
+                self.error = Some("The engine status header is invalid.".into());
+            }
+            unsafe { CloseHandle(map) };
+            return false;
+        }
+        // SAFETY: map is our valid handle. Request the full size to reject truncated mappings.
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, size_of::<StatusBlock>()) };
         if view.Value.is_null() {
+            self.error = Some("The engine status block could not be mapped at its expected size.".into());
             unsafe { CloseHandle(map) };
             return false;
         }
@@ -83,7 +111,41 @@ impl ShmStatus {
     }
 }
 
+fn version_error(version: u32) -> String {
+    format!("Engine status version {version} is incompatible with window version {VERSION}. Update the engine and window together.")
+}
+
+fn open_mapping(name: &str) -> HANDLE {
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: name is terminated and the returned handle is closed by the caller.
+    unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) }
+}
+
+fn mapping_header(map: HANDLE) -> Option<(u32, u32)> {
+    // SAFETY: map is a live handle. The first two words are shared across versions.
+    unsafe {
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 2 * size_of::<u32>());
+        if view.Value.is_null() {
+            return None;
+        }
+        let words = view.Value.cast::<u32>();
+        let header = (words.read_volatile(), words.add(1).read_volatile());
+        UnmapViewOfFile(view);
+        Some(header)
+    }
+}
+
 impl StatusSource for ShmStatus {
+    fn board_identity(&self) -> BoardIdentity { self.board.clone() }
+    fn error(&self) -> Option<&str> { self.error.as_deref() }
+
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        engine::post(command)
+    }
+
     fn poll(&mut self) -> Option<StatusBlock> {
         if self.map.is_null() || self.view.Value.is_null() {
             // Retry the open at most every OPEN_RETRY while the engine is missing.
@@ -94,22 +156,7 @@ impl StatusSource for ShmStatus {
                 return None;
             }
         }
-        // SAFETY: `view` maps at least one `StatusBlock`. `magic` and `version` are fixed for
-        // the life of the section (the engine writes them before its first publish), and each
-        // is a naturally aligned u32, so a plain read of the two cannot tear. This probe is
-        // what tells a section that is not a v1 status block (close it and look for a new
-        // one) apart from a torn read (keep the last good block).
-        let header_ok = unsafe {
-            let block = &*(self.view.Value as *const StatusBlock);
-            block.magic == MAGIC && block.version == VERSION
-        };
-        if !header_ok {
-            self.close();
-            self.last_good = None;
-            return None;
-        }
-        // SAFETY: as above, the mapping is at least `size_of::<StatusBlock>()` long, and
-        // `read_consistent` only takes a copy the writer's sequence lock makes consistent.
+        // SAFETY: open checked the header and mapped the full v3 block.
         if let Some(block) = unsafe { read_consistent(self.view.Value as *const StatusBlock) } {
             self.last_good = Some(block);
         }
@@ -145,10 +192,14 @@ mod tests {
     use super::*;
 
     /// A missing engine: the open is refused, the retry clock holds it off for OPEN_RETRY, and
-    /// polling stays `None` without crashing. (Nothing creates the section in the test.)
+    /// polling stays `None` without crashing. The test opens a name nothing creates, so an
+    /// engine running on the machine does not change the outcome.
     #[test]
     fn a_missing_engine_polls_none_and_paces_its_retries() {
-        let mut shm = ShmStatus::new();
+        let mut shm = ShmStatus::named(
+            BoardIdentity::from_strings("Test vendor", "Test board"),
+            "Local\\mdfan-status-test-never-created",
+        );
         assert!(shm.poll().is_none());
         assert!(shm.last_open.is_some());
         // Inside the retry window: no second attempt.

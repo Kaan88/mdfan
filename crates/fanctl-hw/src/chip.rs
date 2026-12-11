@@ -1,0 +1,77 @@
+//! Chip-neutral fan access. Callers hold the ISA bus mutex around each Super I/O batch.
+
+use std::any::Any;
+
+use fanctl_core::board::BoardDescription;
+use fanctl_core::config::CHANNEL_COUNT;
+
+use crate::pawnio::PawnDll;
+use crate::superio::DetectError;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChannelReading {
+    pub rpm: Option<u16>,
+    /// Current PWM duty on a normalized 0..=255 scale.
+    pub pwm_out: Option<u8>,
+    /// `true` for manual control, `false` for BIOS automatic control.
+    pub manual: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub channels: [ChannelReading; CHANNEL_COUNT],
+    /// First read error of the batch, if any.
+    pub error: Option<String>,
+}
+
+/// The driver's saved state for a header. Retain it until restore succeeds.
+pub type SavedChannel = Box<dyn Any>;
+
+pub trait Chip {
+    fn detect(dll: &PawnDll) -> Result<Box<dyn Chip + '_>, DetectError>
+    where
+        Self: Sized;
+
+    fn name(&self) -> &'static str;
+    fn channel_count(&self) -> usize;
+    fn details(&self) -> String {
+        self.name().to_owned()
+    }
+
+    fn read_snapshot(&self) -> Snapshot;
+    fn read_channel(&self, channel: usize) -> Result<ChannelReading, String>;
+    fn save(&self, channel: usize) -> Result<SavedChannel, String>;
+    /// Write manual PWM duty on a normalized 0..=255 scale.
+    fn write(&self, channel: usize, raw: u8) -> Result<(), String>;
+    /// Restore a saved header and hand control back to the BIOS.
+    fn restore(&self, channel: usize, saved: &dyn Any) -> Result<(), String>;
+    /// Recovery after losing the saved state. Returns whether the header was manual.
+    fn release_to_auto(&self, channel: usize) -> Result<bool, String>;
+}
+
+type Detector = for<'a> fn(&'a PawnDll) -> Result<Box<dyn Chip + 'a>, DetectError>;
+
+const DRIVERS: &[Detector] = &[crate::nct6687d::Nct6687D::detect];
+
+pub fn detect(dll: &PawnDll) -> Result<Box<dyn Chip + '_>, DetectError> {
+    let mut absent = DetectError::NoChip;
+    for driver in DRIVERS {
+        match driver(dll) {
+            Ok(chip) => return Ok(chip),
+            Err(DetectError::NoChip) => {}
+            Err(error @ DetectError::UnknownChips(_)) => absent = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(absent)
+}
+
+pub fn detect_for_board<'a>(dll: &'a PawnDll, board: &BoardDescription) -> Result<Box<dyn Chip + 'a>, String> {
+    let chip = detect(dll).map_err(|error| board.unsupported(&error.to_string()))?;
+    board.check_chip(chip.name(), chip.channel_count())?;
+    Ok(chip)
+}
+
+pub fn pwm_percent(raw: u8) -> f64 {
+    f64::from(raw) * 100.0 / 255.0
+}

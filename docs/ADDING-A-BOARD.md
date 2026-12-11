@@ -1,127 +1,122 @@
-# Adding support for your board
+# Adding support for a motherboard or CPU
 
-mdfan supports one board (MSI MPG Z790 CARBON WIFI, Nuvoton NCT6687D). This guide is for adding another, as a fork or
-a pull request. It is written for a **board owner working with an LLM coding agent**: the agent reads, ports and
-tests code; the owner runs everything that touches the hardware. Agents: read [AGENTS.md](../AGENTS.md) first.
+The board owner verifies hardware. A coding agent can inspect sources, implement the port, and
+run builds, unit tests, and headless screenshots. Start with [AGENTS.md](../AGENTS.md) and use the
+[MSI MPG Z790 Carbon WiFi board page](boards/msi-mpg-z790-carbon-wifi.md) as a template.
 
-The original author is not developing mdfan further. Pull requests are welcome, but reviews may be slow or not come;
-the licence (GPL-3.0) lets you fork and publish your own version freely.
+## 1. Identify the hardware
 
-## Ground rules
+Collect the exact firmware strings from Windows. These commands read the registry and can run
+without elevation.
 
-1. **Hardware safety.** A wrong register write can stop a pump or a CPU fan. So:
-   - an agent never runs mdfan elevated and never runs a command that writes to hardware; it builds, tests and lints;
-   - support is added in two phases, **read-only first**, writes only after the reads are verified on the board;
-   - every write path saves the header's original state first and restores BIOS automatic control on every exit
-     (normal end, Ctrl+C, panic, console close). Copy the guard in `crates/fanctl-poc/src/control.rs`;
-   - every access to the Super I/O holds the global ISA bus mutex `Global\Access_ISABUS.HTP.Method`, as HWiNFO,
-     LibreHardwareMonitor and Fan Control do (`crates/fanctl-hw/src/isa_mutex.rs`);
-   - a pump header never goes below 50 %; writes refuse to run while Fan Control (or another controller) runs.
-2. **Where code may come from.**
-   - **LibreHardwareMonitor** (MPL-2.0) is the main reference for chips and boards: port from it, cite the upstream
-     file in a comment, add it to [NOTICE.md](../NOTICE.md).
-   - **CoolerControl** (GPL-3.0) for engine behaviour; its Linux kernel drivers' sources (`nct6775`, `it87`,
-     `nct6687d` out-of-tree) are also good register references, with their licences respected.
-   - Chip datasheets.
-   - **Never decompile Fan Control or a vendor's tool** (MSI Center, Armoury Crate, ...). Their licences forbid it.
-     Observing what they do with `fanctl-poc log` is fine.
-3. **Don't break the supported board.** The NCT6687D path and its tests must keep passing unchanged.
+```powershell
+reg query HKLM\HARDWARE\DESCRIPTION\System\BIOS /v BaseBoardManufacturer
+reg query HKLM\HARDWARE\DESCRIPTION\System\BIOS /v BaseBoardProduct
+```
 
-## Step 1: identify the hardware (owner)
+Record the Super I/O model and revision from HWiNFO or LibreHardwareMonitor. Use the board manual
+and a sensor snapshot to map the chip's channels to physical header names. Record each header's
+CPU, pump, or system role. Use the header pinout to record whether it accepts a tach signal.
+An empty header or a fan without a speed wire can read 0 RPM on a tach-capable header.
+Record the CPU vendor and family separately from the board and chip.
 
-Collect, and give the agent:
+## 2. Choose the port
 
-- board vendor and model: `Get-CimInstance Win32_BaseBoard | Select Manufacturer, Product` in PowerShell;
-- the Super I/O or embedded controller: HWiNFO, sensors-only mode, shows it as the motherboard sensor's name (e.g.
-  "Nuvoton NCT6798D", "ITE IT8689E"); LibreHardwareMonitor shows the same under the motherboard;
-- which header is which: the board manual's header names, plus what is plugged into each (and which one is a pump);
-- the CPU (Intel or AMD) and GPU (NVIDIA, AMD, Intel);
-- a screenshot of HWiNFO's fan RPMs and duties, to check mdfan's reads against later.
+### Same chip, different board
 
-## Step 2: find your chip in LibreHardwareMonitor (agent)
+1. Verify that the detection ID **and chip variant** match an existing driver. For example,
+   NCT6687D and NCT6687DR share an ID. LibreHardwareMonitor distinguishes them using board models.
+2. Add one description to the table in [fanctl-core/src/board.rs](../crates/fanctl-core/src/board.rs).
+   Supply the display name, the exact manufacturer and product strings, the driver name, and the
+   headers in chip channel order. Both registry strings must match, case-insensitively. Use board
+   silkscreen names. Set `has_tach` from the header’s pinout. Header roles supply the CPU and pump assignments to board-aware code, and
+   every pump role enforces a 50% floor. The built-in config uses CPU temperature to drive
+   the CPU and pump headers and leaves the other headers to the BIOS.
+   For a connected fan without a speed signal, check **No tach** on the Fans page and click
+   **Apply**, or set `tach = false` in that fan’s `[[channel]]` entry. The setting defaults to true.
+3. The engine and the diagnostic CLI check the detected chip against that description before
+   enabling control. Keep the number of described channels within the driver's capacity and the
+   shared status limit of 16. Run the read-only verification in step 4 before any writes.
 
-Clone <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor> and look under
-`LibreHardwareMonitorLib/Hardware/Motherboard/`:
+### New chip
 
-- `Lpc/Chip.cs`: the chip IDs; `Lpc/LpcIO.cs`: how each chip is detected (config ports `0x2E`/`0x4E`, the ID
-  registers, the logical device holding the hardware monitor, its base address);
-- the chip class: `Lpc/Nct677X.cs` (Nuvoton NCT67xx, including NCT6687D), `Lpc/IT87XX.cs` (ITE), `Lpc/F718XX.cs`
-  (Fintek), `Lpc/W836XX.cs` (Winbond). Some boards control fans through an embedded controller instead (search the
-  `Lpc/EC` folder and the vendor names);
-- `SuperIOHardware.cs`: per-board setup: sensor and fan names, which controls exist, and quirks;
-- `Identification.cs` / `Model.cs`: how LHM recognises the board model.
+1. Start from the supported flows in [chip.rs](../crates/fanctl-hw/src/chip.rs) and
+   [nct6687d.rs](../crates/fanctl-hw/src/nct6687d.rs). Find the chip in LibreHardwareMonitor
+   (MPL-2.0), under `LibreHardwareMonitorLib/Hardware/Motherboard`. Use `Lpc/Chip.cs` and
+   `Lpc/LpcIO.cs` for identification, the chip class for its register sequences, and
+   `SuperIOHardware.cs` for the board mapping and quirks. Use documented sources, cite the upstream
+   files and revision in comments, and record every ported source in [NOTICE.md](../NOTICE.md).
+   Never decompile or reverse-engineer Fan Control or vendor tools.
+2. Add one driver module in `fanctl-hw`, export it in `lib.rs`, and register its detector in
+   `chip.rs`. Port detection and reads first. Return absent/unknown hardware without selecting
+   a driver, and propagate probe failures. Keep the detected module handle for access if the
+   PawnIO module stores the selected slot and I/O ranges on that handle. Keep every probe and
+   register batch under `Global\Access_ISABUS.HTP.Method`.
+3. Decode each channel into `ChannelReading` (optional RPM, PWM scaled to 0–255, and manual/auto).
+   Preserve missing readings. Add a board table entry so the owner can run step 4. During this
+   phase, have the driver's write and recovery methods refuse operations.
+4. After read verification, port the exact save, manual write, and BIOS restore sequences,
+   including vendor gates, handshakes and delays. The driver owns its saved state format.
+   Callers save the header and arm restoration before the first write. Preserve automatic
+   control on exit, pause, Ctrl+C, console close, panic and Windows session end. Refuse manual
+   writes while Fan Control is running and keep pumps at 50% or higher.
 
-Write down, for your chip: detection, the RPM registers, the duty (PWM) read and command registers, the manual/auto
-mode register and bit layout, the save-default and restore sequences, and any write handshake. Cite file and line.
+### AMD CPU
 
-Then decide which case you are in:
+1. Add a CPU temperature source under `crates/fanctl-hw/src/cpu_temp/` and dispatch to it from
+   `cpu_temp.rs` for the corresponding CPUID vendor. Implement `CpuTemperature` and return a
+   package temperature in °C. This change needs no board-table edit when the board is supported.
+2. Determine which CPU families and PawnIO modules the upstream implementation supports. Start
+   from LibreHardwareMonitor's CPU package temperature implementation for the exact family. Cite
+   the ported source and record it and any new PawnIO module in [NOTICE.md](../NOTICE.md).
+3. Return a clear error for unsupported families or invalid readings. The engine treats a missing
+   temperature as a missing sensor and uses its existing failsafe. Test the decoding and unit
+   conversions with recorded or synthetic values, then have the owner verify the displayed CPU
+   package temperature against a reference monitor in step 4.
 
-| Case | Work |
-|---|---|
-| **Same chip (NCT6687D), different board** | Mostly a board description: header names, pump index, labels. Check the NCT6687D vs NCT6687DR distinction in `LpcIO.cs` (MSI 800-series boards use DR) |
-| **Another Nuvoton NCT67xx** | A new register map from the same `Nct677X.cs`; the access method (EC space vs bank-switched) may differ |
-| **ITE, Fintek, Winbond** | A new chip module ported from its LHM class. On Gigabyte boards with ITE chips, LHM disables the board's own controller while it sets values, so the two don't fight (`IT87XX.cs`, `Lpc/GigabyteController.cs`, `IsaBridgeGigabyteController.cs`, `EcioPortGigabyteController.cs`): port that too |
-| **Embedded controller boards** | Port LHM's EC code for your vendor; may need another PawnIO module |
-| **AMD CPU** | A new temperature source: the PawnIO `AMDFamily17` module from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) and LHM's `Hardware/Cpu/Amd17Cpu.cs` |
-| **AMD or Intel GPU** | A new GPU temperature source (LHM's `Hardware/Gpu`, or the vendor's library); NVIDIA uses NVML (`gpu_temp.rs`) |
+## 3. Test without hardware
 
-## Step 3: make the code board-generic (agent, first contributor)
+Run these in a regular terminal.
 
-Today the code assumes the one board. These are the places (paths from the repository root):
+```text
+cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
 
-| Assumption | Where |
-|---|---|
-| Only chip ID `0xD592` is accepted | `crates/fanctl-hw/src/superio.rs`, `detect_nct6687d`, `probe_port` |
-| The NCT6687D register map and write sequences | `crates/fanctl-hw/src/nct6687d.rs` |
-| Intel package temperature through MSRs | `crates/fanctl-hw/src/cpu_temp.rs`, module `IntelMSR.bin` in `crates/fanctl-hw/modules` |
-| NVIDIA core temperature through NVML | `crates/fanctl-hw/src/gpu_temp.rs` |
-| The engine process's board access: PawnIO, the chip, the CPU/GPU temperature sources | `crates/fanctld/src/board.rs` (`RealBoard`) |
-| 8 channels, pump on channel 1, pump floor 50 % | `CHANNEL_COUNT`, `PUMP_CHANNEL`, `PUMP_MIN_DUTY` in `crates/fanctl-core/src/config.rs`; the status block's arrays in `status.rs` |
-| Header names and labels | `crates/fanctl-poc/src/main.rs` (the table near the top and in its tests), `crates/fanctld/src/daemon.rs` (`header_name`), `crates/fanctl/src/logic.rs`, `control.rs` messages |
-| The default profile is this machine's | `Config::balanced()` in `crates/fanctl-core/src/config.rs` |
-| The UI's demo data | `crates/fanctl/src/demo.rs` |
+Add registry-string lookup tests and test any new chip's RPM, PWM and mode decoding with fixture
+values. Extend the fake-board tests in `crates/fanctld/src/daemon.rs` to check that only described
+headers can be taken, that a pump role at the new index enforces its floor, and that unknown
+boards do no saves, writes or restores. Verify save-before-write, retries after a failed write,
+and release on pause, Fan Control takeover, and shutdown. Check the missing-sensor failsafe
+when adding a CPU temperature source. Keep the NCT6687D and existing config tests passing.
 
-The first port to another board should introduce the abstraction, not a second copy:
+If the window changes, regenerate its headless PNGs with
+`cargo test -p fanctl -- --ignored shots`. When changing the status layout, bump the format
+version and mapping name and test the size, field offsets, and version refusal.
 
-- a `FanChip` trait in `fanctl-hw` with what `Nct6687D` already does: `channel_count`, `read_snapshot`,
-  `save_default`, `set_manual(index, raw)`, `restore_default`, `release_to_auto`; `Nct6687D` implements it unchanged;
-- detection that returns a `Box<dyn FanChip>` (or an enum) from the chip ID, keeping the "one PawnIO module handle per
-  probed port" rule documented in `superio.rs`;
-- a `Board` description: name, chip, header names, which channel is a pump, chosen from `Win32_BaseBoard` and the chip
-  ID, with a fallback of generic names (`FAN1`...) for unknown boards;
-- `CHANNEL_COUNT` stays the maximum (raise it if your chip has more headers; the status block layout version in
-  `status.rs` must then be bumped);
-- the pump channel becomes a per-board value instead of a constant.
+## 4. Verify on the board (owner only)
 
-The engine (`fanctl-engine`), the engine process's state machine (`fanctld`, behind its `Board` trait) and the config
-format are board-independent; leave them alone unless you need a new sensor or curve type.
+1. In an administrator terminal, run `fanctl-poc --once` first. Compare the chip, header order,
+   RPM, duty, mode and CPU temperature against the board manual and HWiNFO or LibreHardwareMonitor.
+   Check reads with the reference monitor running to verify ISA bus coexistence. Share the output
+   and resolve any discrepancies before trying a write.
+2. Close Fan Control and any other fan controller. With the engine stopped, choose one system fan
+   whose speed you can observe. Run `fanctl-poc set <idx> 40 --for 15` and check that its RPM
+   follows and that `fanctl-poc --once` shows BIOS auto again after the run. Repeat at an
+   appropriate higher duty or interrupt with Ctrl+C to check restoration. If a header stays
+   manual, use `fanctl-poc release <idx>` or reboot to recover it before continuing.
+3. Prepare a config with appropriate profiles and floors for the verified header roles. Start the
+   engine only after single-header control and restoration work. Verify the reported board,
+   controls and roles in the window. Check pause, resume, and normal exit, including that the
+   fans return to BIOS auto. Keep the pump at 50% or higher.
 
-## Step 4: read-only support (agent writes, owner verifies)
+## Pull request checklist
 
-1. Port detection and the read paths only. Unit-test every decoding function (RPM bytes, mode bits, percentages)
-   with values from the chip's register map.
-2. `cargo test --workspace` and `cargo clippy --workspace --tests` clean.
-3. The owner runs, in an administrator terminal, `target\release\fanctl-poc.exe --once` and compares it with HWiNFO:
-   every RPM within a few percent, the duties matching, the modes plausible. Run it with Fan Control/HWiNFO open too:
-   reads must coexist.
-
-Don't start on writes until this matches.
-
-## Step 5: writes (agent writes, owner verifies)
-
-1. Port save-default, set-manual and restore exactly as LHM does them, including any handshake and delays.
-2. Keep the policy in `control.rs` as it is: refuse while Fan Control runs, save the state, arm the restore guard
-   **before** the first write, hold the ISA mutex per batch.
-3. The owner tests on a fan they can see and hear, not the pump or CPU fan first:
-   `fanctl-poc set <idx> 40 --for 15`, then `set <idx> 80 --for 15`: the RPM must follow, and the header must return to
-   the BIOS's control afterwards (`--once` shows `auto`). Then `release all`.
-4. Only then the CPU fan and the pump (the pump stays at 50 % or more).
-
-## Step 6: the pull request (or your fork's release)
-
-- A board page `docs/boards/<vendor>-<model>.md` written like
-  [msi-mpg-z790-carbon-wifi.md](boards/msi-mpg-z790-carbon-wifi.md): chip, ports, header table, registers, and the
-  `--once` output next to the HWiNFO values.
-- NOTICE.md lists every file you ported from.
-- Tests for the new decoding, and the existing tests unchanged and passing.
-- State plainly what was verified on hardware and what was not.
+- [ ] The board page records both registry strings, the exact chip variant, the channel order,
+  the physical headers, and the read-only comparison with the reference monitor.
+- [ ] Driver or CPU port comments and [NOTICE.md](../NOTICE.md) record the sources and licences.
+- [ ] Workspace tests and all-targets Clippy pass cleanly. Headless screenshots are refreshed
+  when affected.
+- [ ] The report states which hardware steps the owner verified and which are still pending.
+  Use “built and unit-tested, not run on hardware” when the owner has yet to run the port.

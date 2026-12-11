@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 /// What the window can ask the engine to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
-    /// Run one header (0..=7) at full speed for a few seconds, to see which fan it is.
+    /// Run one header at full speed for a few seconds, to see which fan it is.
     Identify(u8),
     /// Hand every fan back to the BIOS until a resume.
     Pause,
@@ -39,8 +39,8 @@ impl Command {
 }
 
 /// The Identify of a header the board has; `None` for any other number, which is not sent.
-pub fn identify(channel: u8) -> Option<Command> {
-    (usize::from(channel) < CHANNEL_COUNT).then_some(Command::Identify(channel))
+pub fn identify(channel: u8, channel_count: usize) -> Option<Command> {
+    (usize::from(channel) < channel_count.min(CHANNEL_COUNT)).then_some(Command::Identify(channel))
 }
 
 /// The program and arguments that start the engine's task, as the window runs it: without a
@@ -135,10 +135,11 @@ mod tests {
 
     #[test]
     fn only_a_header_of_the_board_is_identified() {
-        assert_eq!(identify(0), Some(Command::Identify(0)));
-        assert_eq!(identify(7), Some(Command::Identify(7)));
-        assert_eq!(identify(8), None);
-        assert_eq!(identify(255), None);
+        let count = fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI.headers.len();
+        assert_eq!(identify(0, count), Some(Command::Identify(0)));
+        assert_eq!(identify(7, count), Some(Command::Identify(7)));
+        assert_eq!(identify(8, count), None);
+        assert_eq!(identify(255, count), None);
     }
 
     #[test]

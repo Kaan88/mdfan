@@ -1,5 +1,5 @@
 //! `mdfan-engine.exe`: the engine process of mdfan. It reads the CPU and GPU temperatures, runs
-//! the engine ported from CoolerControl (`fanctl-engine`), drives the NCT6687D's fan headers,
+//! the engine ported from CoolerControl (`fanctl-engine`), drives a supported board's fan headers,
 //! publishes the status block the window (`mdfan.exe`) reads, and owns the tray icon.
 //!
 //! It runs elevated (PawnIO needs it), started at logon by a Task Scheduler task that

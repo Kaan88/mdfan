@@ -6,10 +6,10 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::board::{BoardDescription, Header};
 use crate::config::{
     BUILTIN_SOURCES, CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MAX_NAME_LEN,
-    MAX_TIME_WINDOW_SECONDS, MixFunction, PUMP_CHANNEL, PUMP_MIN_DUTY, Profile, SOURCE_CPU_PACKAGE,
-    SOURCE_GPU_CORE, SensorKind,
+    MAX_TIME_WINDOW_SECONDS, MixFunction, Profile, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE, SensorKind,
 };
 use schema::{Control, Curve, Export, Sensor, Source};
 
@@ -48,8 +48,9 @@ impl Notes {
 }
 
 /// Convert UTF-8 JSON, optionally prefixed with a BOM. Unsupported entries are reported by
-/// name. Headers without a usable enabled control are left on BIOS control.
-pub fn from_json(bytes: &[u8]) -> Result<Import, String> {
+/// name. Headers without a usable enabled control are left on BIOS control. With no board
+/// description, only profiles and sensors can be imported.
+pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Import, String> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|e| format!("Fan Control JSON must be UTF-8. {e}"))?;
     let export: Export = serde_json::from_str(text).map_err(|e| format!("Invalid Fan Control JSON. {e}"))?;
@@ -70,7 +71,8 @@ pub fn from_json(bytes: &[u8]) -> Result<Import, String> {
         &mut sources,
         &mut notes,
     );
-    let (profiles, channels) = import_controls(&setup.fan_curves, &setup.controls, &mut sources, &mut notes);
+    let (profiles, channels) =
+        import_controls(&setup.fan_curves, &setup.controls, board, &mut sources, &mut notes);
     let config = Config {
         poll_interval_ms: 1000,
         sensors,
@@ -78,7 +80,7 @@ pub fn from_json(bytes: &[u8]) -> Result<Import, String> {
         channels,
     };
     config
-        .validate()
+        .validate_for_board(board)
         .map_err(|errors| format!("Imported config is invalid. {}", errors.join("\n")))?;
     Ok(Import { config, notes })
 }
@@ -251,57 +253,105 @@ fn sensor_kind(sensor: &Sensor, sources: &mut Sources, notes: &mut Notes) -> Res
     Err(format!("{kind} custom sensor is unsupported."))
 }
 
-// Exported LHM control IDs and their tachometer IDs share the zero-based suffix. Compare
-// docs/boards/msi-mpg-z790-carbon-wifi.md for mdfan's index-to-header table.
-fn header_index(identifier: &str) -> Option<u8> {
-    let suffix = identifier.strip_prefix("/lpc/nct6687d/control/")?;
-    let [digit @ b'0'..=b'9'] = suffix.as_bytes() else {
-        return None;
+// Exported LHM control IDs use the zero-based channel order. The selected board describes
+// which physical header each index denotes.
+fn control_header(identifier: &str, board: Option<&BoardDescription>) -> Result<(u8, Header), String> {
+    let board = board.ok_or("No supported board description is available.")?;
+    let Some((chip, suffix)) = identifier
+        .strip_prefix("/lpc/")
+        .and_then(|id| id.split_once("/control/"))
+    else {
+        return Err("Control identifier does not refer to a motherboard header.".into());
     };
-    let index = digit - b'0';
-    (usize::from(index) < CHANNEL_COUNT).then_some(index)
+    if !chip.eq_ignore_ascii_case(board.chip) {
+        return Err(format!(
+            "Control belongs to a different board. Its chip is {chip}, and {} uses {}.",
+            board.name, board.chip,
+        ));
+    }
+    let index = suffix
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid header index ‘{suffix}’."))?;
+    let count = board.headers.len().min(CHANNEL_COUNT);
+    if index >= count {
+        return Err(format!(
+            "Header index {index} is outside the {count} available headers for {}.",
+            board.name
+        ));
+    }
+    Ok((index as u8, board.headers[index]))
 }
 
-const HEADERS: [&str; CHANNEL_COUNT] = [
-    "CPU_FAN", "PUMP_FAN", "SYS_FAN1", "SYS_FAN2", "SYS_FAN3", "SYS_FAN4", "SYS_FAN5", "SYS_FAN6",
-];
+fn control_minimum(control: &Control, header: Header) -> Result<u8, String> {
+    let original = control.minimum_percent.unwrap_or(0.0);
+    let minimum = whole_percent(original).ok_or("Minimum duty is outside 0–100%.")?;
+    let floor = header.min_duty();
+    if minimum < floor {
+        return Err(format!("Minimum duty {original}% is below the pump floor of {floor}%."));
+    }
+    Ok(minimum)
+}
 
 fn import_controls(
     curves: &[Curve],
     controls: &[Control],
+    board: Option<&BoardDescription>,
     sources: &mut Sources,
     notes: &mut Notes,
 ) -> (Vec<Profile>, Vec<Channel>) {
     let curve_ids = unique_indices(curves.iter().map(|curve| curve.name.as_str()));
     let control_ids = unique_indices(controls.iter().map(|control| control.identifier.as_str()));
+    let mapped: Vec<_> = controls
+        .iter()
+        .map(|control| control_header(&control.identifier, board))
+        .collect();
+    let mut controls_per_header = [0usize; CHANNEL_COUNT];
+    for &(index, _) in mapped.iter().flatten() {
+        controls_per_header[usize::from(index)] += 1;
+    }
+    let follow_target = |target: &Source| {
+        let at = lookup(&control_ids, &target.identifier)
+            .ok_or_else(|| format!("Follow target ‘{}’ is missing or ambiguous.", target.name()))?;
+        let control = &controls[at];
+        let reason = |error: &str| format!("Follow target ‘{}’ cannot be mapped. {error}", control.name());
+        let (index, header) = *mapped[at].as_ref().map_err(|error| reason(error))?;
+        if controls_per_header[usize::from(index)] > 1 {
+            return Err(reason("The header has duplicate controls."));
+        }
+        control_minimum(control, header).map_err(|error| reason(&error))?;
+        Ok(control)
+    };
     let mut profiles = Profiles::new(curves, &curve_ids, sources, notes);
     let mut followed = HashSet::new();
     let mut channels = Vec::new();
-    for control in controls {
+    for (control, mapping) in controls.iter().zip(&mapped) {
         let name = control.name();
         report_control_settings(control, notes);
-        let Some(index) = header_index(&control.identifier) else {
-            notes.omitted(name, "Control has no supported NCT6687D header.");
-            continue;
+        let (index, header) = match mapping {
+            Ok(mapping) => *mapping,
+            Err(reason) => {
+                notes.omitted(name, reason);
+                continue;
+            }
         };
-        let header = HEADERS[usize::from(index)];
-        if control_ids.get(control.identifier.as_str()) == Some(&None) {
+        let header_name = header.name;
+        if controls_per_header[usize::from(index)] > 1 {
             notes.omitted(
                 name,
-                format!("{header} has duplicate controls and stays on BIOS control."),
+                format!("{header_name} has duplicate controls and stays on BIOS control."),
             );
             continue;
         }
-        let minimum = whole_percent(control.minimum_percent.unwrap_or(0.0));
         let mut channel = Channel {
             index,
-            name: short_name(name, header).into(),
-            min_duty: minimum.unwrap_or(0),
+            name: header_name.into(),
+            min_duty: whole_percent(control.minimum_percent.unwrap_or(0.0)).unwrap_or(0),
             profile: None,
+            tach: true,
         };
         let assignment = (|| {
-            let minimum = minimum.ok_or("Minimum duty is outside 0–100%.")?;
-            let (curve, leader, follows) = resolve_curve(control, curves, &curve_ids, controls, &control_ids)?;
+            let (curve, leader, follows) = resolve_curve(control, curves, &curve_ids, follow_target)?;
+            let minimum = control_minimum(control, header)?;
             let rates = rates(leader, notes)?;
             let profile = profiles.assign(curve, rates, curves, notes)?;
             if !follows.is_empty() {
@@ -320,35 +370,24 @@ fn import_controls(
                     );
                 }
             }
-            let floor = if index == PUMP_CHANNEL {
-                minimum.max(PUMP_MIN_DUTY)
-            } else {
-                minimum
-            };
-            if floor != minimum {
-                notes.omitted(
-                    name,
-                    format!("Minimum {minimum}% raised to the pump floor of {floor}%."),
-                );
-            }
             if control
                 .minimum_percent
                 .is_some_and(|original| original != f64::from(minimum))
             {
                 notes.omitted(name, format!("Minimum duty rounded to {minimum}%."));
             }
-            Ok::<_, String>((profile, floor))
+            Ok::<_, String>((profile, minimum))
         })();
         match assignment {
-            Ok((profile, floor)) => {
-                notes.carried(name, format!("{header} uses ‘{profile}’ with a {floor}% minimum."));
+            Ok((profile, minimum)) => {
+                notes.carried(
+                    name,
+                    format!("{header_name} uses ‘{profile}’ with a {minimum}% minimum."),
+                );
                 channel.profile = Some(profile);
-                channel.min_duty = floor;
+                channel.min_duty = minimum;
             }
-            Err(reason) => notes.omitted(name, format!("{header} stays on BIOS control. {reason}")),
-        }
-        if channel.name != name {
-            notes.carried(name, format!("Channel name shortened to ‘{}’.", channel.name));
+            Err(reason) => notes.omitted(name, format!("{header_name} stays on BIOS control. {reason}")),
         }
         channels.push(channel);
     }
@@ -389,8 +428,7 @@ fn resolve_curve<'a>(
     mut control: &'a Control,
     curves: &[Curve],
     curve_ids: &HashMap<&str, Option<usize>>,
-    controls: &'a [Control],
-    control_ids: &HashMap<&str, Option<usize>>,
+    follow_target: impl Fn(&Source) -> Result<&'a Control, String>,
 ) -> Result<(usize, &'a Control, Vec<usize>), String> {
     let mut visited = HashSet::new();
     let mut follows = Vec::new();
@@ -417,9 +455,7 @@ fn resolve_curve<'a>(
             return Err(format!("‘{}’ uses RPM instead of percent duty.", selected.name));
         }
         follows.push(curve);
-        control = lookup(control_ids, &target.identifier)
-            .map(|index| &controls[index])
-            .ok_or_else(|| format!("Follow target ‘{}’ is missing or ambiguous.", target.name()))?;
+        control = follow_target(target)?;
     }
 }
 
@@ -662,13 +698,6 @@ fn hysteresis(curve: &Curve, notes: &mut Notes) -> Result<FunctionKind, String> 
     let legacy = &curve.legacy_hysteresis;
     let h = curve.hysteresis_config.as_ref().unwrap_or(legacy);
     let ignore_at_limits = h.ignore_hysteresis_at_limits.or(legacy.ignore_hysteresis_at_limits);
-    // MERGE: set FunctionKind::Standard::ignore_hysteresis_at_limits to ignore_at_limits.
-    if let Some(value) = ignore_at_limits {
-        notes.omitted(
-            &curve.name,
-            format!("Ignore hysteresis at limits = {value}. This setting is pending engine support."),
-        );
-    }
     let one_way = curve.one_way_hysteresis == Some(true);
     let deviance = h
         .hysteresis_value_up
@@ -695,12 +724,16 @@ fn hysteresis(curve: &Curve, notes: &mut Notes) -> Result<FunctionKind, String> 
     {
         return Ok(FunctionKind::Identity);
     }
+    if let Some(value) = ignore_at_limits {
+        notes.carried(&curve.name, format!("Ignore hysteresis at limits = {value}."));
+    }
     Ok(FunctionKind::Standard {
         deviance: Some(deviance.unwrap_or(0.0)),
         response_delay: Some(response_delay.unwrap_or(0)),
         only_downward: Some(only_downward.unwrap_or(false)),
         deviance_decreasing,
         response_delay_decreasing,
+        ignore_hysteresis_at_limits: ignore_at_limits,
     })
 }
 

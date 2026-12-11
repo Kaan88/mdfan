@@ -9,14 +9,14 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fanctl_hw::cpu_temp::CpuTemp;
+use fanctl_core::board::BoardDescription;
+use fanctl_hw::chip::Chip;
+use fanctl_hw::cpu_temp;
 use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
-use fanctl_hw::nct6687d::Nct6687D;
-use fanctl_hw::pawnio::{self, PawnDll};
-use fanctl_hw::superio::{LpcPort, detect_nct6687d};
+use fanctl_hw::pawnio::PawnDll;
 
-use crate::{CTRL_C_PRESSED, DETECT_MUTEX_TIMEOUT_MS, SLEEP_SLICE, UPDATE_MUTEX_TIMEOUT_MS};
+use crate::{CTRL_C_PRESSED, SLEEP_SLICE, UPDATE_MUTEX_TIMEOUT_MS};
 
 pub const DEFAULT_INTERVAL_MS: u64 = 1000;
 const MIN_INTERVAL_MS: u64 = 250;
@@ -54,9 +54,9 @@ pub fn parse_log_args(args: &[String]) -> Result<LogRequest, String> {
     Ok(LogRequest { path: path.ok_or("log needs an output file, e.g. log fc-trace.csv")?, interval_ms })
 }
 
-pub fn csv_header() -> String {
+pub fn csv_header(channel_count: usize) -> String {
     let mut header = String::from("t_ms,unix_ms,fan_control_running,cpu_package_c,gpu_core_c");
-    for i in 0..8 {
+    for i in 0..channel_count {
         header.push_str(&format!(",rpm{i},pwm_raw{i},manual{i}"));
     }
     header
@@ -66,27 +66,21 @@ fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(String::new, |v| v.to_string())
 }
 
-pub fn run_log(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: LogRequest) -> Result<ExitCode, String> {
-    let msr_module = dll
-        .open_module(pawnio::INTEL_MSR_BIN)
-        .map_err(|err| format!("failed to load the IntelMSR module: {err}"))?;
-    let (detected, lpc_module) = {
-        let _guard = isa_mutex
-            .lock(DETECT_MUTEX_TIMEOUT_MS)
-            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
-        detect_nct6687d(dll).map_err(|err| err.to_string())?
+pub fn run_log(dll: &PawnDll, chip: &dyn Chip, isa_mutex: &IsaBusMutex, board: &BoardDescription, request: LogRequest) -> Result<ExitCode, String> {
+    let cpu = match cpu_temp::detect(dll) {
+        Ok(cpu) => Some(cpu),
+        Err(error) => {
+            eprintln!("{error}");
+            None
+        }
     };
-    let nct = Nct6687D::new(
-        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
-        detected.base_address,
-    );
-    let cpu = CpuTemp::new(&msr_module);
+    let channel_count = board.headers.len();
     let gpu = GpuTemp::new();
 
     let file = File::create(&request.path)
         .map_err(|err| format!("cannot create {}: {err}", request.path.display()))?;
     let mut out = BufWriter::new(file);
-    writeln!(out, "{}", csv_header()).map_err(|e| e.to_string())?;
+    writeln!(out, "{}", csv_header(channel_count)).map_err(|e| e.to_string())?;
 
     println!(
         "Logging every {} ms to {} (Ctrl+C stops). Read-only; Fan Control may keep running.",
@@ -99,11 +93,11 @@ pub fn run_log(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: LogRequest) -> R
     let mut skipped: u64 = 0;
     let mut next = started;
     loop {
-        let cpu_c = cpu.package_temperature().ok();
+        let cpu_c = cpu.as_ref().and_then(|cpu| cpu.package_temperature().ok());
         let gpu_c = gpu.core_temperature();
         // A busy bus (Fan Control holds the same mutex) skips this tick instead of ending the trace.
         let snapshot = match isa_mutex.lock(UPDATE_MUTEX_TIMEOUT_MS) {
-            Ok(_guard) => Some(nct.read_snapshot()),
+            Ok(_guard) => Some(chip.read_snapshot()),
             Err(_) => {
                 skipped += 1;
                 None
@@ -118,9 +112,10 @@ pub fn run_log(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: LogRequest) -> R
             opt(cpu_c),
             opt(gpu_c)
         );
-        for i in 0..8 {
+        for i in 0..channel_count {
             let (rpm, pwm, manual) = snapshot.as_ref().map_or((None, None, None), |snap| {
-                (snap.rpm[i], snap.pwm[i], snap.mode_bits.map(|bits| (bits >> i) & 1))
+                let reading = snap.channels[i];
+                (reading.rpm, reading.pwm_out, reading.manual.map(u8::from))
             });
             line.push_str(&format!(",{},{},{}", opt(rpm), opt(pwm), opt(manual)));
         }
@@ -173,7 +168,8 @@ mod tests {
 
     #[test]
     fn header_has_all_channels() {
-        let header = csv_header();
+        let channel_count = fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI.headers.len();
+        let header = csv_header(channel_count);
         assert_eq!(header.split(',').count(), 5 + 8 * 3);
         assert!(header.ends_with("rpm7,pwm_raw7,manual7"));
     }

@@ -37,14 +37,14 @@ Reported upstream as [FanControl.Releases#4310](https://github.com/Rem0o/FanCont
 
 mdfan has no start/stop kick logic at all, so it cannot hit this.
 
-## Finding 2: the same fan reports RPM on one header and 0 on others (the board, not Fan Control)
+## Finding 2. RPM readings vary with the connected fan
 
-On the MSI MPG Z790 CARBON WIFI, the budget fans report RPM on **SYS_FAN1** but always read **0 RPM** on SYS_FAN2,
-SYS_FAN4 and SYS_FAN5. Swapping fans shows it is not wiring: any of them reports on SYS_FAN1. Fans of other brands
-report on every header. HWiNFO shows the same, so this is the board's tach input, not a Fan Control bug. The fans
-still obey PWM on those headers.
+The reference capture showed 0 RPM on several MSI MPG Z790 Carbon WiFi headers, even though
+the connected fans followed their PWM duties. HWiNFO showed the same readings, and other fans
+reported speeds on every header.
 
-How mdfan handles it: the four case fans share one profile, and the UI shows "no tach" rather than a stopped fan.
+Use **No tach** on the Fans page for a fan without a speed signal. A zero reading on a header
+and fan configured for speed reporting is shown as unavailable.
 
 ## Finding 3: starting Fan Control takes headers into manual mode
 
@@ -56,13 +56,13 @@ expected for a fan controller.
 
 | Header | PWM % | Mode |
 |---|---|---|
-| CPU_FAN (Radiator) | 20.0 | manual |
+| CPU_FAN | 20.0 | manual |
 | PUMP_FAN | 100.0 | auto |
-| SYS_FAN1 (Back) | 24.7 | manual |
-| SYS_FAN2 (Bottom) | 29.8 | manual |
+| SYS_FAN1 | 24.7 | manual |
+| SYS_FAN2 | 29.8 | manual |
 | SYS_FAN3 (empty) | 0.0 | manual |
-| SYS_FAN4 (Side Middle) | 27.8 | manual |
-| SYS_FAN5 (Side) | 29.8 | manual |
+| SYS_FAN4 | 27.8 | manual |
+| SYS_FAN5 | 29.8 | manual |
 | SYS_FAN6 (empty) | 50.2 | auto |
 
 Every controlled case header stayed in **manual**, at a fixed duty, with nothing adjusting it any more; an empty header
@@ -82,8 +82,10 @@ values updating each second **0.07 % and 12 MB**, minimised 0.001 % (process cyc
 
 ## How Fan Control's settings map to mdfan
 
-mdfan's engine is CoolerControl's, so the config uses CoolerControl's names. This is how the `balanced` profile was
-translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
+mdfan's engine is CoolerControl's, so the config uses CoolerControl's names. This is how the owner's Fan Control
+profile was translated — it survives as `Config::example()` in `crates/fanctl-core/src/config.rs`, the fuller
+example the demo and the tests run on. It is **not** a default: a new install starts from `Config::generic()`, the
+safe CPU-only config in the same file:
 
 | Fan Control | Help text | mdfan |
 |---|---|---|
@@ -91,7 +93,7 @@ translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
 | Control **Step up / Step down** (%/s) | "Rate at which the control can change its percentage per second (%/sec)" | `step_size_max` / `step_size_max_decreasing` (per tick; with the 1 s poll that is %/s) |
 | Curve **Hysteresis up / down** (°C) | | `deviance` / `deviance_decreasing` (mdfan addition; CoolerControl has one value) |
 | Curve **Response time up / down** (s) | | `response_delay` / `response_delay_decreasing` (mdfan addition) |
-| Curve "Ignore hysteresis at limits" | | not the same thing as `bypass_min_at_extremes`; not mapped |
+| Curve "Ignore hysteresis at limits" | | **ported** as `ignore_hysteresis_at_limits` (below) |
 | Control **Minimum %** | | channel `min_duty` (the pump also never goes below 50 %) |
 | Control **Start % / Stop %** | "threshold for the fan to start / stop spinning" | **not ported** (finding 1) |
 | Control **Offset** | "Offset applied to the selected fan curve in percentage (%)" | not ported |
@@ -99,12 +101,18 @@ translated (see `Config::balanced()` in `crates/fanctl-core/src/config.rs`):
 | **Time Average** sensor (s) | "averages the selected sensor over a set amount of time" | `TimeAverage`, `time_window_seconds` |
 | **Mix** sensor: average, max | "applies a function to the selected temperature sensors" | `Mix`, `mix_function = "Avg"` / `"Max"` (also Min, Sum, Delta) |
 
-**Separate up and down values.** The `balanced` profile has hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
+**Separate up and down values.** The owner's profile has hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
 response time 3 s up / **8 s down** (pump 10 s): the slow way down is what keeps it calm. CoolerControl's function has
 one deviance and one response delay, so mdfan adds `deviance_decreasing` and `response_delay_decreasing`; left out,
 they fall back to `deviance` and `response_delay`, so CoolerControl-style configs behave as before. This is the one
-Fan Control feature adopted, as an improvement rather than for parity. The rest of its timing (see the plugin run
+Fan Control feature adopted as an improvement rather than for parity. The rest of its timing (see the plugin run
 below) is not copied.
+
+**Ignore hysteresis at limits.** In mdfan, `ignore_hysteresis_at_limits` lets a Standard
+function apply a new duty at a curve endpoint once the input holds there for the full
+response window of its direction. The hysteresis band is bypassed at that point. Step limits
+still apply, and a spike that ends inside the window is discarded. The setting defaults to
+off when omitted and is enabled in the built-in profiles.
 
 **How the delay decides (mdfan change).** CoolerControl accepts a change when the *oldest* reading in the delay window
 is outside the band. A spike nearly as long as the window reaches that slot after it has already ended, and is applied

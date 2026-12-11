@@ -3,6 +3,7 @@
 //! as two sentences, one per direction.
 
 use mdshared_ui::controls::button::{self, Kind};
+use mdshared_ui::controls::checkbox::{self, State as CheckState};
 use mdshared_ui::dropdown::draw_dropdown;
 use mdshared_ui::gfx::{Face, Painter, Path, Rect};
 use mdshared_ui::glyph;
@@ -286,6 +287,15 @@ fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: b
         p.text(Face::Ui, 12.0, skip_down.right() + 6.0, skip_cy, "% down", pal.muted, 50.0);
     } else {
         p.text(Face::Ui, 12.0, skip_up.right() + 6.0, skip_cy, "%", pal.muted, 20.0);
+    }
+
+    // "Skip the wait at the curve's ends": at an end of the curve the band no longer holds,
+    // the delay still does (Fan Control's "Ignore hysteresis at limits").
+    let check = l.limit_check;
+    if check.w > 0.0 {
+        let state = if response.at_limits { CheckState::Checked } else { CheckState::Unchecked };
+        let look = app.checkbox_look(T::LimitCheck, l, window_focused);
+        checkbox::draw(p, &pal, check, "Skip the wait at the curve's ends", state, look);
     }
 }
 

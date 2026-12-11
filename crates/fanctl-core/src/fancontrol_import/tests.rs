@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::{HeaderRole, MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD};
 
 const EXAMPLE: &[u8] = br#"{
   "FutureRootKey": true,
@@ -69,15 +70,16 @@ fn noted(notes: &[Note], name: &str, detail: &str) -> bool {
 
 #[test]
 fn imports_curves_channels_and_shared_followers() {
-    let Import { config, notes } = from_json(EXAMPLE).unwrap();
+    let Import { config, notes } = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap();
     let channels = &config.channels;
     assert_eq!(
         channels.iter().map(|c| c.index).collect::<Vec<_>>(),
         (0..8).collect::<Vec<_>>()
     );
-    assert_eq!(channels[0].name, "CPU fan");
+    assert_eq!(channels[0].name, TEST_BOARD.headers[0].name);
     assert_eq!(channels[0].min_duty, 28);
-    assert_eq!(channels[1].min_duty, PUMP_MIN_DUTY);
+    assert!(channels[1].profile.is_none());
+    assert!(channels.iter().all(|channel| channel.tach));
     assert_eq!(channels[2].profile.as_deref(), Some("Slope"));
     assert_eq!(channels[3].min_duty, 31);
     assert_eq!(channels[3].profile, channels[0].profile);
@@ -99,6 +101,7 @@ fn imports_curves_channels_and_shared_followers() {
             response_delay: Some(2),
             response_delay_decreasing: Some(6),
             only_downward: Some(true),
+            ignore_hysteresis_at_limits: Some(false),
         }
     );
     assert_eq!(config.profiles[1].speed_profile, [(34.0, 21), (77.0, 100)]);
@@ -107,15 +110,20 @@ fn imports_curves_channels_and_shared_followers() {
     assert_eq!(config.profiles[3].function.step_size_max, 15);
     assert_eq!(config.profiles[3].function.step_size_max_decreasing, 7);
     assert!(noted(&notes.carried_over, "Follow", "shares"));
+    assert!(noted(
+        &notes.carried_over,
+        "CPU Duty",
+        "Ignore hysteresis at limits = false"
+    ));
+    assert!(!noted(&notes.not_carried, "CPU Duty", "Ignore hysteresis at limits"));
     for (name, detail) in [
         ("Front", "Different step limits"),
-        ("CPU Duty", "limits = false"),
         ("CPU fan", "Start"),
         ("CPU fan", "Stop"),
         ("Pump", "pump floor"),
         ("Spare", "disabled"),
         ("Bottom", "disabled"),
-        ("GPU fan", "no supported"),
+        ("GPU fan", "does not refer to a motherboard header"),
         ("Combined duty", "Mix curve"),
         ("RPM", "RPM"),
         ("Side", "Board Duty"),
@@ -126,7 +134,7 @@ fn imports_curves_channels_and_shared_followers() {
 
 #[test]
 fn imports_sources_and_orders_custom_sensors_by_dependency() {
-    let Import { config, notes } = from_json(EXAMPLE).unwrap();
+    let Import { config, notes } = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap();
     let sensor = |name: &str| &config.sensors.iter().find(|s| s.name == name).unwrap().kind;
     assert_eq!(config.sensors[0].name, "Smoothed");
     assert_eq!(
@@ -175,18 +183,21 @@ fn imports_sources_and_orders_custom_sensors_by_dependency() {
 #[test]
 fn accepts_bom_ignores_unknown_keys_and_round_trips_valid_config() {
     let bytes = [b"\xef\xbb\xbf", EXAMPLE].concat();
-    let config = from_json(&bytes).unwrap().config;
-    config.validate().unwrap();
-    assert_eq!(Config::from_toml(&config.to_toml()).unwrap(), config);
+    let config = from_json(&bytes, Some(TEST_BOARD)).unwrap().config;
+    config.validate_for_board(Some(TEST_BOARD)).unwrap();
+    assert_eq!(
+        Config::from_toml_for_board(&config.to_toml(), Some(TEST_BOARD)).unwrap(),
+        config
+    );
 }
 
 #[test]
 fn gives_a_clear_error_for_malformed_or_unrecognised_files() {
-    let malformed = from_json(b"{\n  \"FanControl\": [}").unwrap_err();
+    let malformed = from_json(b"{\n  \"FanControl\": [}", Some(TEST_BOARD)).unwrap_err();
     assert!(malformed.contains("Invalid Fan Control JSON"));
     assert!(malformed.contains("line 2"));
-    assert!(from_json(b"{}").unwrap_err().contains("FanControl"));
-    assert!(from_json(&[0xff]).unwrap_err().contains("UTF-8"));
+    assert!(from_json(b"{}", Some(TEST_BOARD)).unwrap_err().contains("FanControl"));
+    assert!(from_json(&[0xff], Some(TEST_BOARD)).unwrap_err().contains("UTF-8"));
 }
 
 #[test]
@@ -198,10 +209,122 @@ fn leaves_ambiguous_or_cyclic_controls_on_bios() {
                   {"NickName":"Front","Identifier":"/lpc/nct6687d/control/3","Enable":true,"SelectedFanCurve":{"Name":"Second"}},
                   {"NickName":"Top","Identifier":"/lpc/nct6687d/control/4","Enable":true},
                   {"NickName":"Spare","Identifier":"/lpc/nct6687d/control/4","Enable":true}]
-    }}"#).unwrap();
+    }}"#, Some(TEST_BOARD)).unwrap();
     assert!(import.config.channels.iter().all(|c| c.profile.is_none()));
     assert!(noted(&import.notes.not_carried, "Rear", "Follow cycle"));
     assert!(noted(&import.notes.not_carried, "Front", "Follow cycle"));
     assert!(noted(&import.notes.not_carried, "Top", "duplicate controls"));
     assert!(noted(&import.notes.not_carried, "Spare", "duplicate controls"));
+}
+
+#[test]
+fn uses_the_selected_chip_header_order_and_pump_role() {
+    const SYSTEM: Header = Header {
+        name: "Chassis",
+        role: HeaderRole::System,
+        has_tach: true,
+    };
+    const HEADERS: &[Header] = &[
+        Header {
+            name: "Water pump",
+            role: HeaderRole::Pump,
+            has_tach: true,
+        },
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        SYSTEM,
+        Header {
+            name: "Auxiliary",
+            ..SYSTEM
+        },
+    ];
+    let board = BoardDescription {
+        name: "Test board",
+        chip: "NCT6798D",
+        headers: HEADERS,
+        ..*TEST_BOARD
+    };
+    let json = br#"{"FanControl":{
+      "FanCurves":[{"Name":"Constant","Percent":62,"IgnoreHysteresisAtLimits":true},
+                   {"Name":"Follow","SelectedControl":{"Identifier":"/lpc/nct6687d/control/2"}}],
+      "Controls":[
+        {"NickName":"Pump name in export","Identifier":"/lpc/nct6798d/control/0","Enable":true,
+         "SelectedFanCurve":{"Name":"Constant"},"MinimumPercent":49},
+        {"NickName":"Case fan","Identifier":"/lpc/nct6798d/control/10","Enable":true,"SelectedFanCurve":{"Name":"Constant"}},
+        {"NickName":"Extra","Identifier":"/lpc/nct6798d/control/11","Enable":true,"SelectedFanCurve":{"Name":"Constant"}},
+        {"NickName":"Wrong chip","Identifier":"/lpc/nct6687d/control/2","Enable":true,"SelectedFanCurve":{"Name":"Constant"}},
+        {"NickName":"Follower","Identifier":"/lpc/nct6798d/control/3","Enable":true,"SelectedFanCurve":{"Name":"Follow"}}
+      ]
+    }}"#;
+    let Import { config, notes } = from_json(json, Some(&board)).unwrap();
+    assert_eq!(
+        config
+            .channels
+            .iter()
+            .map(|c| (c.index, c.name.as_str(), c.profile.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "Water pump", None),
+            (3, "Chassis", None),
+            (10, "Auxiliary", Some("Constant"))
+        ]
+    );
+    assert!(noted(
+        &notes.not_carried,
+        "Pump name in export",
+        "below the pump floor of 50%"
+    ));
+    assert!(noted(
+        &notes.not_carried,
+        "Extra",
+        "index 11 is outside the 11 available headers"
+    ));
+    assert!(noted(&notes.not_carried, "Wrong chip", "a different board"));
+    assert!(noted(&notes.not_carried, "Follower", "a different board"));
+    assert!(noted(&notes.carried_over, "Case fan", "Auxiliary uses"));
+    assert!(noted(
+        &notes.carried_over,
+        "Constant",
+        "Ignore hysteresis at limits = true"
+    ));
+    assert!(matches!(
+        config.profiles[0].function.kind,
+        FunctionKind::Standard {
+            ignore_hysteresis_at_limits: Some(true),
+            ..
+        }
+    ));
+
+    let floor = std::str::from_utf8(json).unwrap().replace("\"MinimumPercent\":49", "\"MinimumPercent\":50");
+    let config = from_json(floor.as_bytes(), Some(&board)).unwrap().config;
+    assert_eq!(config.channels[0].profile.as_deref(), Some("Constant"));
+    assert_eq!(config.channels[0].min_duty, 50);
+}
+
+#[test]
+fn reports_each_control_when_the_export_and_board_chips_do_not_match() {
+    let board = BoardDescription {
+        chip: "NCT6798D",
+        ..*TEST_BOARD
+    };
+    let json = br#"{"FanControl":{"FanCurves":[{"Name":"Constant","Percent":62}],
+        "Controls":[{"Identifier":"/lpc/nct6687d/control/0","NickName":"CPU","Enable":true,
+                     "SelectedFanCurve":{"Name":"Constant"}},
+                    {"Identifier":"/lpc/nct6687d/control/2","NickName":"Rear","Enable":false}]}}"#;
+    let Import { config, notes } = from_json(json, Some(&board)).unwrap();
+    assert!(config.channels.is_empty());
+    assert!(noted(&notes.not_carried, "CPU", "a different board"));
+    assert!(noted(&notes.not_carried, "Rear", "a different board"));
+    assert_eq!(config.profiles[0].name, "Constant");
+
+    let Import { config, notes } = from_json(json, None).unwrap();
+    assert!(config.channels.is_empty());
+    assert!(noted(&notes.not_carried, "CPU", "No supported board description"));
+    assert!(noted(&notes.not_carried, "Rear", "No supported board description"));
 }

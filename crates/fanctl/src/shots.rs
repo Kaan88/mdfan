@@ -10,6 +10,7 @@ mod render {
     use crate::engine::Command;
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD;
     use fanctl_core::config::{Config, FunctionKind};
     use fanctl_core::fancontrol_import;
     use mdshared_text::Bitmap;
@@ -28,10 +29,10 @@ mod render {
 
     fn fresh_app() -> FanApp {
         FanApp::new(
-            Config::balanced(),
+            Config::example(),
             false,
             None,
-            Box::new(DemoStatus::new(Config::balanced())),
+            Box::new(DemoStatus::new(Config::example())),
             None,
         )
     }
@@ -62,7 +63,9 @@ mod render {
         let json = br#"{"FanControl":{
             "FanCurves":[
                 {"Name":"CPU curve","SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/22","NickName":"CPU Package"},
-                 "Points":["27,24","62,51","87,100"]},
+                 "Points":["27,24","62,51","87,100"],
+                 "HysteresisConfig":{"HysteresisValueUp":2,"HysteresisValueDown":3,
+                  "ResponseTimeUp":3,"ResponseTimeDown":4,"IgnoreHysteresisAtLimits":true}},
                 {"Name":"Rear follows CPU","SelectedControl":{"Identifier":"/lpc/nct6687d/control/0"}},
                 {"Name":"Case mix","SelectedFanCurves":[{"Name":"CPU curve"},{"Name":"Rear follows CPU"}]}
             ],
@@ -74,8 +77,8 @@ mod render {
                 {"NickName":"Front","Enable":false,"Identifier":"/lpc/nct6687d/control/3"}
             ]
         }}"#;
-        let import = fancontrol_import::from_json(json).unwrap();
-        let config = Config { channels: logic::expand_channels(import.config.channels.clone()), ..import.config.clone() };
+        let import = fancontrol_import::from_json(json, Some(DEMO_BOARD)).unwrap();
+        let config = import.config.clone();
         let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
         app.show_import(Ok(import));
         app
@@ -95,7 +98,7 @@ mod render {
                 // 1. Overview (running, with a full minute of history for the drift caption).
                 let now = logic::unix_now_ms();
                 let mut a = fresh_app();
-                let mut demo = DemoStatus::new(Config::balanced());
+                let mut demo = DemoStatus::new(Config::example());
                 prime(&mut a, &mut demo, 65, now);
                 render(&mut a, Page::Overview, &format!("overview{tag}"), dark, &dir, size);
 
@@ -108,7 +111,7 @@ mod render {
                 // 3. Overview (paused).
                 let now = logic::unix_now_ms();
                 let mut paused = fresh_app();
-                let mut demo_p = DemoStatus::new(Config::balanced());
+                let mut demo_p = DemoStatus::new(Config::example());
                 prime(&mut paused, &mut demo_p, 62, now - 2000);
                 demo_p.command(Command::Pause).unwrap();
                 prime(&mut paused, &mut demo_p, 2, now);
@@ -117,7 +120,7 @@ mod render {
                 // 4. Overview (sensor missing: GPU core stopped 42 s ago).
                 let now = logic::unix_now_ms();
                 let mut missing = fresh_app();
-                let mut demo_m = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 21);
+                let mut demo_m = DemoStatus::losing(Config::example(), Some(BuiltIn::Gpu), 21);
                 prime(&mut missing, &mut demo_m, 62, now);
                 render(
                     &mut missing,
@@ -131,7 +134,7 @@ mod render {
                 // 5. Curves (Case profile with 2 unsaved changes).
                 let now = logic::unix_now_ms();
                 let mut curves = fresh_app();
-                let mut demo_c = DemoStatus::new(Config::balanced());
+                let mut demo_c = DemoStatus::new(Config::example());
                 prime(&mut curves, &mut demo_c, 65, now);
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
@@ -142,13 +145,13 @@ mod render {
 
                 // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
                 render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);
-                curves.select_sensor(3); // Case Temp (Mix)
+                curves.select_sensor(2); // Case Temp (Mix)
                 render(&mut curves, Page::Sensors, &format!("sensors-mix{tag}"), dark, &dir, size);
 
                 // 7. Fans (with an active Identify countdown on Back).
                 let now = logic::unix_now_ms();
                 let mut fans = fresh_app();
-                let mut demo_f = DemoStatus::new(Config::balanced());
+                let mut demo_f = DemoStatus::new(Config::example());
                 prime(&mut fans, &mut demo_f, 12, now - 2000);
                 demo_f.command(Command::Identify(2)).unwrap();
                 prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s

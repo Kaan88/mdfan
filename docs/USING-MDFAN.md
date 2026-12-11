@@ -20,7 +20,7 @@ Each row corresponds to a physical header. Assign a profile to enable control, e
 
 1. Open **Find my fans** from Fans, or from the Overview prompt when there are BIOS-controlled headers. The guide starts with a copy of your current edits.
 2. Start the test for the displayed physical header. The guide can test an unassigned header too. It waits for the engine’s Identify countdown. If the engine stops or the request times out, resume control and retry.
-3. Answer whether a fan spun up. **No** stages BIOS control for that header, even if it previously had a profile. **Yes** lets you name it, select a profile or BIOS control, and correct the speed-signal suggestion. The suggested speed signal requires a valid baseline and a measured rise of at least 50 RPM. A fan already near full speed may still have a working tach.
+3. Answer whether a fan spun up. **No** stages BIOS control for that header, even if it previously had a profile. **Yes** lets you name it, select a profile or BIOS control, and correct the speed-signal suggestion. Any positive RPM confirms a speed signal, including a steady pump. An inconclusive reading preserves the current tach setting. The guide keeps existing names and profiles, enforces the pump minimum on assignment and shows the floor in its summary.
 4. The suggested profile follows the CPU, pump or system role. If a system header needs a Case profile and none exists, **Create Case profile** uses the example Case curve on raw CPU package temperature. Check the pump minimum on Fans if you are assigning a previously unconfigured pump.
 5. Review the summary and load it into pending edits. Choose **Apply** to save or **Revert** to discard pending edits. Canceling the guide before accepting the summary discards the guide’s draft.
 

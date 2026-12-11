@@ -59,7 +59,8 @@ impl Wizard {
             let peak = peak.max(rpm);
             if reading.identify == 0 {
                 let tach = self.headers[self.index].has_tach
-                    && baseline.zip(peak).is_some_and(|(before, during)| during.saturating_sub(before) >= 50);
+                    && (baseline.max(peak).is_some_and(|rpm| rpm > 0)
+                        || logic::channel_of(&self.draft, self.index).is_some_and(|c| c.tach));
                 self.step = Step::Answer { tach };
             } else {
                 self.step = Step::Testing { until, baseline, peak, seconds: Some(reading.identify) };
@@ -107,7 +108,8 @@ impl Wizard {
             HeaderRole::System => CASE,
         };
         let find = |name: &str| self.draft.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(name));
-        let default = find(role).or_else(|| find(CASE)).map_or(0, |i| i + 1);
+        let existing = logic::channel_of(&self.draft, self.index).and_then(|c| c.profile.as_deref());
+        let default = existing.and_then(find).or_else(|| find(role)).map_or(0, |i| i + 1);
         let mut options = vec![(0, "BIOS control".into())];
         options.extend(self.draft.profiles.iter().enumerate().map(|(i, p)| (i + 1, p.name.clone())));
         if self.offers_case() {
@@ -132,7 +134,9 @@ impl Wizard {
             self.created_case = true;
         }
         let profile = choice.checked_sub(1).and_then(|i| self.draft.profiles.get(i)).map(|p| p.name.clone());
+        let floor = self.headers[self.index].min_duty();
         let channel = self.channel_mut();
+        if profile.is_some() { channel.min_duty = channel.min_duty.max(floor); }
         channel.name = name.into();
         channel.profile = profile;
         channel.tach = tach;
@@ -150,10 +154,10 @@ impl Wizard {
         self.step = if self.index == self.headers.len() { Step::Summary } else { Step::Ready };
     }
 
-    pub fn summary(&self) -> impl Iterator<Item = (&str, &str, &str, bool)> {
+    pub fn summary(&self) -> impl Iterator<Item = (&str, &str, &str, bool, u8)> {
         self.headers.iter().enumerate().filter_map(|(i, header)| {
             let fan = logic::channel_of(&self.draft, i)?;
-            Some((header.name, fan.name.as_str(), fan.profile.as_deref().unwrap_or("BIOS control"), fan.tach))
+            Some((header.name, fan.name.as_str(), fan.profile.as_deref().unwrap_or("BIOS control"), fan.tach, fan.min_duty))
         })
     }
 }
@@ -190,12 +194,17 @@ mod tests {
         assert_eq!(wizard.step, Step::Assign { tach: true });
         assert_eq!(wizard.profiles().1, 1);
         wizard.assign("CPU cooler", 1);
-        complete_test(&mut wizard, 800, 815);
+        wizard.draft.channels[1].min_duty = 0;
+        wizard.draft.channels[1].tach = false;
+        complete_test(&mut wizard, 800, 800);
         wizard.yes();
-        assert_eq!(wizard.step, Step::Assign { tach: false });
+        assert_eq!(wizard.step, Step::Assign { tach: true });
         assert_eq!(wizard.profiles().1, 2);
         wizard.toggle_tach();
+        assert_eq!(wizard.step, Step::Assign { tach: false });
+        wizard.toggle_tach();
         wizard.assign("Pump", 2);
+        assert_eq!(wizard.summary().nth(1).unwrap().4, 50);
         complete_test(&mut wizard, 0, 1200);
         wizard.yes();
         let (options, default) = wizard.profiles();

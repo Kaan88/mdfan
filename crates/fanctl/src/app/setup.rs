@@ -104,7 +104,7 @@ impl FanApp {
                 Step::Answer { .. } => {
                     wizard.yes();
                     let field = self.texts[name_slot].field.field_mut();
-                    field.set_text(wizard.headers[wizard.index].name);
+                    field.set_text(crate::logic::channel_of(&wizard.draft, wizard.index).map_or(wizard.headers[wizard.index].name, |c| c.name.as_str()));
                     let (options, default) = wizard.profiles();
                     self.dds[profile_slot] = Dropdown::new(options, default);
                 }
@@ -166,11 +166,13 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         ui::caption(p, x, y + 93.0, "HEADER", pal.muted);
         ui::caption(p, fans_x, y + 93.0, "FAN", pal.muted);
         ui::caption(p, profiles_x, y + 93.0, "PROFILE", pal.muted);
-        for (i, (header, name, profile, tach)) in wizard.summary().enumerate() {
+        for (i, (header, name, profile, tach, floor)) in wizard.summary().enumerate() {
             let cy = y + 115.0 + i as f32 * 18.0;
             p.text(Face::Ui, 12.5, x, cy, header, pal.muted, fans_x - x - 8.0);
             p.text(Face::Ui, 12.5, fans_x, cy, name, pal.text, profiles_x - fans_x - 8.0);
-            let profile = if tach || profile == "BIOS control" { profile.into() } else { format!("{profile} · no tach") };
+            let profile = if profile == "BIOS control" { profile.into() } else {
+                format!("{profile} · {floor}% min{}", if tach { "" } else { " · no tach" })
+            };
             p.text(Face::Ui, 12.5, profiles_x, cy, &profile, pal.text, s.body.right() - profiles_x - 20.0);
         }
     } else {
@@ -188,7 +190,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
                 seconds.map_or("Waiting for the engine".into(), |s| format!("Spinning at full speed · {s} s")),
                 "Watch or listen for the fan connected to this header.",
             ),
-            Step::Answer { .. } => ("Did a fan speed up?".into(), "Choose No if nothing is connected."),
+            Step::Answer { .. } => ("Can you identify the connected fan?".into(), "A fan already at full speed can stay steady. Choose No to leave this header on BIOS control."),
             Step::Assign { .. } => ("Set up the fan".into(), ""),
             Step::Summary => unreachable!(),
         };

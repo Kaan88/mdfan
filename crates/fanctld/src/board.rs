@@ -29,6 +29,7 @@ pub struct RealBoard {
     chip: Box<dyn Chip + 'static>,
     cpu: Option<Box<dyn CpuTemperature + 'static>>,
     gpu: Gpu,
+    processes: procs::ProcessList,
 }
 
 impl RealBoard {
@@ -53,7 +54,7 @@ impl RealBoard {
                 None
             }
         };
-        Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new() })
+        Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new(), processes: procs::ProcessList::default() })
     }
 }
 
@@ -91,7 +92,7 @@ impl Board for RealBoard {
     }
 
     fn fan_control_running(&mut self) -> bool {
-        procs::is_running(FAN_CONTROL_EXE)
+        self.processes.is_running(FAN_CONTROL_EXE)
     }
 }
 

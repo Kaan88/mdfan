@@ -44,6 +44,7 @@ pub struct ConfigFile {
     store: Result<Configurations, String>,
     board: Option<&'static BoardDescription>,
     initialized: bool,
+    selector: Option<(FileStamp, Result<Name, String>)>,
     seen: Option<(Name, FileStamp)>,
     accepted: Option<Name>,
     io_failures: u32,
@@ -62,6 +63,7 @@ impl ConfigFile {
             store,
             board,
             initialized: false,
+            selector: None,
             seen: None,
             accepted: None,
             io_failures: 0,
@@ -122,16 +124,34 @@ impl ConfigFile {
             }
             self.initialized = true;
         }
-        #[cfg(test)]
-        { self.content_reads += 1; }
-        let name = match store.active() {
+        let (selector, selector_stamp) = match open_with_stamp(&store.selector()) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.seen = None;
+                self.selector = None;
+                return self.failed(format!("active.txt: {error}"), true);
+            }
+        };
+        if self.selector.as_ref().is_none_or(|(stamp, _)| *stamp != selector_stamp) {
+            #[cfg(test)]
+            { self.content_reads += 1; }
+            let contents = match io::read_to_string(selector) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    self.seen = None;
+                    return self.failed(format!("active.txt: {error}"), true);
+                }
+            };
+            self.selector = Some((selector_stamp, Name::parse(&contents).map_err(|e| e.to_string())));
+        }
+        let name = match &self.selector.as_ref().unwrap().1 {
             Ok(name) => name,
             Err(error) => {
                 self.seen = None;
                 return self.failed(format!("active.txt: {error}"), true);
             }
         };
-        let (file, stamp) = match open_with_stamp(&store.path(&name)) {
+        let (file, stamp) = match open_with_stamp(&store.path(name)) {
             Ok(opened) => opened,
             Err(error) => {
                 self.seen = None;
@@ -152,7 +172,7 @@ impl ConfigFile {
         match read_config(file, self.board) {
             Ok(config) => {
                 self.seen = Some((name.clone(), stamp));
-                self.accepted = Some(name);
+                self.accepted = Some(name.clone());
                 self.io_failures = 0;
                 self.reported = None;
                 Some(Ok((config, stamp.modified)))
@@ -172,7 +192,7 @@ impl ConfigFile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
     use std::path::Path;
@@ -203,14 +223,22 @@ mod tests {
     #[test]
     #[ignore = "times two real config polls per one-second control tick"]
     fn perf_config_poll() {
-        let temp = TempStore::new("perf");
+        with_perf_config("perf-poll", |file| {
+            let n = crate::perf::measure("two unchanged config polls", 10000, || {
+                assert!(file.poll().is_none());
+                assert!(file.poll().is_none());
+            });
+            assert_eq!(file.content_reads, 0);
+            n
+        });
+    }
+
+    pub(crate) fn with_perf_config(label: &str, run: impl FnOnce(&mut ConfigFile) -> u32) {
+        let temp = TempStore::new(label);
         let mut file = ConfigFile::with_store(Some(BOARD), Ok(Configurations::new(temp.0.clone())));
         assert!(file.initial().2.is_none());
         file.content_reads = 0;
-        let n = crate::perf::measure("two unchanged config polls", 10000, || {
-            assert!(file.poll().is_none());
-            assert!(file.poll().is_none());
-        });
+        let n = run(&mut file);
         println!("file content reads/tick: {}", f64::from(file.content_reads) / f64::from(n));
     }
 
@@ -247,6 +275,33 @@ mod tests {
         set_modified(&path, modified);
         assert!(matches!(file.poll(), Some(Ok(_))));
         assert_eq!(file.accepted, Some(broken));
+    }
+
+    #[test]
+    fn selector_stamp_catches_replacement_with_identical_size_and_time() {
+        let temp = TempStore::new("selector-stamp");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        assert!(file.initial().2.is_none());
+        let modified = std::fs::metadata(store.selector()).unwrap().modified().unwrap();
+        let before = file.content_reads;
+        assert!(file.poll().is_none());
+        assert_eq!(file.content_reads, before);
+
+        let changed = Name::parse("Another").unwrap(); // Same byte length as Default.
+        store.create(&changed, &Config::example()).unwrap();
+        store.select(&changed, Some(BOARD)).unwrap();
+        set_modified(&store.selector(), modified);
+        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::example()));
+        assert_eq!(file.content_reads, before + 2);
+        std::fs::write(store.selector(), "???").unwrap();
+        assert!(matches!(file.poll(), Some(Err(_))));
+        let reads = file.content_reads;
+        assert!(file.poll().is_none());
+        assert_eq!(file.content_reads, reads);
+        assert_eq!(file.accepted.as_ref(), Some(&changed));
+        store.select(&Name::default(), Some(BOARD)).unwrap();
+        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::generic_for(BOARD)));
     }
 
     #[test]

@@ -84,7 +84,7 @@ impl Configurations {
         self.root.join("configs").join(format!("{name}.toml"))
     }
 
-    fn selector(&self) -> PathBuf {
+    pub fn selector(&self) -> PathBuf {
         self.root.join("active.txt")
     }
 

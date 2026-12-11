@@ -1,15 +1,152 @@
-//! Whether a process runs, by executable name (a ToolHelp snapshot; about a millisecond, done
-//! every few seconds).
+//! Check all process names in one system query. Keep the buffer, never the answer.
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_INFO_CLASS, UNICODE_STRING,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
-/// True when a process with this executable name runs (case-insensitive). When the snapshot
-/// fails it answers false: the check guards against a fight, and failing safe here would mean
-/// never controlling the fans.
-pub fn is_running(exe: &str) -> bool {
+// Windows SDK winternl.h. Older Windows versions only have SystemProcessInformation,
+// which also collects thread and accounting data.
+const SYSTEM_BASIC_PROCESS_INFORMATION: i32 = 252;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BasicProcessInformation {
+    next: u32,
+    pid: HANDLE,
+    parent: HANDLE,
+    sequence: u64,
+    image: UNICODE_STRING,
+}
+
+#[derive(Default)]
+pub struct ProcessList {
+    buffer: Vec<usize>,
+    legacy: bool,
+    #[cfg(test)]
+    queries: u64,
+    #[cfg(test)]
+    snapshots: u64,
+}
+
+impl ProcessList {
+    pub fn is_running(&mut self, exe: &str) -> bool {
+        self.query(exe).unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.snapshots += 1;
+            }
+            toolhelp(exe)
+        })
+    }
+
+    fn query(&mut self, exe: &str) -> Option<bool> {
+        if self.buffer.is_empty() {
+            self.buffer.resize(64 * 1024 / size_of::<usize>(), 0);
+        }
+        loop {
+            let capacity = u32::try_from(size_of_val(self.buffer.as_slice())).ok()?;
+            let class = if self.legacy {
+                SystemProcessInformation
+            } else {
+                SYSTEM_BASIC_PROCESS_INFORMATION
+            };
+            let mut used = 0;
+            #[cfg(test)]
+            {
+                self.queries += 1;
+            }
+            // SAFETY: word-aligned writable storage and a separate output length.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    class,
+                    self.buffer.as_mut_ptr().cast(),
+                    capacity,
+                    &mut used,
+                )
+            };
+            if status == STATUS_INVALID_INFO_CLASS && !self.legacy {
+                self.legacy = true;
+            } else if status == STATUS_INFO_LENGTH_MISMATCH {
+                let bytes = used.max(capacity).checked_add(64 * 1024)?;
+                self.buffer
+                    .resize((bytes as usize).div_ceil(size_of::<usize>()), 0);
+            } else if status >= 0 && used <= capacity {
+                return self.contains(used as usize, exe);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn report_calls(&self, n: u32) {
+        println!(
+            "per check: {:.4} system queries, {:.4} ToolHelp snapshots (legacy class: {})",
+            self.queries as f64 / f64::from(n),
+            self.snapshots as f64 / f64::from(n),
+            self.legacy
+        );
+    }
+
+    fn contains(&self, used: usize, exe: &str) -> Option<bool> {
+        let base = self.buffer.as_ptr().cast::<u8>();
+        let mut offset = 0;
+        loop {
+            // SAFETY: each header fits inside the initialized system reply. Its image name is
+            // length-delimited and points inside the same allocation for the life of this query.
+            let (next, image) = unsafe {
+                if self.legacy {
+                    if used.checked_sub(offset)? < size_of::<SYSTEM_PROCESS_INFORMATION>() {
+                        return None;
+                    }
+                    let row = base
+                        .add(offset)
+                        .cast::<SYSTEM_PROCESS_INFORMATION>()
+                        .read_unaligned();
+                    (row.NextEntryOffset, row.ImageName)
+                } else {
+                    if used.checked_sub(offset)? < size_of::<BasicProcessInformation>() {
+                        return None;
+                    }
+                    let row = base
+                        .add(offset)
+                        .cast::<BasicProcessInformation>()
+                        .read_unaligned();
+                    (row.next, row.image)
+                }
+            };
+            if image.Length != 0 && usize::from(image.Length) == exe.len() * 2 {
+                let start = (image.Buffer as usize).checked_sub(base as usize)?;
+                if used.checked_sub(start)? < usize::from(image.Length)
+                    || !image.Buffer.is_aligned()
+                {
+                    return None;
+                }
+                // SAFETY: length, alignment and bounds were checked above.
+                let name = unsafe { std::slice::from_raw_parts(image.Buffer, exe.len()) };
+                if name.iter().zip(exe.bytes()).all(|(&wide, byte)| {
+                    u8::try_from(wide).is_ok_and(|ch| ch.eq_ignore_ascii_case(&byte))
+                }) {
+                    return Some(true);
+                }
+            }
+            if next == 0 {
+                return Some(false);
+            }
+            offset = offset.checked_add(next as usize)?;
+        }
+    }
+}
+
+/// Fall back to the previous scan if Windows refuses the system query.
+fn toolhelp(exe: &str) -> bool {
     // SAFETY: the snapshot handle is closed below; the entry is a plain struct with its size set.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -21,7 +158,11 @@ pub fn is_running(exe: &str) -> bool {
         let mut found = false;
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
                 if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(exe) {
                     found = true;
                     break;
@@ -33,5 +174,42 @@ pub fn is_running(exe: &str) -> bool {
         }
         CloseHandle(snapshot);
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_process_lists_find_this_test_executable_by_name() {
+        let path = std::env::current_exe().unwrap();
+        let name = path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_ascii_uppercase();
+        for legacy in [false, true] {
+            let mut processes = ProcessList {
+                legacy,
+                ..Default::default()
+            };
+            assert_eq!(processes.query(&name), Some(true));
+            assert_eq!(processes.query("mdfan-absent-test.exe"), Some(false));
+        }
+    }
+
+    #[test]
+    #[ignore = "times the older Windows process information class on this machine"]
+    fn perf_legacy_process_scan() {
+        let mut processes = ProcessList {
+            legacy: true,
+            ..Default::default()
+        };
+        let n = crate::perf::measure("older Windows query, absent executable", 1000, || {
+            std::hint::black_box(processes.is_running("AbsentTest.exe"));
+        });
+        processes.report_calls(n);
     }
 }

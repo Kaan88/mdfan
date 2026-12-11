@@ -53,7 +53,7 @@ impl<'a> IntelMsr<'a> {
     /// One MSR read through the module (`IntelMsr.cs:11-25`): input = MSR index,
     /// output = the 64-bit MSR value.
     pub fn read_msr(&self, index: u32) -> Result<u64, PawnError> {
-        self.module.execute_single("ioctl_read_msr", &[u64::from(index)])
+        self.module.execute_single(c"ioctl_read_msr", &[u64::from(index)])
     }
 
     /// CPU package temperature in °C: read TjMax (MSR 0x1A2) and the package
@@ -88,9 +88,22 @@ pub fn package_temperature_from_raw(tjmax_raw: u64, therm_raw: u64) -> Option<f3
     Some(tjmax_from_raw(tjmax_raw) - reading as f32)
 }
 
+/// Count module calls for a successful package temperature without opening IntelMSR.
+#[cfg(any(test, feature = "perf-fixture"))]
+pub fn package_temperature_executor_calls() -> usize {
+    crate::pawnio::count_idle_calls(|module| {
+        assert!(IntelMsr { module }.package_temperature().is_ok());
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_temperature_budget() {
+        assert_eq!(package_temperature_executor_calls(), 2);
+    }
 
     #[test]
     fn tjmax_extraction() {

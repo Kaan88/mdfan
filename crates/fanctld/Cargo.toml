@@ -16,11 +16,13 @@ fanctl-core = { path = "../fanctl-core" }
 fanctl-engine = { path = "../fanctl-engine" }
 fanctl-hw = { path = "../fanctl-hw" }
 windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemInformation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -28,6 +30,9 @@ windows-sys = { workspace = true, features = [
 
 [lints.clippy]
 all = "warn"
+
+[dev-dependencies]
+fanctl-hw = { path = "../fanctl-hw", features = ["perf-fixture"] }
 
 [build-dependencies]
 embed-resource = "3"

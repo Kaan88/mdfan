@@ -351,6 +351,22 @@ impl<B: Board> Daemon<B> {
         self.identify = None;
     }
 
+    /// The 500 ms config timer covers the gap between slow sensor polls. Resume still
+    /// happens with fresh sensor readings at the next control tick.
+    pub fn check_between_ticks(&mut self, now: Instant) {
+        if self.mode == Mode::Controlling && self.poll_interval() > Duration::from_secs(1)
+            && self.board.fan_control_running()
+        {
+            self.yield_to_fan_control(now);
+        }
+    }
+
+    fn yield_to_fan_control(&mut self, now: Instant) {
+        self.release_all(now);
+        self.mode = Mode::Paused(Pause::FanControl);
+        (self.log)("Fan Control is running: every fan is left to it until it exits");
+    }
+
     /// One poll: Fan Control check, sensors, the engine, the writes, the status block.
     pub fn tick(&mut self, now: Instant, unix_ms: u64, history: Option<&HistoryBlock>) -> &StatusBlock {
         self.ticks += 1;
@@ -364,9 +380,7 @@ impl<B: Board> Daemon<B> {
         let fan_control = self.board.fan_control_running();
         match (self.mode, fan_control) {
             (Mode::Starting | Mode::Controlling, true) => {
-                self.release_all(now);
-                self.mode = Mode::Paused(Pause::FanControl);
-                (self.log)("Fan Control is running: every fan is left to it until it exits");
+                self.yield_to_fan_control(now);
             }
             (Mode::Paused(Pause::FanControl), false) => {
                 self.take_control();
@@ -700,6 +714,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Calls,
+        process_list: Option<crate::procs::ProcessList>,
         cpu: Option<f32>,
         gpu: Option<f32>,
         fan_control: bool,
@@ -763,6 +778,9 @@ mod tests {
         }
         fn fan_control_running(&mut self) -> bool {
             self.calls.process_checks += 1;
+            if let Some(list) = self.process_list.as_mut() {
+                return list.is_running("AbsentTest.exe");
+            }
             self.fan_control
         }
     }
@@ -827,10 +845,20 @@ mod tests {
     #[test]
     #[ignore = "measures steady-state daemon ticks on the fake Z790 board"]
     fn perf_fake_ticks() {
+        measure_ticks(None);
+    }
+
+    #[test]
+    #[ignore = "includes real process and file checks with the fake board"]
+    fn perf_combined_ticks() {
+        crate::config_file::tests::with_perf_config("perf-combined", |file| measure_ticks(Some(file)));
+    }
+
+    fn measure_ticks(mut file: Option<&mut crate::config_file::ConfigFile>) -> u32 {
         let mut run = Run::new(warm());
         let history = HistoryBlock::boxed();
         let mut status = StatusBlock::default();
-        let mut tick = || {
+        let mut tick = |run: &mut Run| {
             run.secs += 1;
             let block = run.daemon.tick(run.now(), run.secs * 1000, Some(&history));
             // SAFETY: status is private writable memory in place of the mapped section.
@@ -839,15 +867,35 @@ mod tests {
             std::hint::black_box(run.daemon.take_stall_alerts());
         };
         // Exclude initial ownership, history reset and curve warmup.
-        for _ in 0..100 { tick(); }
-        let n = crate::perf::measure("fake daemon + status/history + tooltip", 100000, tick);
+        for _ in 0..100 { tick(&mut run); }
+        run.board().calls = Calls::default();
+        let combined = file.is_some();
+        if combined {
+            run.board().process_list = Some(crate::procs::ProcessList::default());
+        }
+        let label = if combined { "daemon with process and config checks" } else { "fake daemon + status/history + tooltip" };
+        let n = crate::perf::measure(label, if combined { 10000 } else { 100000 }, || {
+            if let Some(file) = file.as_deref_mut() {
+                for _ in 0..2 {
+                    run.daemon.check_between_ticks(run.now());
+                    assert!(file.poll().is_none());
+                }
+            }
+            tick(&mut run);
+        });
         let calls = &run.daemon.board.calls;
-        let per_tick = |count: u32| f64::from(count - 100) / f64::from(n);
+        let per_tick = |count: u32| f64::from(count) / f64::from(n);
         let snapshots = per_tick(calls.snapshots);
-        println!("per tick: process checks {}, ISA wait/release pairs {}, modeled EC IOCTLs {}, MSR IOCTLs {}, NVML calls {}",
-                 per_tick(calls.process_checks), snapshots, 125.0 * snapshots,
-                 2.0 * per_tick(calls.cpu), 2.0 * per_tick(calls.gpu));
+        let ec_calls = fanctl_hw::nct6687d::idle_snapshot_executor_calls() as f64;
+        let msr_calls = fanctl_hw::cpu_temp::package_temperature_executor_calls() as f64;
+        println!("per tick: process checks {}, ISA wait/release pairs {}, idle EC IOCTLs {}, MSR IOCTLs {}, GPU samples {} (one lookup and one NVML temperature query each)",
+                 per_tick(calls.process_checks), snapshots, ec_calls * snapshots,
+                 msr_calls * per_tick(calls.cpu), per_tick(calls.gpu));
         assert_eq!(run.ops().len(), 2 * CONTROLLED.len(), "only the initial takes and writes");
+        if let Some(list) = run.board().process_list.as_ref() {
+            list.report_calls(n);
+        }
+        n
     }
 
     /// The example config controls 0, 1, 2, 3 and 4; 5, 6 and 7 stay with the BIOS.
@@ -1129,13 +1177,28 @@ mod tests {
         run.tick();
         run.ops();
         run.board().fan_control = true;
-        run.ticks(5);
+        run.tick();
         let ops = run.ops();
         for channel in CONTROLLED {
             assert!(ops.contains(&Op::Restore(channel, 128 + channel as u8)), "{channel} restored with its saved value");
         }
         assert_eq!(run.board().manual, 0);
         assert!(CONTROLLED.iter().all(|&c| !run.daemon.is_taken(c)));
+    }
+
+    #[test]
+    fn slow_sensor_polls_hand_back_on_the_half_second_timer() {
+        let mut config = Config::example();
+        config.poll_interval_ms = 5000;
+        let mut run = Run::with_config(config, warm());
+        run.tick();
+        run.ops();
+        run.board().fan_control = true;
+        run.daemon.check_between_ticks(run.now() + Duration::from_millis(500));
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
+        assert_eq!(run.board().manual, 0);
+        assert_eq!(run.ops().len(), CONTROLLED.len());
+        assert_eq!(run.board().calls.snapshots, 1, "no extra sensor tick");
     }
 
     #[test]

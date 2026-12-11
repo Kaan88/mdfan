@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+perf-fixture = []
+
 [dependencies]
 fanctl-core = { path = "../fanctl-core" }
 libloading.workspace = true

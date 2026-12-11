@@ -275,6 +275,12 @@ fn on_config_tick(hwnd: HWND) {
     if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
         return;
     }
+    DAEMON.with_borrow_mut(|daemon| {
+        if let Some(daemon) = daemon.as_mut() {
+            daemon.check_between_ticks(Instant::now());
+            PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
+        }
+    });
     if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll)) {
         let accepted = load.is_ok();
         DAEMON.with_borrow_mut(|daemon| {

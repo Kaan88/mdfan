@@ -573,10 +573,26 @@ mod tests {
     }
 }
 
+/// Calibrate the daemon's fake-board budget using the actual snapshot and executor paths.
+#[cfg(any(test, feature = "perf-fixture"))]
+pub fn idle_snapshot_executor_calls() -> usize {
+    crate::pawnio::count_idle_calls(|module| {
+        let registers = Registers::new(LpcPort::attach(&module, 0x4e, 0x4f), 0xa20);
+        let snap = registers.read_snapshot();
+        assert!(snap.error.is_none());
+        assert_eq!(snap.channels[7].rpm, Some(0xffff));
+    })
+}
+
 #[cfg(test)]
 mod register_tests {
     use super::*;
     use crate::chip::pwm_percent;
+
+    #[test]
+    fn idle_snapshot_budget() {
+        assert_eq!(idle_snapshot_executor_calls(), 125, "25 EC bytes, five scalar port operations each");
+    }
 
     #[test]
     fn rpm_direct_decode() {

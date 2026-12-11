@@ -5,7 +5,7 @@
 //! `PawnIo` class opens the PawnIO device once per module
 //! (`reference/lhm/PawnIo.cs:79-98`) and closes it on dispose (`PawnIo.cs:100-106`).
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -206,18 +206,16 @@ impl<'a> PawnModule<'a> {
         }
     }
 
-    /// Execute a module function with up to `output_len` u64 return values
+    /// Execute a module function into caller-owned storage
     /// (`pawnio_execute`, PawnIOLib.h:40-58). Argument layout follows the calls in
     /// `reference/lhm/PawnIo_LpcIo.cs` and `IntelMsr.cs`.
     pub fn execute(
         &self,
-        name: &'static str,
+        name: &'static CStr,
         input: &[u64],
-        output_len: usize,
-    ) -> Result<Vec<u64>, PawnError> {
+        output: &mut [u64],
+    ) -> Result<usize, PawnError> {
         unsafe {
-            let c_name = CString::new(name).expect("module function names contain no NUL");
-            let mut output = vec![0u64; output_len];
             let mut return_size: usize = 0;
             let input_ptr = if input.is_empty() {
                 ptr::null()
@@ -231,7 +229,7 @@ impl<'a> PawnModule<'a> {
             };
             let hr = (self.dll.execute)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 input_ptr,
                 input.len(),
                 output_ptr,
@@ -239,21 +237,54 @@ impl<'a> PawnModule<'a> {
                 &mut return_size,
             );
             if failed(hr) {
-                return Err(PawnError::Call { function: name, hr });
+                return Err(PawnError::Call { function: name.to_str().unwrap_or("pawnio_execute"), hr });
             }
             if return_size > output.len() {
-                return Err(PawnError::ShortReturn { function: name });
-            }            output.truncate(return_size);
-            Ok(output)
+                return Err(PawnError::ShortReturn { function: name.to_str().unwrap_or("pawnio_execute") });
+            }
+            Ok(return_size)
         }
     }
 
     /// Execute a module function that returns exactly one u64.
-    pub fn execute_single(&self, name: &'static str, input: &[u64]) -> Result<u64, PawnError> {
-        let output = self.execute(name, input, 1)?;
-        output
-            .first()
-            .copied()
-            .ok_or(PawnError::ShortReturn { function: name })
+    pub fn execute_single(&self, name: &'static CStr, input: &[u64]) -> Result<u64, PawnError> {
+        let mut output = [0];
+        if self.execute(name, input, &mut output)? == 1 {
+            Ok(output[0])
+        } else {
+            Err(PawnError::ShortReturn { function: name.to_str().unwrap_or("pawnio_execute") })
+        }
     }
+}
+
+/// Run a driver read against in-memory PawnIO exports. Count each executor call and
+/// return an idle EC page (0xff) or a valid Intel thermal status for reads.
+#[cfg(any(test, feature = "perf-fixture"))]
+pub(crate) fn count_idle_calls(read: impl FnOnce(PawnModule<'_>)) -> usize {
+    unsafe extern "system" fn execute(
+        handle: HANDLE, name: *const c_char, _: *const u64, _: usize, output: *mut u64,
+        len: usize, returned: *mut usize,
+    ) -> HRESULT {
+        // SAFETY: the fake handle points to the counter below. The production wrapper
+        // supplies a static name, valid return length and a writable output for reads.
+        unsafe {
+            *handle.cast::<usize>() += 1;
+            *returned = len;
+            if len == 1 {
+                *output = if CStr::from_ptr(name) == c"ioctl_read_msr" { 0x8000_0000 } else { 0xff };
+            }
+        }
+        0
+    }
+    unsafe extern "system" fn open(_: *mut HANDLE) -> HRESULT { -1 }
+    unsafe extern "system" fn load(_: HANDLE, _: *const u8, _: usize) -> HRESULT { -1 }
+    unsafe extern "system" fn close(_: HANDLE) -> HRESULT { 0 }
+
+    let dll = PawnDll {
+        open, load, execute, close,
+        _library: libloading::os::windows::Library::this().unwrap().into(),
+    };
+    let mut count = 0usize;
+    read(PawnModule { dll: &dll, handle: (&raw mut count).cast() });
+    count
 }

@@ -1,6 +1,8 @@
 //! CPU package temperature sources, selected by CPUID vendor.
 
 mod intel;
+#[cfg(feature = "perf-fixture")]
+pub use intel::package_temperature_executor_calls;
 
 use crate::pawnio::PawnDll;
 

@@ -89,7 +89,7 @@ impl<'a> LpcPort<'a> {
         value_port: u16,
     ) -> Result<Self, PawnError> {
         let slot = u64::from(register_port != 0x2E);
-        module.execute("ioctl_select_slot", &[slot], 0)?;
+        module.execute(c"ioctl_select_slot", &[slot], &mut [])?;
         Ok(Self {
             module,
             register_port,
@@ -120,13 +120,13 @@ impl<'a> LpcPort<'a> {
     pub fn read_io_port(&self, port: u16) -> Result<u8, PawnError> {
         Ok(self
             .module
-            .execute_single("ioctl_pio_inb", &[u64::from(port)])? as u8)
+            .execute_single(c"ioctl_pio_inb", &[u64::from(port)])? as u8)
     }
 
     /// `ioctl_pio_outb` (`PawnIo_LpcIo.cs:30-35`): inputs = port, value.
     pub fn write_io_port(&self, port: u16, value: u8) -> Result<(), PawnError> {
         self.module
-            .execute("ioctl_pio_outb", &[u64::from(port), u64::from(value)], 0)?;
+            .execute(c"ioctl_pio_outb", &[u64::from(port), u64::from(value)], &mut [])?;
         Ok(())
     }
 
@@ -134,13 +134,13 @@ impl<'a> LpcPort<'a> {
     pub fn read_byte(&self, register: u8) -> Result<u8, PawnError> {
         Ok(self
             .module
-            .execute_single("ioctl_superio_inb", &[u64::from(register)])? as u8)
+            .execute_single(c"ioctl_superio_inb", &[u64::from(register)])? as u8)
     }
 
     /// `ioctl_superio_outb` (`PawnIo_LpcIo.cs:49-54`): inputs = config register, value.
     pub fn write_byte(&self, register: u8, value: u8) -> Result<(), PawnError> {
         self.module
-            .execute("ioctl_superio_outb", &[u64::from(register), u64::from(value)], 0)?;
+            .execute(c"ioctl_superio_outb", &[u64::from(register), u64::from(value)], &mut [])?;
         Ok(())
     }
 
@@ -148,13 +148,13 @@ impl<'a> LpcPort<'a> {
     pub fn read_word(&self, register: u8) -> Result<u16, PawnError> {
         Ok(self
             .module
-            .execute_single("ioctl_superio_inw", &[u64::from(register)])? as u16)
+            .execute_single(c"ioctl_superio_inw", &[u64::from(register)])? as u16)
     }
 
     /// `ioctl_find_bars` (`PawnIo_LpcIo.cs:19-22`), called once per port before
     /// selecting the logical device (`Lpc_LpcIO_detection.cs:389`).
     pub(crate) fn find_bars(&self) -> Result<(), PawnError> {
-        self.module.execute("ioctl_find_bars", &[], 0)?;
+        self.module.execute(c"ioctl_find_bars", &[], &mut [])?;
         Ok(())
     }
 

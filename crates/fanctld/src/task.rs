@@ -154,7 +154,10 @@ fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32
         EngineState::Running if !block.message().is_empty() => Some(Err(format!("Engine reported a startup error: {}", block.message()))),
         EngineState::Running | EngineState::Paused => Some(Ok(())),
         EngineState::Starting => None,
-        EngineState::Failed if block.message().contains("Waiting for the selected configuration.") => None,
+        // Transient until the deadline: no configuration yet, or the desktop shell (and with it
+        // the limited user token) has not started; the worker retries every second.
+        EngineState::Failed if block.message().contains("Waiting for the selected configuration.")
+            || block.message().contains("desktop shell is unavailable") => None,
         _ => Some(Err(format!("Engine refused startup: {}", block.message()))),
     }
 }
@@ -197,6 +200,8 @@ mod tests {
         b.set_message("writing CPU_FAN failed");
         assert!(startup_result(&b, None, 50).unwrap().is_err());
         b.state = EngineState::Failed as u32;
+        b.set_message("Configuration unavailable. Fans remain on BIOS control. Cannot access configurations with user rights: desktop shell is unavailable");
+        assert!(startup_result(&b, None, 50).is_none(), "the shell may still be starting");
         b.set_message("Unsupported board");
         assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));
     }

@@ -137,8 +137,9 @@ fn mapping_header(map: HANDLE) -> Option<(u32, u32)> {
         if view.Value.is_null() {
             return None;
         }
-        let words = view.Value.cast::<u32>();
-        let header = (words.read_volatile(), words.add(1).read_volatile());
+        let words = view.Value.cast::<std::sync::atomic::AtomicU32>();
+        let order = std::sync::atomic::Ordering::Relaxed;
+        let header = ((*words).load(order), (*words.add(1)).load(order));
         UnmapViewOfFile(view);
         Some(header)
     }

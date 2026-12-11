@@ -195,52 +195,74 @@ pub fn str_from_padded(buf: &[u8]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
-/// Publish `value` into the shared block at `dst` under the sequence lock.
+// v3 is made entirely of initialized 32-bit words. Assert the layout so that adding
+// implicit padding cannot silently introduce an uninitialized byte into the word copy.
+const _: () = assert!(size_of::<ChannelStatus>() == 16 && size_of::<SensorValue>() == NAME_LEN + 4);
+const _: () = assert!(size_of::<StatusBlock>() == 64 + BOARD_NAME_LEN + MAX_SENSORS * (NAME_LEN + 4)
+    + CHANNEL_COUNT * 16 + TEXT_LEN);
+const WORDS: usize = size_of::<StatusBlock>() / 4;
+const SEQUENCE: usize = std::mem::offset_of!(StatusBlock, seq) / 4;
+
+/// Publish one snapshot using aligned atomic words, including the sequence counter.
 ///
 /// # Safety
-/// `dst` must point to a writable, properly aligned `StatusBlock` that only this process writes.
+/// One writer owns a writable, aligned mapping of at least one v3 block. All concurrent
+/// readers use atomic word loads. The local source is initialized and does not alias it.
 pub unsafe fn publish(dst: *mut StatusBlock, value: &StatusBlock) {
-    unsafe {
-        let seq = AtomicU32::from_ptr(&raw mut (*dst).seq);
-        let start = seq.load(Ordering::Relaxed).wrapping_add(1) | 1; // odd: writing
-        seq.store(start, Ordering::Relaxed);
-        fence(Ordering::Release);
-        let mut copy = *value;
-        copy.seq = start;
-        std::ptr::write_volatile(dst, copy);
-        fence(Ordering::Release);
-        seq.store(start.wrapping_add(1), Ordering::Release); // even: done
+    let dst = unsafe { &*dst.cast::<[AtomicU32; WORDS]>() };
+    let local = unsafe { &*(value as *const StatusBlock).cast::<[u32; WORDS]>() };
+    let start = dst[SEQUENCE].load(Ordering::Relaxed).wrapping_add(1) | 1;
+    dst[SEQUENCE].store(start, Ordering::Relaxed);
+    fence(Ordering::Release);
+    for (index, word) in dst.iter().enumerate() {
+        if index != SEQUENCE { word.store(local[index], Ordering::Relaxed); }
     }
+    dst[SEQUENCE].store(start.wrapping_add(1), Ordering::Release);
 }
 
-/// Read a consistent copy of the shared block at `src`, or `None` after a few torn attempts or
-/// when the block is not (yet) a valid block of this `VERSION`.
-///
 /// # Safety
-/// `src` must point to a readable, properly aligned mapping at least `size_of::<StatusBlock>()`
-/// long.
+/// The v3 mapping is aligned and readable for a full block. On the supported Windows x64
+/// target aligned 32-bit atomic loads use read-only instructions. No RMW or mutable reference
+/// is used on the reader's view. All bit patterns are valid for the plain v3 fields.
 pub unsafe fn read_consistent(src: *const StatusBlock) -> Option<StatusBlock> {
-    unsafe {
-        let seq = AtomicU32::from_ptr(&raw const (*src).seq as *mut u32);
-        for _ in 0..8 {
-            let before = seq.load(Ordering::Acquire);
-            if before & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let copy = std::ptr::read_volatile(src);
-            fence(Ordering::Acquire);
-            if seq.load(Ordering::Relaxed) == before {
-                return (copy.magic == MAGIC && copy.version == VERSION).then_some(copy);
-            }
+    let src = unsafe { &*src.cast::<[AtomicU32; WORDS]>() };
+    for _ in 0..8 {
+        let before = src[SEQUENCE].load(Ordering::Acquire);
+        if before & 1 != 0 { std::hint::spin_loop(); continue; }
+        let words: [u32; WORDS] = std::array::from_fn(|i| {
+            if i == SEQUENCE { before } else { src[i].load(Ordering::Relaxed) }
+        });
+        fence(Ordering::Acquire);
+        if src[SEQUENCE].load(Ordering::Relaxed) == before {
+            let copy: StatusBlock = unsafe { std::mem::transmute(words) };
+            return (copy.magic == MAGIC && copy.version == VERSION).then_some(copy);
         }
-        None
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_snapshots_never_mix_publications() {
+        let shared: [AtomicU32; WORDS] = std::array::from_fn(|_| AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for tick in 1..=4000 {
+                    let value = StatusBlock { tick, unix_ms: !tick, ..StatusBlock::default() };
+                    unsafe { publish(shared.as_ptr().cast_mut().cast(), &value) };
+                }
+            });
+            while !writer.is_finished() {
+                if let Some(block) = unsafe { read_consistent(shared.as_ptr().cast()) } {
+                    assert_eq!(block.tick, !block.unix_ms);
+                }
+            }
+        });
+        assert_eq!(unsafe { read_consistent(shared.as_ptr().cast()) }.unwrap().tick, 4000);
+    }
 
     #[test]
     fn publish_then_read_round_trips() {

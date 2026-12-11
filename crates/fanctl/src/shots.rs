@@ -42,7 +42,7 @@ mod render {
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.5);
-        app.draw_all(&mut p, w, h, false, true);
+        app.draw_all(&mut p, (w, h), false, true, |_, _| {});
         let path = dir.join(format!("{name}.png"));
         bmp.write_png(&path).unwrap();
         println!("{}", path.display());
@@ -126,6 +126,8 @@ mod render {
                 demo_f.command(Command::Identify(2)).unwrap();
                 prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s
                 render(&mut fans, Page::Fans, &format!("fans{tag}"), dark, &dir, size);
+
+                render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);
             }
         }
     }

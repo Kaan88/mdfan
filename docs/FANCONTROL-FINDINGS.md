@@ -1,4 +1,6 @@
-# What we learned about Fan Control
+# Historical observations of Fan Control V288
+
+For the current conversion workflow and limitations see [Import from Fan Control](USING-MDFAN.md#import-from-fan-control). For timing and missing readings see [How profiles work](PROFILES.md).
 
 mdfan was written to replace [Fan Control](https://github.com/Rem0o/FanControl.Releases) (V288) on one machine. This
 page collects what we found along the way, for people doing the same.
@@ -68,11 +70,7 @@ expected for a fan controller.
 Every controlled case header stayed in **manual**, at a fixed duty, with nothing adjusting it any more; an empty header
 was left manual at 0 %. These were the same duties as the first snapshot of that day, before that Fan Control session
 started: exit appears to restore what it found at startup, and what it found had itself been left manual by an earlier
-session. Until something writes the mode back, the fans no longer respond to temperature at all. This is Fan
-Control's most important shortcoming for a tool that runs all the time. mdfan's design is the opposite: every exit
-path (normal exit, crash, shutdown) hands every header it touched back to BIOS automatic control. Today only the PoC's
-`release` command does this; the engine daemon (`fanctld`, not built yet) is specified to do it on every exit. To fix a board left like this, run `fanctl-poc release all` as administrator. Whether a reboot also restores
-automatic mode was not tested.
+session. Until something writes the mode back, the fans no longer respond to temperature at all. mdfan’s engine attempts restoration during orderly exit, pause, handled panic and session end. A forced termination or failed restore can leave manual mode active. See the [recovery procedure](../README.md#upgrade-uninstall-and-recover).
 
 ## Finding 4: resource use
 
@@ -82,14 +80,11 @@ values updating each second **0.07 % and 12 MB**, minimised 0.001 % (process cyc
 
 ## How Fan Control's settings map to mdfan
 
-mdfan's engine is CoolerControl's, so the config uses CoolerControl's names. This is how the owner's Fan Control
-profile was translated — it survives as `Config::example()` in `crates/fanctl-core/src/config.rs`, the fuller
-example the demo and the tests run on. It is **not** a default: a new install starts from `Config::generic()`, the
-safe CPU-only config in the same file:
+The engine ports CoolerControl algorithms. The demo and tests use the fuller `Config::example()` fixture. Fresh installations use board-specific `Config::generic_for` defaults and CPU temperature. The table records the original feature mapping.
 
 | Fan Control | Help text | mdfan |
 |---|---|---|
-| Graph curve, points | "applies a custom function based on a temperature source" | `[[profiles]]`, `speed_profile` (linear interpolation; 100 % at 100 °C is forced as a failsafe, as in CoolerControl) |
+| Graph curve, points | "applies a custom function based on a temperature source" | `[[profile]]`, `speed_profile` (linear interpolation; 100 % at 100 °C is forced as a failsafe, as in CoolerControl) |
 | Control **Step up / Step down** (%/s) | "Rate at which the control can change its percentage per second (%/sec)" | `step_size_max` / `step_size_max_decreasing` (per tick; with the 1 s poll that is %/s) |
 | Curve **Hysteresis up / down** (°C) | | `deviance` / `deviance_decreasing` (mdfan addition; CoolerControl has one value) |
 | Curve **Response time up / down** (s) | | `response_delay` / `response_delay_decreasing` (mdfan addition) |
@@ -99,9 +94,9 @@ safe CPU-only config in the same file:
 | Control **Offset** | "Offset applied to the selected fan curve in percentage (%)" | not ported |
 | **Sync** curve ("Follow Back") | "will output the same % as the selected control" | assign the same profile to each fan |
 | **Time Average** sensor (s) | "averages the selected sensor over a set amount of time" | `TimeAverage`, `time_window_seconds` |
-| **Mix** sensor: average, max | "applies a function to the selected temperature sensors" | `Mix`, `mix_function = "Avg"` / `"Max"` (also Min, Sum, Delta) |
+| **Mix** sensor: average, max | "applies a function to the selected temperature sensors" | `Mix`, `mix_function = "avg"` / `"max"` (also `min`, `sum`, `delta`) |
 
-**Separate up and down values.** The owner's profile has hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
+**Separate up and down values.** The measured profile used hysteresis 2 °C up / **4 °C down** (pump 5 °C) and
 response time 3 s up / **8 s down** (pump 10 s): the slow way down is what keeps it calm. CoolerControl's function has
 one deviance and one response delay, so mdfan adds `deviance_decreasing` and `response_delay_decreasing`; left out,
 they fall back to `deviance` and `response_delay`, so CoolerControl-style configs behave as before. This is the one
@@ -128,7 +123,7 @@ Fan Control offers more types than the `balanced` profile uses. Their help texts
 
 | Type | Help text | In mdfan |
 |---|---|---|
-| Flat curve | "applies a fixed %" | not ported (CoolerControl: Fixed profile) |
+| Flat curve | "applies a fixed %" | Imported as a flat graph up to the critical-temperature rise |
 | Linear curve | "applies a linear function based on a temperature source"; below the minimum temperature the minimum speed, above the maximum the maximum | expressible as a two-point graph |
 | Trigger curve | "will hold its fan speed until one of the two changing point is triggered": idle speed below the idle temperature until the load temperature is reached, load speed above the load temperature until it falls back to the idle temperature | not ported |
 | Auto curve | "will automatically adjust itself to match the given load temperature" | not ported |
@@ -185,9 +180,9 @@ What it showed:
 | Behaviour | Observed | For mdfan |
 |---|---|---|
 | **Response time delays a spike, it doesn't filter it** | A 3 s spike from 45 to 85 °C: the Graph curve did nothing during the spike, then started rising the moment the temperature had already dropped back to 50 °C. It climbed at 4 %/s to the 85 °C value (51.25 %) and took 13 s to come back down: about 20 s of fan noise for a spike that was over. | **Not copied.** mdfan applies a change only if it held for the whole delay window, so a spike that ended is never applied (see above). |
-| **Hysteresis leaves a steady offset** | Rising slowly to a constant 90 °C, the Graph curve stayed at 58.6 % where the curve gives 61 %: the last temperature it applied was 89.2 °C, and 90 °C is inside the 2 °C band. The slow 30 to 95 °C swing peaked at 71.7 % instead of 82 % for the same reason. | **Not copied.** The same band holds in mdfan, but with threshold hopping on (the default) the safety latch applies the level that held after at most 30 s without a change, so a steady temperature ends on the curve. |
+| **Hysteresis leaves a steady offset** | Rising slowly to a constant 90 °C, the Graph curve stayed at 58.6 % where the curve gives 61 %: the last temperature it applied was 89.2 °C, and 90 °C is inside the 2 °C band. The slow 30 to 95 °C swing peaked at 71.7 % instead of 82 % for the same reason. | **Not copied.** The same band holds in mdfan, but with threshold hopping on (the default) the safety latch applies the level that held after the inactivity latch fires, so a steady temperature ends on the curve. |
 | **Hysteresis and response time do filter noise** | ±1 °C noise every 2 s: Graph, Linear and Trigger never moved. ±3 °C: Linear (2 °C hysteresis, 1 s response) changed 20 times in 40 s between 54 and 66 %; Graph (3 s response) never moved. | Same as CoolerControl's deviance and response delay. |
-| **A missing sensor freezes its fans** | For the 20 s sensor A was missing, Fan Control stopped writing every control that depends on it: they held their last value without any warning. The Time Average sensor kept reporting its last value; the Mix sensor carried on with B alone, so its value jumped from 66.2 to 62.0. | **Not copied.** In mdfan a missing reading counts as 100 °C (from CoolerControl), so the fans go up after the rise delay. A mix sensor with a missing source reports that 100 °C failsafe instead of carrying on with the other sources; a time average skips the missing readings, like Fan Control's, and reports the failsafe only once its whole window is missing. Showing a missing sensor in the UI is still to do. |
+| **A missing sensor freezes its fans** | For the 20 s sensor A was missing, Fan Control stopped writing every control that depends on it: they held their last value without any warning. The Time Average sensor kept reporting its last value; the Mix sensor carried on with B alone, so its value jumped from 66.2 to 62.0. | **Not copied.** In mdfan a missing reading counts as 100 °C (from CoolerControl), so the fans go up after the rise delay. A mix sensor with a missing source reports that 100 °C failsafe instead of carrying on with the other sources; a time average skips the missing readings, like Fan Control's, and reports the failsafe only once its whole window is missing. The current window reports missing sensors. The eventual duty depends on downstream mixing, thresholds and steps. |
 | **Trigger and Auto forget their state after a dropout** | When sensor A came back at 70 °C, the Trigger curve restarted at its idle 30 % (it had been at 80 %), and Auto restarted at its 20 % minimum (it had been at 75 %), although the temperature hadn't changed. | **Not copied:** a sensor glitch must not slow fans down. mdfan has no Trigger or Auto curve; a graph curve fed the 100 °C failsafe during a dropout goes up, then comes back down through the normal fall delay once the sensor returns. |
 | **Trigger thresholds** | Switched to load at 70.9 °C on a 0.5 °C/s ramp and back to idle at 49.3 °C on the way down, about 1 to 2 s after crossing; a step from 80 to 60 °C (between the thresholds) kept it at load. | Matches its help text. Not ported. |
 | **Auto** | With a temperature that doesn't respond to the fan, Auto moved quickly: 20 → 90 % within 1 s of the spike, and back to its 20 % minimum within 1 to 5 s of falling below its idle temperature. After the spike it stayed at 94 % for 7 s. At a constant 70 °C it settled at 76 %. | Not ported. On a water-cooled CPU, whose temperature under load barely depends on fan speed, Auto would push to maximum. |

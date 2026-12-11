@@ -1,31 +1,36 @@
 # Releasing mdfan
 
-1. Bump `[workspace.package].version` in `Cargo.toml`. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets`, then commit the version and lockfile.
-2. Build the setup locally with Inno Setup 6 installed.
+The repository owner publishes a Windows x64 installer, a standalone updater manifest and a Hub catalog manifest from the same build. Check the [first-release review](review/REVIEW-2026-12-12.md) and [board verification record](boards/msi-mpg-z790-carbon-wifi.md) before selecting a release commit. Record which manual-write, restore, upgrade and uninstall checks the board owner actually completed.
+
+## Prepare and verify
+
+1. Set `[workspace.package].version` in the root Cargo.toml and update Cargo.lock. The release tag must be exactly `v<version>`. The manifest generator accepts three numeric components and an optional dot-separated alphanumeric prerelease suffix, for example `0.2.0-rc.1`.
+2. On Windows with Rust MSVC and the Windows SDK, run `cargo build --release`, `cargo test --workspace` and `cargo clippy --workspace --all-targets`. Inspect the build output for resource compiler warnings. Check executable file versions and icons. Regenerate and inspect headless screenshots when the window changes with `cargo test -p fanctl -- --ignored shots`.
+3. Compile the setup with Inno Setup 6 installed. The script builds all three executables and compiles the installer without launching it. It expects the final release binaries under workspace `target\release`. Check that they are from this build if Cargo has a customized cache or artifact location.
 
    ```powershell
    ./tools/build-installer.ps1
    ./tools/make-update-manifest.ps1 -Version 0.2.0
    ```
 
-   Replace `0.2.0` with the workspace version. The files are written to `installer/dist`.
-3. The repository owner creates and pushes the matching tag. These commands use version `0.2.0`.
+   Substitute the actual workspace version. The generated assets are in `installer/dist`. The script accepts `-Iscc` for an alternate compiler path. A resource-less binary or the optional window stand-in used for script compile checks is unsuitable evidence for a release package.
 
-   ```powershell
-   git tag -a v0.2.0 -m "Release mdfan 0.2.0"
-   git push origin refs/tags/v0.2.0
-   ```
+4. Review packaging with the owner. For an upgrade the installer asks the old engine to stop, replaces the binaries and requests installation/start of the new logon task. On uninstall it invokes the helper before removing files and retains user configurations. Verify the physical header modes and task state separately. The compile step and successful installer launch establish neither outcome.
 
-The Windows release workflow checks the workspace version against the tag, builds the x64
-installer, and publishes the release after all three assets have uploaded.
+## Tag and assets
 
-| Asset | Purpose |
+Publishing the matching tag triggers the [release workflow](../.github/workflows/release.yml). It checks the tag against the workspace version, installs Inno Setup, builds the setup, generates both manifests and creates a draft release. It uploads the three assets before publishing. A version containing a hyphen is marked as a prerelease. A failed upload can leave a partial draft. Inspect that draft and its assets before retrying publication.
+
+| Asset | What to verify |
 |---|---|
-| `mdfan-setup-<version>.exe` | Inno Setup installer for the window, engine and diagnostic CLI |
-| `mdfan-update.txt` | Toolkit format-1 manifest for mdfan's Settings page, including the setup URL, SHA-256 and byte length |
-| `hub.txt` | Hub format-1 catalog manifest for the same machine-wide setup, including its silent flags and uninstall key |
+| `mdfan-setup-<version>.exe` | Same x64 build of the window, engine and recovery CLI. Check installed version resources, install location and PawnIO prerequisite |
+| `mdfan-update.txt` | Format 1, version and Windows x64 asset, exact repository tag/filename URL, lowercase SHA-256 and setup length in bytes. Generator requires a nonempty installer of at most 128 MiB |
+| `hub.txt` | Hub format 1, app `mdfan`, same version, URL, byte length and hash. Platform `windows-x86_64`, kind `setup`, scope `machine`, executable and wait entry `mdfan.exe`, uninstall key `{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}_is1` |
 
-The window checks `mdfan-update.txt` from the latest release. When the user chooses to
-update, Windows asks for elevation before running the verified setup. The `/UPDATE` flag
-asks the installer to reopen the window through Explorer after installing. A window managed
-by Hub leaves update checks and installation to Hub.
+Use the [manifest generator](../tools/make-update-manifest.ps1) and [Hub writer](../tools/write-hub-txt.ps1) with the same final installer. Editing the setup after hashing invalidates both manifests. The workflow contains the complete Hub invocation, including its silent arguments.
+
+## Consumer behavior
+
+The standalone window reads `mdfan-update.txt` from the latest release. After size and hash verification it launches the setup with `runas` and fixed arguments `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE`. The setup mutex covers installation. Update mode suppresses the ordinary finish-page launch and requests a window reopen through the desktop Explorer session.
+
+Hub supplies `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and manages its own wait/launch behavior. Its per-user `managed\mdfan` marker disables the standalone updater. Confirm that both manifests describe the published installer itself, including its extension and exact case.

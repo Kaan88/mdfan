@@ -1,6 +1,6 @@
-# fanctl: the app plan
+# Historical application plan
 
-> Historical working plan. The engine now ships as `mdfan-engine.exe` and the window as `mdfan.exe`. P3 (the hardware run) is still open. The [README](README.md) describes the current configuration directory and selector. See [NOTICE.md](NOTICE.md) for the local third-party sources referenced below.
+> Archived design and measurements from the original prototype. The current engine is `mdfan-engine.exe` and the window is `mdfan.exe`. The board owner's first control and hand-back checks remain open. Use the [README](README.md), [engine and window guide](docs/USING-MDFAN.md) and [configuration reference](docs/CONFIG.md) for current behavior. [NOTICE.md](NOTICE.md) identifies the upstream sources.
 
 A minimal replacement for Fan Control on this one machine (MSI MPG Z790 CARBON WIFI, NCT6687D, i7-14700KF, RTX 4070 Ti SUPER). It does only what the current Fan Control profile (`balanced.json`) uses.
 

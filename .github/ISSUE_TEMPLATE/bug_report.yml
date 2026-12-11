@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in mdfan doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a fan is stuck at a fixed speed right now, run `"C:\Program Files\mdfan\fanctl-poc.exe" release all`
+        in an administrator terminal first: it hands every header back to the BIOS.
+        Security problems go to **Security → Report a vulnerability** instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: mdfan version
+      description: Settings → About
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Motherboard
+      description: As shown at the top of the Overview page
+      placeholder: "MSI MPG Z790 Carbon WiFi"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: log
+    attributes:
+      label: Engine log
+      description: The relevant lines from `%LOCALAPPDATA%\mdfan\engine.log`
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration (optional)
+      description: The active file from `%APPDATA%\mdfan\configs\`
+      render: toml

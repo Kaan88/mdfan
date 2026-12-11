@@ -1,0 +1,40 @@
+name: Board support request
+description: Ask for (or offer to help with) support for another motherboard
+labels: [board-support]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        mdfan controls a board only when it is listed in its board table; on any other board it leaves
+        every fan on the BIOS. How a port works is in `docs/ADDING-A-BOARD.md`.
+  - type: input
+    id: manufacturer
+    attributes:
+      label: BaseBoardManufacturer
+      description: "`reg query HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS /v BaseBoardManufacturer`"
+    validations:
+      required: true
+  - type: input
+    id: product
+    attributes:
+      label: BaseBoardProduct
+      description: "`reg query HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS /v BaseBoardProduct`"
+    validations:
+      required: true
+  - type: input
+    id: chip
+    attributes:
+      label: Super I/O chip, if known
+      description: As LibreHardwareMonitor or HWiNFO reports it
+      placeholder: "Nuvoton NCT6687D"
+  - type: textarea
+    id: headers
+    attributes:
+      label: Fan headers
+      description: Names as printed on the board or in the manual (CPU_FAN, PUMP_FAN, SYS_FAN1 …)
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Testing
+      options:
+        - label: I can run read-only checks and single-header tests on this board

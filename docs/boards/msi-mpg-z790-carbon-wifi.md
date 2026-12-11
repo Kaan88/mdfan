@@ -10,7 +10,7 @@ The board mdfan was written for. Use this page as the template for a new board's
 | CPU temperature | Intel i7-14700KF: package temperature from MSRs `0x1A2` (TjMax) and `0x1B1` (package thermal status), via the PawnIO `IntelMSR` module |
 | GPU temperature | NVIDIA RTX 4070 Ti SUPER, core temperature from NVML (user mode, no driver needed) |
 | Access | PawnIO `LpcIO` module; every access holds `Global\Access_ISABUS.HTP.Method` |
-| Status | Read verified against HWiNFO. `set` / `release` reviewed against LHM, not yet run on hardware |
+| Status | Read verified against HWiNFO. `set` / `release` reviewed against LHM, not yet run on hardware; the engine (`mdfan-engine.exe`) also not yet run against real fans |
 
 ## Headers
 

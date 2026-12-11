@@ -75,8 +75,9 @@ Today the code assumes the one board. These are the places (paths from the repos
 | The NCT6687D register map and write sequences | `crates/fanctl-hw/src/nct6687d.rs` |
 | Intel package temperature through MSRs | `crates/fanctl-hw/src/cpu_temp.rs`, module `IntelMSR.bin` in `crates/fanctl-hw/modules` |
 | NVIDIA core temperature through NVML | `crates/fanctl-hw/src/gpu_temp.rs` |
+| The engine process's board access: PawnIO, the chip, the CPU/GPU temperature sources | `crates/fanctld/src/board.rs` (`RealBoard`) |
 | 8 channels, pump on channel 1, pump floor 50 % | `CHANNEL_COUNT`, `PUMP_CHANNEL`, `PUMP_MIN_DUTY` in `crates/fanctl-core/src/config.rs`; the status block's arrays in `status.rs` |
-| Header names and labels | `crates/fanctl-poc/src/main.rs` (the table near the top and in its tests), `control.rs` messages |
+| Header names and labels | `crates/fanctl-poc/src/main.rs` (the table near the top and in its tests), `crates/fanctld/src/daemon.rs` (`header_name`), `crates/fanctl/src/logic.rs`, `control.rs` messages |
 | The default profile is this machine's | `Config::balanced()` in `crates/fanctl-core/src/config.rs` |
 | The UI's demo data | `crates/fanctl/src/demo.rs` |
 
@@ -92,8 +93,8 @@ The first port to another board should introduce the abstraction, not a second c
   `status.rs` must then be bumped);
 - the pump channel becomes a per-board value instead of a constant.
 
-The engine (`fanctl-engine`) and the config format are board-independent; leave them alone unless you need a new
-sensor or curve type.
+The engine (`fanctl-engine`), the engine process's state machine (`fanctld`, behind its `Board` trait) and the config
+format are board-independent; leave them alone unless you need a new sensor or curve type.
 
 ## Step 4: read-only support (agent writes, owner verifies)
 

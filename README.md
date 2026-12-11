@@ -25,15 +25,15 @@ ported from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/Libre
 | `fanctl-poc set` / `release`: manual duty, then hand back to the BIOS | Built and reviewed against LHM; **not yet run on hardware** |
 | `fanctl-poc log`: record everything as CSV (for comparing with Fan Control) | Works |
 | `fanctl-engine`: sensors, curves, hysteresis, step limits (CoolerControl port) | **Done**, 109 tests; checked line by line against CoolerControl |
-| `fanctl` UI (four pages, live values from shared memory, edits the config) | **Done**; runs today with `--demo` data |
-| `fanctld`: the background engine that actually drives the fans | **Not written.** Specified in [APP-PLAN.md](APP-PLAN.md) (P2) |
+| `mdfan` window (`crates/fanctl`, `mdfan.exe`): four pages, live values from the status block, edits apply when you click Apply | **Done**; still runs alone with `--demo` data |
+| `fanctld`: the engine process (`mdfan-engine.exe`) that actually drives the fans | **Built and unit-tested**; not yet run against real fans |
 
-So today mdfan is a diagnostic tool, a tested engine and a UI, not yet a working replacement. The missing piece is
-`fanctld`; everything it needs exists.
+So today mdfan is a complete controller that has not yet driven a real fan: the engine and the window are written and
+unit-tested, and the first hardware run is still the owner's.
 
 ![The Overview page (demo data)](crates/fanctl/screenshots/overview.png)
 
-| Curves | Channels |
+| Curves | Fans |
 |---|---|
 | ![The curve editor with the live temperature and duty markers](crates/fanctl/screenshots/curves-dark.png) | ![Per-header profile and floor](crates/fanctl/screenshots/channels.png) |
 
@@ -59,7 +59,8 @@ exists while its window is open. See [APP-PLAN.md](APP-PLAN.md).
 | [`crates/fanctl-hw`](crates/fanctl-hw) | PawnIO, Super I/O detection, the NCT6687D register map (read, manual write, restore), the Intel package temperature (MSR) and the NVIDIA core temperature (NVML). **The board-specific part.** |
 | [`crates/fanctl-core`](crates/fanctl-core) | The config format (TOML, CoolerControl's field names), its validation, the default profile, and the shared-memory status block between engine and UI |
 | [`crates/fanctl-engine`](crates/fanctl-engine) | The engine, ported from CoolerControl: time average, EMA and mix sensors, graph curves, hysteresis and response delay (with separate up and down values, and a change applied only once it held for the whole delay: mdfan changes, see [the findings](docs/FANCONTROL-FINDINGS.md)), step limits, the safety latch, "a missing temperature counts as 100 °C". Pure logic, no hardware |
-| [`crates/fanctl`](crates/fanctl) | The UI, on the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit: Overview, Curves, Sensors, Channels |
+| [`crates/fanctl`](crates/fanctl) | The window, `mdfan.exe`, on the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit: Overview, Curves, Sensors, Fans. It maps the status block read-only and sends the engine a few window messages (see `crates/fanctl-core/src/control.rs`) |
+| [`crates/fanctld`](crates/fanctld) | The engine process, `mdfan-engine.exe`: reads the CPU/GPU temperatures and the chip, ticks the engine, writes a header only when needed, publishes the status block, reloads the config when it changes, owns the tray icon. `mdfan-engine install` / `uninstall` manage the elevated logon task |
 | [`crates/fanctl-poc`](crates/fanctl-poc) | The diagnostic CLI: status, `--once`, `set`, `release`, `log` |
 | [`tools/parity_load.py`](tools/parity_load.py), [`crates/fanctl-engine/examples/replay.rs`](crates/fanctl-engine/examples/replay.rs) | The parity check against Fan Control: scripted load, then a tick-by-tick replay |
 
@@ -76,10 +77,45 @@ Documents:
 - [PLAN.md](PLAN.md), [APP-PLAN.md](APP-PLAN.md): the original plans, including the `fanctld` specification.
 - [NOTICE.md](NOTICE.md): third-party code and where it came from.
 
+## Installing
+
+The installer is the easy way: `installer\dist\mdfan-setup-<version>.exe`, built from `installer/mdfan.iss` with
+`tools/build-installer.ps1` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)). It installs both programs (and
+`fanctl-poc.exe`, for recovery) into Program Files and refuses to install without the
+[PawnIO](https://github.com/namazso/PawnIO) driver (it offers the download, <https://pawnio.eu>). On install it stops a
+running engine, registers the logon task and starts the engine (`mdfan-engine install --quiet`), then offers to open
+mdfan. Uninstalling runs `mdfan-engine uninstall --quiet`: the fans go back to the BIOS and the logon task is removed.
+Your config in `%APPDATA%\mdfan` is kept. The logon task is registered for the user who runs the setup: run it from
+your own account, not by entering a different administrator's password at the UAC prompt.
+
+Without the installer:
+
+1. `cargo build --release`.
+2. Copy `mdfan-engine.exe` and `mdfan.exe` from `target\release` into one folder under Program Files. The task starts
+   the engine elevated, so the folder should be one only administrators can change. Keep the two programs together:
+   the tray's Open starts `mdfan.exe` from the engine's folder.
+3. Run `mdfan-engine install` in an administrator terminal, from that folder. It registers a Task Scheduler task,
+   **"mdfan engine"**, that starts the engine elevated at every logon, and starts the engine now.
+4. To stop or remove: Exit in the tray's menu hands the fans back to the BIOS for this session; `mdfan-engine
+   uninstall` (administrator) also removes the logon task.
+
+Where things live: the config at `%APPDATA%\mdfan\config.toml` (the built-in default is used while there is no file),
+and the engine log at `%LOCALAPPDATA%\mdfan\engine.log` (moved to `engine.old.log` once it passes 1 MB).
+
+**Fan Control:** mdfan checks for `FanControl.exe` every tick and pauses itself while it runs — every fan is left to
+Fan Control, and mdfan takes over again when it exits. So exit Fan Control and remove it from your startup; do not let
+both start at logon. There is a small race at the handover: pause or exit mdfan before starting Fan Control. If a
+killed engine (Task Manager, "End task" in Task Scheduler) leaves a header stuck in manual mode, `fanctl-poc release
+all` (administrator) hands it back to the BIOS; every exit path the engine controls (tray Exit, uninstall, pause, a
+panic, the end of the Windows session) gives the fans back by itself.
+
+Honest status: the engine has not yet run against real fans. Taking and giving back headers is unit-tested against a
+fake board; the first hardware run is the owner's.
+
 ## Building and running
 
 Requirements: Windows 10/11 x64, Rust (edition 2024), and the [PawnIO](https://github.com/namazso/PawnIO) driver
-installed. Hardware access needs an **administrator** terminal; building and the UI's demo mode do not.
+installed. Hardware access needs **administrator** rights; building and the window's `--demo` mode do not.
 
 ```
 cargo build --release
@@ -88,12 +124,14 @@ target\release\fanctl-poc.exe                             # live status, 1 s (ad
 target\release\fanctl-poc.exe set 2 40 --for 15           # header 2 at 40 % for 15 s, then BIOS auto (admin)
 target\release\fanctl-poc.exe release all                 # hand stuck headers back to the BIOS (admin)
 target\release\fanctl-poc.exe log trace.csv               # CSV of temps, RPM, PWM, mode (admin)
-target\release\fanctl.exe --demo                          # the UI with animated sample data
+target\release\mdfan.exe --demo                           # the window with animated sample data, no hardware
 cargo test --workspace
 ```
 
-`set` and `release` refuse to run while Fan Control is running. Every write path restores the BIOS's automatic control
-on exit, Ctrl+C, a panic or the console closing.
+Running `mdfan-engine.exe` by hand asks for administrator rights (UAC); to set it up properly, see
+[Installing](#installing). `set` and `release` refuse to run while Fan Control is running. Every write path restores
+the BIOS's automatic control on exit, Ctrl+C, a panic or the console closing; the engine does the same on pause, when
+Fan Control starts, and at the end of the Windows session.
 
 ## Licence
 

@@ -1,0 +1,146 @@
+; Inno Setup 6 script for mdfan, compiled by tools\build-installer.ps1:
+;
+;   ISCC installer\mdfan.iss /DAppVersion=<version>
+;
+; Paths are relative to this file's folder. Compiling runs none of the programs: the engine's
+; install / stop / uninstall commands below are executed by Setup and Uninstall only.
+
+#define AppName "mdfan"
+#define AppPublisher "Kaan88"
+#define AppUrl "https://github.com/Kaan88/mdfan"
+; Where the PawnIO installer records itself (64-bit registry view); the engine reads the same
+; key (crates/fanctl-hw/src/pawnio.rs).
+#define PawnIoKey "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"
+
+#ifndef AppVersion
+  ; Fallback for compiling by hand; tools\build-installer.ps1 always passes /DAppVersion.
+  #define AppVersion "0.1.0"
+#endif
+
+; Where the built window exe comes from. /DMdfanExe=<path> swaps in a stand-in, so the script
+; can be compile-checked while the window itself is not building.
+#ifndef MdfanExe
+  #define MdfanExe "..\target\release\mdfan.exe"
+#endif
+
+[Setup]
+AppId={{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher={#AppPublisher}
+AppPublisherURL={#AppUrl}
+AppSupportURL={#AppUrl}
+; Program Files: the engine runs elevated from here, so this must be a folder only
+; administrators can change.
+DefaultDirName={autopf}\{#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+WizardStyle=modern
+Compression=lzma2/max
+SolidCompression=yes
+SetupIconFile=..\assets\logo\mdfan.ico
+UninstallDisplayIcon={app}\mdfan.ico
+LicenseFile=..\LICENSE
+OutputDir=dist
+OutputBaseFilename=mdfan-setup-{#AppVersion}
+; On upgrades Restart Manager closes a running mdfan.exe window; the engine is stopped earlier,
+; in PrepareToInstall below.
+CloseApplications=yes
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{#MdfanExe}"; DestDir: "{app}"; DestName: "mdfan.exe"; Flags: ignoreversion
+Source: "..\target\release\mdfan-engine.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\fanctl-poc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\logo\mdfan.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"; Tasks: desktopicon
+
+[Run]
+; The Finished-page checkbox, launching as the original (normally unelevated) user.
+Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent
+
+[UninstallRun]
+; Uninstallation's first step, so the engine is still on disk: it stops the engine, the fans go
+; back to BIOS control, and the "mdfan engine" logon task is removed before the files go.
+; --quiet: no message boxes during uninstall; what happened is in the engine log
+; (%LOCALAPPDATA%\mdfan\engine.log). The user's config in %APPDATA%\mdfan is deliberately left
+; alone: nothing in this script deletes it.
+Filename: "{app}\mdfan-engine.exe"; Parameters: "uninstall --quiet"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopEngineAndRemoveTask"
+
+[Messages]
+; The extra line: mdfan refuses to fight Fan Control, so the old controller has to go first.
+FinishedLabel=Setup has finished installing [name] on your computer.%n%nmdfan stays paused while Fan Control is running, so exit Fan Control and remove it from your startup programs before using mdfan.
+FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nmdfan stays paused while Fan Control is running, so exit Fan Control and remove it from your startup programs before using mdfan.
+
+[Code]
+// The engine and its log, for the messages below.
+function EngineExe: String;
+begin
+  Result := ExpandConstant('{app}\mdfan-engine.exe');
+end;
+
+function EngineLog: String;
+begin
+  Result := ExpandConstant('{localappdata}\mdfan\engine.log');
+end;
+
+function InitializeSetup(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  // mdfan cannot reach the hardware without the PawnIO driver. HKLM64: the PawnIO installer is
+  // 64-bit, so its uninstall entry lives in the 64-bit registry view.
+  if not RegKeyExists(HKLM64, '{#PawnIoKey}') then begin
+    if MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
+              + 'Install PawnIO first, then run this setup again.' + #13#10 + #13#10
+              + 'Open the PawnIO website (https://pawnio.eu) now?',
+              mbError, MB_YESNO) = IDYES then
+      ShellExec('open', 'https://pawnio.eu', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    Result := False;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // An upgrade: stop the old engine (it hands the fans back to the BIOS and exits) before its
+  // files are overwritten. mdfan.exe windows are closed by Restart Manager, after this step.
+  // --quiet: exit code 0 when no engine runs afterwards, 1 when it would not stop.
+  if FileExists(EngineExe) and
+     ((not Exec(EngineExe, 'stop --quiet', ExpandConstant('{app}'), SW_HIDE,
+               ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0)) then
+    Result := 'Setup could not stop the running mdfan engine, so it cannot replace the engine''s '
+              + 'files. Exit mdfan-engine from its tray icon (or restart the computer), then run '
+              + 'this setup again.';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then begin
+    // Register the "mdfan engine" logon task and start the engine: hidden and waited, no
+    // prompts (Setup is elevated already). --quiet reports through the exit code.
+    if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,
+                ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      MsgBox('mdfan was installed, but the engine could not be set up to start at logon, so the '
+             + 'fans are not under mdfan''s control yet. Run "' + EngineExe + ' install" in an '
+             + 'administrator command prompt to try again. What went wrong is in the engine log: '
+             + EngineLog,
+             mbError, MB_OK);
+  end;
+end;

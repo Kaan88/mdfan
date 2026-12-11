@@ -14,3 +14,6 @@
 
 # Build output of the standalone mockups package.
 /mockups/target/
+
+# Installer build output (tools/build-installer.ps1; the .iss's OutputDir, relative to it).
+/installer/dist/

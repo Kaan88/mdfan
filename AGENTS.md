@@ -6,7 +6,8 @@ You are probably here to add support for someone's motherboard. Read these first
 2. [docs/ADDING-A-BOARD.md](docs/ADDING-A-BOARD.md): the procedure. Follow its phases; don't skip to writes.
 3. [docs/boards/msi-mpg-z790-carbon-wifi.md](docs/boards/msi-mpg-z790-carbon-wifi.md): the one supported board, the
    template for yours.
-4. [APP-PLAN.md](APP-PLAN.md) only if you are working on the engine, the UI or the missing `fanctld`.
+4. [APP-PLAN.md](APP-PLAN.md) (the historical plan, with the old names) only if you are working on the engine, the
+   window or the engine process.
 
 ## Hard rules
 
@@ -30,7 +31,7 @@ cargo build --release
 cargo test --workspace
 cargo clippy --workspace --tests          # must be warning-free
 target\release\fanctl-poc.exe --help      # safe without admin
-target\release\fanctl.exe --demo          # the UI with sample data, no hardware
+target\release\mdfan.exe --demo           # the window with sample data, no hardware
 ```
 
 ## Map
@@ -40,6 +41,7 @@ target\release\fanctl.exe --demo          # the UI with sample data, no hardware
 | `crates/fanctl-hw` | hardware access: PawnIO, Super I/O detection, chip register maps, CPU/GPU temperatures. **Board-specific; your work goes here** |
 | `crates/fanctl-core` | config format, validation, the shared-memory status block (the contract between engine and UI) |
 | `crates/fanctl-engine` | the CoolerControl engine port; pure logic, board-independent |
-| `crates/fanctl` | the UI (markdown-shared-rs toolkit; follow that toolkit's `docs/PORTING.md`) |
+| `crates/fanctl` | the window, `mdfan.exe` (markdown-shared-rs toolkit; follow that toolkit's `docs/PORTING.md`) |
+| `crates/fanctld` | the engine process, `mdfan-engine.exe`: runs elevated from the "mdfan engine" logon task, drives the fans, owns the tray icon; never run it yourself |
 | `crates/fanctl-poc` | the diagnostic CLI used to verify a board: `--once`, `set`, `release`, `log` |
 | `tools/`, `crates/fanctl-engine/examples/replay.rs` | the parity check against Fan Control |

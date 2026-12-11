@@ -1,6 +1,6 @@
 # fanctl: the app plan
 
-> Historical working plan. Done: `fanctl-core`, `fanctl-engine`, the `fanctl` UI. **Not done: `fanctld`** (P2 below), so the app does not control fans yet. Paths under `reference/` are local copies of third-party sources that are not committed: see [NOTICE.md](NOTICE.md).
+> Historical working plan. Done: `fanctl-core`, `fanctl-engine`, the `fanctl` UI, and **P2 below**: the engine exists as `crates/fanctld` (`mdfan-engine.exe`), built and unit-tested, not yet run on hardware; P3 (the hardware run) is still open. The plan's names are the old ones: the engine is now `mdfan-engine.exe`, the window `mdfan.exe`, and the config lives at `%APPDATA%\mdfan\config.toml`. Paths under `reference/` are local copies of third-party sources that are not committed: see [NOTICE.md](NOTICE.md).
 
 A minimal replacement for Fan Control on this one machine (MSI MPG Z790 CARBON WIFI, NCT6687D, i7-14700KF, RTX 4070 Ti SUPER). It does only what the current Fan Control profile (`balanced.json`) uses.
 
@@ -73,10 +73,8 @@ An Apply button writes the config. The engine picks it up within a tick. Idle co
 - **P1 (done), two parts built in parallel:**
   - **A:** `fanctl-core` engine: the ports above plus tests (fake clock, fake sensors), and the status block layout.
   - **B:** `fanctl` UI against the config types and the status block, with a `--demo` mode that animates fake data, so it can be built and seen without the engine.
-- **P2 (not done; open for contributors):** `fanctld`: the loop, shared memory, config reload, the message window (tray, resume, shutdown), single instance, refusing to run while Fan Control runs, restore on every exit path, and `fanctld install` / `uninstall` for the scheduled task.
-  - Write a header when `ChannelCommand.write` is set (CoolerControl's write cadence; the safety latch re-asserts every 30–60 s), and re-write every controlled header's `applied_duty` after resume or any re-take of control.
-  - Keep retrying NVML (GPU temp) on failure, with backoff: a missing GPU reading counts as 100 °C, so a GPU that never comes back would hold the case fans high via `Case Temp`.
-- **P3:** review, the hardware run, then measure CPU and RAM against Fan Control.
+- **P2 (done):** `crates/fanctld`, binary `mdfan-engine.exe`: the tick loop on a hidden window's timer, the shared-memory status block, config reload by modification time, the tray icon (Open, Pause/Resume, Exit), single instance, paused while Fan Control runs, restore on every exit path it controls, `install` / `uninstall` for the elevated logon task ("mdfan engine"), and the NVML retry with backoff. Unit-tested against a fake board; the hardware run is P3.
+- **P3 (open):** review, the hardware run, then measure CPU and RAM against Fan Control.
 
 ## Rules for contributors
 - Automated agents never run anything elevated or anything that writes to hardware; hardware runs are for the board's owner.

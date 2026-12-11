@@ -235,10 +235,9 @@ impl SensorState {
         }
     }
 
-    /// Evaluates this tick's value; every sensor yields a value (the failsafe when its source
-    /// is lost), so a profile never reads a hole. `scratch` is a per-engine buffer reused by
-    /// each mix sensor in turn (no allocation per tick).
-    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>) -> f64 {
+    /// Preserve missing inputs through the graph. Only the display layer substitutes 100 °C.
+    /// Each mix reuses the same scratch buffer.
+    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>) -> Option<f64> {
         match &mut self.exec {
             SensorExec::Windowed {
                 source_slot,
@@ -249,17 +248,17 @@ impl SensorState {
                 if *window_seconds == 0 {
                     // Invariant break (validation enforces 1..=300). Failsafe rather than emit
                     // a value from a degenerate window.
-                    return TEMP_FAILSAFE;
+                    return None;
                 }
                 let window = self.window.as_mut().expect("windowed sensor has a window");
                 let sample = source_slot.and_then(|slot| values.get(slot)).copied().flatten();
                 window.push(sample);
-                let computed = if *ema {
+                sample?;
+                if *ema {
                     window.ema()
                 } else {
                     window.time_average()
-                };
-                computed.unwrap_or(TEMP_FAILSAFE)
+                }
             }
             SensorExec::Mix {
                 mix_function,
@@ -272,22 +271,22 @@ impl SensorState {
                         // A structurally absent source short-circuits to the failsafe, so a
                         // fan curve driven by this sensor reacts to the missing reading rather
                         // than a fake-cool value.
-                        return TEMP_FAILSAFE;
+                        return None;
                     };
                     scratch.push(value);
                 }
                 if scratch.is_empty() {
                     // Validation forbids this, but defensively failsafe rather than emitting a
                     // misleading cool value if a malformed sensor ever slips through.
-                    return TEMP_FAILSAFE;
+                    return None;
                 }
-                match mix_function {
+                Some(match mix_function {
                     MixFunction::Min => mix_min(scratch),
                     MixFunction::Max => mix_max(scratch),
                     MixFunction::Delta => mix_delta(scratch),
                     MixFunction::Avg => mix_avg(scratch),
                     MixFunction::Sum => mix_sum(scratch),
-                }
+                })
             }
         }
     }

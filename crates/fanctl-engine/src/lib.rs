@@ -186,6 +186,8 @@ pub struct Engine {
     /// Per-tick value table: slots 0/1 are the built-in sources, `2 + i` the i-th custom
     /// sensor. Filled at the start of every tick; sensors read earlier slots (config order).
     values: Vec<Option<f64>>,
+    /// Last finite reading and monotonic sample time for each physical source.
+    last_good: [Option<(f64, f64)>; 2],
     /// Scratch source list reused by each mix sensor in turn.
     mix_scratch: Vec<f64>,
     sensors: Vec<SensorState>,
@@ -249,6 +251,7 @@ impl Engine {
             headers,
             poll_rate,
             values: vec![None; 2 + sensors.len()],
+            last_good: [None; 2],
             mix_scratch: Vec::new(),
             sensors,
             profiles,
@@ -266,6 +269,7 @@ impl Engine {
     /// triggered), like CoolerControl's `init_state` on a schedule change.
     pub fn reconfigure(&mut self, config: &Config) {
         let mut next = Engine::with_headers(config, self.headers);
+        next.last_good = self.last_good;
         for sensor in &mut next.sensors {
             let Some(sample_count) = sensor.window.as_ref().map(SampleWindow::sample_count) else {
                 continue;
@@ -297,17 +301,21 @@ impl Engine {
 
     /// Advances one poll cycle: evaluates the custom sensors in config order (each sees the
     /// built-in sources and the sensors before it), then runs every controlled channel through
-    /// its profile's processor chain. `now_secs` is the daemon's monotonic clock; the ported
-    /// algorithms schedule by poll-cycle counts (as CoolerControl does), so it is accepted for
-    /// the daemon's use rather than needed for any decision here.
+    /// its profile's processor chain. The raw-source grace uses the daemon's monotonic clock.
     ///
     /// Returns the reused output: copy what you need before the next tick.
     pub fn tick(&mut self, now_secs: f64, inputs: &Inputs) -> &TickOutput {
         debug_assert!(now_secs.is_finite(), "the daemon passes a monotonic clock");
         // A non-finite reading counts as missing, so it fails safe to 100 °C instead of
         // poisoning averages (CoolerControl's `reported_value` does the same for its sensors).
-        self.values[0] = inputs.cpu_package.filter(|v| v.is_finite()).map(f64::from);
-        self.values[1] = inputs.gpu_core.filter(|v| v.is_finite()).map(f64::from);
+        for (slot, reading) in [inputs.cpu_package, inputs.gpu_core].into_iter().enumerate() {
+            if let Some(value) = reading.filter(|v| v.is_finite()) {
+                self.last_good[slot] = Some((now_secs, f64::from(value)));
+            }
+            self.values[slot] = self.last_good[slot]
+                .filter(|(at, _)| now_secs - at <= 3.0)
+                .map(|(_, value)| value);
+        }
         for index in 0..self.sensors.len() {
             // Disjoint-field borrows spelled explicitly: the sensor mutates its own window
             // while reading earlier slots and reusing the mix scratch.
@@ -316,9 +324,8 @@ impl Engine {
                 &self.values,
                 &mut self.mix_scratch,
             );
-            let value = if value.is_finite() { value } else { sensors::TEMP_FAILSAFE };
-            self.values[2 + index] = Some(value);
-            self.output.sensors[index].1 = Some(value as f32);
+            self.values[2 + index] = value.filter(|v| v.is_finite());
+            self.output.sensors[index].1 = Some(self.values[2 + index].unwrap_or(sensors::TEMP_FAILSAFE) as f32);
         }
         for index in 0..CHANNEL_COUNT {
             if self.channels[index].is_some() {
@@ -341,6 +348,23 @@ impl Engine {
             .and_then(|slot| self.values.get(slot))
             .copied()
             .flatten();
+        if source_value.is_none() {
+            if let Some(standard) = &mut channel.standard {
+                standard.temp_hist_stack.clear();
+                standard.temp_hist_stack.push_back(CRITICAL_TEMP);
+                standard.last_applied_temp = CRITICAL_TEMP;
+                standard_post_process(standard, Some(MAX_DUTY_VALUE));
+            }
+            channel.threshold.last_manual_speeds_set.clear();
+            channel.threshold.last_manual_speeds_set.push_back(MAX_DUTY_VALUE);
+            channel.latch.no_duty_set_counter = 0;
+            let write = channel.last_written != Some(MAX_DUTY_VALUE);
+            channel.last_written = Some(MAX_DUTY_VALUE);
+            self.output.channels[index] = ChannelCommand {
+                controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
+            };
+            return;
+        }
         let mut data = ChainData {
             profile,
             temp: None,
@@ -1189,6 +1213,51 @@ mod tests {
                 "a ±1C wiggle is inside the 2C deviance and must not move the duty"
             );
         }
+    }
+
+    #[test]
+    fn sensor_grace_uses_elapsed_time_and_survives_a_reload() {
+        for interval in [500, 1000, 5000] {
+            let mut cfg = Config::example();
+            cfg.poll_interval_ms = interval;
+            cfg.profiles[0].sensor = SOURCE_CPU_PACKAGE.into();
+            cfg.profiles[0].function.threshold_hopping = false;
+            let mut engine = Engine::new(&cfg);
+            let healthy = Inputs { cpu_package: Some(45.0), gpu_core: Some(40.0) };
+            let lost = Inputs { cpu_package: None, ..healthy };
+            let duty = engine.tick(0.0, &healthy).channels[0].applied_duty;
+            assert!(duty.unwrap() < 100);
+            assert_eq!(engine.tick(0.5, &lost).channels[0].applied_duty, duty);
+            assert_eq!(engine.tick(2.9, &lost).channels[0].applied_duty, duty);
+            assert_eq!(engine.tick(3.0, &healthy).channels[0].applied_duty, duty);
+            engine.reconfigure(&cfg);
+            assert_eq!(engine.tick(5.9, &lost).channels[0].applied_duty, duty);
+            assert_eq!(engine.tick(6.1, &lost).channels[0].applied_duty, Some(100));
+            let mut previous = 100;
+            for tick in 1..=100 {
+                let next = engine.tick(6.1 + f64::from(tick * interval) / 1000.0, &healthy).channels[0].applied_duty.unwrap();
+                assert!(previous <= next + 2, "recovery ignored downward step");
+                previous = next;
+            }
+            assert_eq!(Some(previous), duty);
+        }
+    }
+
+    #[test]
+    fn a_never_seen_or_expired_source_reaches_full_duty_through_a_minimum_mix() {
+        let mut cfg = Config::example();
+        let SensorKind::Mix { mix_function, .. } = &mut cfg.sensors[2].kind else { panic!("expected mix") };
+        *mix_function = MixFunction::Min;
+        cfg.profiles[2].function.threshold_hopping = false;
+        let mut engine = Engine::new(&cfg);
+        let lost = Inputs { cpu_package: Some(40.0), gpu_core: None };
+        let first = engine.tick(0.0, &lost);
+        assert_eq!(first.channels[2].applied_duty, Some(100));
+        assert!(first.channels[0].applied_duty.unwrap() < 100);
+        let healthy = Inputs { gpu_core: Some(50.0), ..lost };
+        for t in 1..=80 { engine.tick(f64::from(t), &healthy); }
+        assert!(engine.tick(82.9, &lost).channels[2].applied_duty.unwrap() < 100);
+        assert_eq!(engine.tick(83.1, &lost).channels[2].applied_duty, Some(100));
     }
 
     #[test]

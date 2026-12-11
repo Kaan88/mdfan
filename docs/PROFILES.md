@@ -37,8 +37,8 @@ Direct skips the temperature threshold and delay. Switching to Direct in the win
 
 ## What happens when a sensor disappears?
 
-An absent or non-finite raw input feeding a profile counts as **100 °C**. A mix directly referencing an absent input returns 100 °C for the entire mix. A time average or EMA can still use the valid samples left in its window. It returns 100 °C once there are none. At one tick per second a full 20-sample CPU average can therefore take 20 missing samples to reach the fallback.
+The engine remembers the last finite CPU and GPU readings separately. A missing reading uses that source’s last good value for up to **three seconds**, measured from the successful sample. A good reading within the grace period continues the normal response. Poll frequency changes when the engine next checks the source.
 
-A derived fallback is itself a numeric value. For example, a minimum mix of a failed average at 100 °C and a healthy sensor at 45 °C yields 45 °C. A maximum mix of those readings yields 100 °C. When a profile actually receives 100 °C, its normalized curve requests full duty **once the response accepts that input**. Hysteresis, delay and step limits can still hold or slow the output. See the [release review](review/REVIEW-2026-12-12.md) for cases that can suppress a rise indefinitely.
+On the first poll beyond three seconds, every controlled profile depending on the failed source commands **100% immediately**. A source with no good sample enters this state on its first control tick. The failure propagates through averages, EMA and every mix. A healthy 45 °C input in a minimum mix cannot mask a failed input. Unaffected profiles keep their normal response. When valid readings return, normal filtering and downward step limits resume from full duty.
 
 The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.

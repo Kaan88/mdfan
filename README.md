@@ -44,7 +44,7 @@ A **profile** combines one input sensor, a temperature-to-duty curve and respons
 
 Save pending window edits before upgrading. Run the newer installer, or use **Settings → Updates**. Under Hub management, update through Hub. Setup asks an existing installed engine to stop before replacing its files, then registers and starts the updated engine. Confirm the new engine state on Overview. [Update and configuration details](docs/USING-MDFAN.md)
 
-To hand control back for this session, use **Exit** in the engine tray menu. To uninstall, exit the engine, check the log for restoration failures, then remove **mdfan** in Windows Installed apps. The uninstaller requires successful hand-back and task removal before deleting the recovery tools. Stop and upgrade also check for outstanding per-header recovery records. User configurations are kept.
+The engine also hands back its headers on Windows suspend and checks coexistence again after wake. To hand control back for this session, use **Exit** in the engine tray menu. To uninstall, exit the engine, check the log for restoration failures, then remove **mdfan** in Windows Installed apps. The uninstaller requires successful hand-back and task removal before deleting the recovery tools. Stop and upgrade also check for outstanding per-header recovery records. User configurations are kept.
 
 **Recovery after a forced exit or a failed hand-back.** A killed process can leave headers at their last manual duty. With the engine stopped and Fan Control closed, the board owner can run the following from an administrator PowerShell in the mdfan installation folder. Check the output for each header and verify automatic mode with `.\fanctl-poc.exe --once`. If restoration fails, reboot and verify BIOS control.
 

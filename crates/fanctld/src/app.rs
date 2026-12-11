@@ -21,7 +21,7 @@ use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT,
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetPropW, PBT_APMRESUMEAUTOMATIC, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
+    DefWindowProcW, GetPropW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -243,7 +243,9 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
             _ => {}
         },
         WM_POWERBROADCAST => {
-            if wparam == PBT_APMRESUMEAUTOMATIC as usize {
+            if wparam == PBT_APMSUSPEND as usize {
+                request(Request::Suspending);
+            } else if wparam == PBT_APMRESUMEAUTOMATIC as usize {
                 request(Request::ResumedFromSleep);
             }
             return Some(1);

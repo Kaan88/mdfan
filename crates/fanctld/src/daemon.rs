@@ -141,6 +141,7 @@ pub enum Request {
     Resume,
     /// The machine woke up: the chip may have lost manual mode, so write every taken header.
     ResumedFromSleep,
+    Suspending,
 }
 
 /// A config file read: the config and its modification time, or why it was refused.
@@ -154,6 +155,7 @@ pub struct Daemon<B: Board> {
     config_mtime: u64,
     config_error: Option<String>,
     mode: Mode,
+    suspended: bool,
     started: Instant,
     /// The BIOS default of each taken header; `Some` means taken.
     saved: [Option<B::Saved>; CHANNEL_COUNT],
@@ -241,6 +243,7 @@ impl<B: Board> Daemon<B> {
             config_mtime,
             config_error,
             mode,
+            suspended: false,
             started: now,
             saved: [const { None }; CHANNEL_COUNT],
             last_raw: [None; CHANNEL_COUNT],
@@ -312,6 +315,7 @@ impl<B: Board> Daemon<B> {
         if matches!(self.mode, Mode::Unsupported | Mode::AwaitingConfig) {
             return;
         }
+        if self.suspended && !matches!(request, Request::ResumedFromSleep | Request::Suspending) { return; }
         match request {
             Request::Identify(channel) => {
                 if self.mode == Mode::Controlling && self.identify.is_none()
@@ -340,7 +344,14 @@ impl<B: Board> Daemon<B> {
                     }
                 }
             }
+            Request::Suspending => {
+                self.suspended = true;
+                let failures = self.release_all(now);
+                (self.log)(&format!("suspend hand-back: {failures} unconfirmed headers"));
+            }
             Request::ResumedFromSleep => {
+                self.suspended = false;
+                self.engine = Engine::with_headers(&self.config, self.description.map(|b| b.headers));
                 self.force_write = true;
                 self.stalls = [StallWatch::default(); CHANNEL_COUNT];
                 (self.log)("resumed from sleep: writing every fan again");
@@ -357,7 +368,7 @@ impl<B: Board> Daemon<B> {
     /// The 500 ms config timer covers the gap between slow sensor polls. Resume still
     /// happens with fresh sensor readings at the next control tick.
     pub fn check_between_ticks(&mut self, now: Instant) {
-        if self.mode == Mode::Controlling && self.poll_interval() > Duration::from_secs(1)
+        if !self.suspended && self.mode == Mode::Controlling && self.poll_interval() > Duration::from_secs(1)
         {
             let running = self.board.fan_control_running();
             if running != Some(false) { self.yield_to_fan_control(now, running); }
@@ -379,6 +390,15 @@ impl<B: Board> Daemon<B> {
             self.block.unix_ms = unix_ms;
             return &self.block;
         };
+
+        if self.suspended {
+            self.release_all(now);
+            self.block.tick = self.ticks;
+            self.block.unix_ms = unix_ms;
+            self.block.state = EngineState::Paused as u32;
+            self.block.set_message("System suspending; mdfan has suspended manual writes.");
+            return &self.block;
+        }
 
         // Every tick: the sooner mdfan lets go, the smaller the window for a fight.
         let fan_control = self.board.fan_control_running();
@@ -1304,6 +1324,30 @@ mod tests {
         assert_eq!(run.daemon.last_raw[0], None);
         run.board().fail_restores = false;
         assert!(run.daemon.release(0, run.now()));
+    }
+
+    #[test]
+    fn suspend_releases_and_wake_preserves_pause_and_checks_coexistence() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.daemon.request(Request::Suspending, run.now());
+        assert_eq!(run.board().manual, 0);
+        run.ops();
+        run.tick();
+        assert!(run.ops().is_empty());
+        run.board().fan_control = true;
+        run.daemon.request(Request::ResumedFromSleep, run.now());
+        run.tick();
+        assert_eq!(run.board().manual, 0);
+        run.board().fan_control = false;
+        run.tick();
+        assert!(run.daemon.is_taken(0));
+        run.daemon.request(Request::Pause, run.now());
+        run.daemon.request(Request::Suspending, run.now());
+        run.daemon.request(Request::ResumedFromSleep, run.now());
+        run.tick();
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::User));
+        assert_eq!(run.board().manual, 0);
     }
 
     #[test]

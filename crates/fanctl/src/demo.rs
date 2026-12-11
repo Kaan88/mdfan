@@ -121,7 +121,7 @@ impl DemoStatus {
                 pwm_raw: 0,
                 manual: 0,
                 controlled: 0,
-                _pad: [0; 3],
+                identify: 0, _pad: [0; 2],
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
@@ -176,7 +176,7 @@ impl DemoStatus {
                 pwm_raw: (floor_applied * 2.55).round().clamp(0.0, 255.0) as u8,
                 manual: 1,
                 controlled: 1,
-                _pad: [0; 3],
+                identify: 0, _pad: [0; 2],
                 target_duty: target,
                 applied_duty: floor_applied,
             };

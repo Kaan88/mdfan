@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use crate::config::CHANNEL_COUNT;
 
 /// Shared-memory section name (per logon session).
-pub const SHM_NAME: &str = "Local\\fanctl-status-v1";
+pub const SHM_NAME: &str = "Local\\mdfan-status-v2";
 pub const MAGIC: u32 = 0x4643_544C; // "FCTL"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Most custom sensors reported.
 pub const MAX_SENSORS: usize = 16;
 pub const NAME_LEN: usize = 32;
@@ -29,6 +29,9 @@ pub enum EngineState {
     Failed = 3,
     /// Shut down cleanly; fans were handed back to the BIOS.
     Stopped = 4,
+    /// Running, but not controlling: the fans are with the BIOS until it resumes. The message
+    /// says why (Fan Control is running, or paused from the tray or the window).
+    Paused = 5,
 }
 
 impl EngineState {
@@ -38,6 +41,7 @@ impl EngineState {
             2 => Self::ConfigError,
             3 => Self::Failed,
             4 => Self::Stopped,
+            5 => Self::Paused,
             _ => Self::Starting,
         }
     }
@@ -62,7 +66,9 @@ pub struct ChannelStatus {
     pub manual: u8,
     /// 1 when the config assigns a profile to this channel.
     pub controlled: u8,
-    pub _pad: [u8; 3],
+    /// Seconds left of an Identify run (the header at full speed), 0 when none.
+    pub identify: u8,
+    pub _pad: [u8; 2],
     /// The profile's duty before step limits and the floor, %; NaN when not controlled.
     pub target_duty: f32,
     /// The duty written this tick, %; NaN when not controlled.
@@ -118,7 +124,8 @@ impl Default for StatusBlock {
                 pwm_raw: 0,
                 manual: 0,
                 controlled: 0,
-                _pad: [0; 3],
+                identify: 0,
+                _pad: [0; 2],
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
@@ -182,7 +189,7 @@ pub unsafe fn publish(dst: *mut StatusBlock, value: &StatusBlock) {
 }
 
 /// Read a consistent copy of the shared block at `src`, or `None` after a few torn attempts or
-/// when the block is not (yet) a valid version-1 block.
+/// when the block is not (yet) a valid block of this `VERSION`.
 ///
 /// # Safety
 /// `src` must point to a readable, properly aligned mapping at least `size_of::<StatusBlock>()`

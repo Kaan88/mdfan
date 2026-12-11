@@ -1,6 +1,7 @@
-//! The pure part of fanctl, shared by the engine (`fanctld`) and the UI (`fanctl`): the config
-//! format, the status block layout, and the engine logic ported from CoolerControl (`engine`, to
-//! come). No hardware access, no threads, no I/O except reading and writing the config file.
+//! The pure part of mdfan, shared by the engine process (`fanctld`, `mdfan-engine.exe`) and the
+//! window (`fanctl`, `mdfan.exe`): the config format, the status block layout and the window's
+//! commands to the engine. No hardware access, no threads, no I/O except the config file.
 
 pub mod config;
+pub mod control;
 pub mod status;

@@ -2,7 +2,7 @@
 //! assignments. Field names follow CoolerControl's `setting.rs` (commit 0d73fb9) where the concept
 //! is the same, so the engine port reads naturally.
 //!
-//! Stored as TOML at `%APPDATA%\fanctl\config.toml` (see [`config_path`]). The engine re-reads it
+//! Stored as TOML at `%APPDATA%\mdfan\config.toml` (see [`config_path`]). The engine re-reads it
 //! when its modification time changes; the UI writes it atomically (temp file, then rename).
 
 use std::collections::{HashMap, HashSet};
@@ -424,9 +424,9 @@ fn check_name(errors: &mut Vec<String>, what: &str, name: &str) {
     }
 }
 
-/// `%APPDATA%\fanctl\config.toml`.
+/// `%APPDATA%\mdfan\config.toml`.
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("fanctl").join("config.toml"))
+    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("mdfan").join("config.toml"))
 }
 
 /// Write the config atomically: a temp file next to it, then a rename over it.

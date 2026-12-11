@@ -6,7 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "fanctl"
+name = "mdfan"
 path = "src/main.rs"
 
 [dependencies]

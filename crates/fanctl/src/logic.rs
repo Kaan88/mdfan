@@ -133,6 +133,10 @@ pub fn engine_line(status: Option<&StatusBlock>, now_unix_ms: u64) -> String {
         EngineState::Failed => "failed".to_string(),
         EngineState::Stopped => "stopped".to_string(),
         EngineState::Starting => "starting".to_string(),
+        EngineState::Paused => match block.message() {
+            "" => "paused".to_string(),
+            message => format!("paused: {message}"),
+        },
     }
 }
 
@@ -360,7 +364,7 @@ mod tests {
     }
 
     fn chan(rpm: u16, pwm: u8, manual: u8, controlled: u8, target: f32, applied: f32) -> ChannelStatus {
-        ChannelStatus { rpm, pwm_raw: pwm, manual, controlled, _pad: [0; 3], target_duty: target, applied_duty: applied }
+        ChannelStatus { rpm, pwm_raw: pwm, manual, controlled, identify: 0, _pad: [0; 2], target_duty: target, applied_duty: applied }
     }
 
     // ---- formatting ---------------------------------------------------------------------------

@@ -45,7 +45,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         let index = i as u8;
         let channel = logic::channel_of(&app.edit, i);
         let used = channel.is_some_and(|c| c.profile.is_some());
-        let state = if logic::has_speed_signal(&headers[i], channel) {
+        let state = if headers[i].has_speed_signal(channel) {
             CheckState::Unchecked
         } else {
             CheckState::Checked

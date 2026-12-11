@@ -75,17 +75,18 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 
 // ---- the pages --------------------------------------------------------------------------------
 
-/// The four pages, in the rail's order.
+/// The pages, in the rail's order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
     Overview,
     Curves,
     Sensors,
     Fans,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans];
+    pub const ALL: [Page; 5] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans, Page::Settings];
 
     /// The page's place in the rail.
     pub const fn index(self) -> usize {
@@ -98,12 +99,13 @@ impl Page {
             Page::Curves => "Curves",
             Page::Sensors => "Sensors",
             Page::Fans => "Fans",
+            Page::Settings => "Settings",
         }
     }
 
     /// Whether the page edits the config, and so has the Apply/Revert footer.
     pub const fn edits(self) -> bool {
-        !matches!(self, Page::Overview)
+        matches!(self, Page::Curves | Page::Sensors | Page::Fans)
     }
 }
 
@@ -620,12 +622,8 @@ pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) 
     (format!("{profile} \u{b7} {temp:.1} \u{b0}C"), RowTone::Neutral)
 }
 
-pub fn has_speed_signal(header: &Header, channel: Option<&Channel>) -> bool {
-    header.has_tach && channel.is_none_or(|channel| channel.tach)
-}
-
 pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -> Speed {
-    if !has_speed_signal(header, channel) {
+    if !header.has_speed_signal(channel) {
         Speed::NoTach
     } else {
         rpm.filter(|&rpm| rpm > 0).map_or(Speed::None, Speed::Rpm)
@@ -1042,7 +1040,8 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
         if fans.is_empty() {
             text.push('.');
         } else {
-            text.push_str(&format!(", which runs {}.", join_names(&fans)));
+            let verb = if profiles.len() == 1 { "runs" } else { "run" };
+            text.push_str(&format!(", which {verb} {}.", join_names(&fans)));
         }
     }
     text.push(' ');

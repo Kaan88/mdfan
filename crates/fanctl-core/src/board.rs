@@ -1,6 +1,6 @@
 //! Motherboard identities and the mapping from chip channels to physical headers.
 
-use crate::config::{CHANNEL_COUNT, PUMP_MIN_DUTY};
+use crate::config::{CHANNEL_COUNT, Channel, PUMP_MIN_DUTY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderRole {
@@ -18,6 +18,10 @@ pub struct Header {
 }
 
 impl Header {
+    pub fn has_speed_signal(&self, channel: Option<&Channel>) -> bool {
+        self.has_tach && channel.is_none_or(|channel| channel.tach)
+    }
+
     pub fn min_duty(self) -> u8 {
         if self.role == HeaderRole::Pump {
             PUMP_MIN_DUTY

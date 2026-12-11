@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag and workspace version
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $package = [regex]::Match($toml, '(?ms)^\[workspace\.package\][^\S\r\n]*\r?\n(.*?)(?=^\[|\z)')
+          $version = [regex]::Match($package.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (!$version -or $env:GITHUB_REF_NAME -cne "v$version") {
+              throw "Tag '$env:GITHUB_REF_NAME' does not match workspace version '$version'."
+          }
+          "MDFAN_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build the installer
+        shell: pwsh
+        run: ./tools/build-installer.ps1 -AppVersion $env:MDFAN_VERSION
+
+      - name: Write update and Hub manifests
+        shell: pwsh
+        run: |
+          $dist = 'installer/dist'
+          $version = $env:MDFAN_VERSION
+          $asset = "mdfan-setup-$version.exe"
+          $setup = "$dist/$asset"
+          ./tools/make-update-manifest.ps1 -Version $version -Setup $setup -Out "$dist/mdfan-update.txt"
+          ./tools/write-hub-txt.ps1 -App mdfan -Repo mdfan -Version $version `
+            -Notes "mdfan $version for Windows." -Kind setup -Exe mdfan.exe `
+            -Uninstall '{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}_is1' -Wait mdfan.exe `
+            -Files @{ Name = $asset; Path = $setup; Role = 'setup'; Scope = 'machine';
+                      Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' } -Out "$dist/hub.txt"
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = $env:MDFAN_VERSION
+          $releases = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases"
+          $headers = @{
+              Authorization = "Bearer $env:GITHUB_TOKEN"
+              Accept = 'application/vnd.github+json'
+              'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $body = @{
+              tag_name = $env:GITHUB_REF_NAME
+              name = $env:GITHUB_REF_NAME
+              body = "mdfan $version for Windows."
+              draft = $true
+              prerelease = $version.Contains('-')
+          } | ConvertTo-Json
+          $release = Invoke-RestMethod -Method Post -Uri $releases -Headers $headers -ContentType 'application/json' -Body $body
+          $upload = $release.upload_url -replace '\{.*$', ''
+          foreach ($asset in @("mdfan-setup-$version.exe", 'mdfan-update.txt', 'hub.txt')) {
+              $uri = "${upload}?name=$([uri]::EscapeDataString($asset))"
+              Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/octet-stream' -InFile "installer/dist/$asset" | Out-Null
+          }
+          Invoke-RestMethod -Method Patch -Uri "$releases/$($release.id)" -Headers $headers -ContentType 'application/json' -Body '{"draft":false}' | Out-Null

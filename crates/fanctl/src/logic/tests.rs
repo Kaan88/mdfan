@@ -795,7 +795,7 @@ fn a_sensor_note_says_what_the_sensor_is_for() {
     assert_eq!(sensor_note(&config, 9), None);
     let note = sensor_note(&config, 0).unwrap();
     assert!(
-        note.starts_with("CPU Avg drives the CPU and Pump profiles, which runs CPU fan and Pump."),
+        note.starts_with("CPU Avg drives the CPU and Pump profiles, which run CPU fan and Pump."),
         "{note}"
     );
     assert!(note.contains("A time average trails its input"), "{note}");
@@ -1671,9 +1671,10 @@ fn the_board_has_eight_headers_and_the_pages_their_names() {
     assert!(TEST_BOARD.headers.get(8).is_none());
     assert_eq!(spare_name(3), "Channel 3");
     let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
-    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans"]);
+    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans", "Settings"]);
     assert_eq!(Page::Fans.index(), 3);
     assert!(!Page::Overview.edits());
+    assert!(!Page::Settings.edits());
     assert!(Page::Curves.edits() && Page::Sensors.edits() && Page::Fans.edits());
     assert!(TEST_BOARD.name.contains("Z790"));
 }

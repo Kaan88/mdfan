@@ -4,8 +4,8 @@
 //! window from an in-process fake engine, so it runs without the engine. `--seconds N` closes
 //! the window after N seconds (a smoke run). The process exits when the window closes.
 //!
-//! A Windows GUI program (no console): anything the user must hear comes up as a message box,
-//! not on stdout. One main window per kind: a second start raises the one that is open
+//! A Windows GUI program (no console). Startup errors use a message box. One main window
+//! per kind: a second start raises the one that is open
 //! (`single`) and exits; the demo has a mutex of its own and may run beside the real window.
 //!
 //! Nothing here touches hardware: the window reads the engine's status block and posts it three
@@ -15,9 +15,13 @@ mod app;
 mod demo;
 mod engine;
 mod logic;
+mod relaunch;
+#[cfg(test)]
 mod shots;
 mod shm;
 mod single;
+mod update;
+mod window_settings;
 mod wizard;
 
 use std::ptr;
@@ -100,6 +104,13 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--relaunch-unelevated")) {
+        if let Err(err) = relaunch::window() {
+            eprintln!("mdfan: could not reopen the window through Explorer. {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = parse_args();
     // One window per kind: claim the mutex before anything else. When another window of this
     // kind is open already, it was raised and this one exits. A failed mutex is no reason to
@@ -125,14 +136,14 @@ fn main() {
 
     let source: Box<dyn StatusSource> = if args.demo {
         match missing {
-            Some(which) => Box::new(demo::DemoStatus::losing(config.clone(), Some(which), 6)),
-            None => Box::new(demo::DemoStatus::new(config.clone())),
+            Some(which) => Box::new(demo::DemoStatus::losing(config.clone(), Some(which), 6).with_history()),
+            None => Box::new(demo::DemoStatus::new(config.clone()).with_history()),
         }
     } else {
         Box::new(ShmStatus::new(board))
     };
     let mut app = FanApp::new(config, false, loaded.error, source, args.seconds)
-        .with_place(mdshared_app::settings::default_settings_path("mdfan"));
+        .with_window_settings(window_settings::path(), args.demo);
     if let Some(store) = store {
         app = app.with_configurations(store.ok(), loaded.name);
     }

@@ -4,6 +4,8 @@
 pub mod config;
 pub mod configurations;
 pub mod control;
+pub mod fancontrol_import;
+pub mod history;
 pub mod status;
 
 pub mod board;

@@ -9,7 +9,7 @@ use mdshared_ui::gfx::{Face, Painter, Path, Rect};
 use mdshared_ui::glyph;
 use mdshared_ui::segments;
 
-use super::{FanApp, Layout, T, ui};
+use super::{FanApp, Layout, PROFILE_PICKER_SLOT, T, ui};
 use crate::logic;
 
 /// The page.
@@ -28,6 +28,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     if !label_refs.is_empty() && l.selector.w > 0.0 {
         segments::draw_selector(p, &pal, l.selector, &label_refs, Some(app.cur_profile), hover_seg);
     }
+    if l.profile_picker.w > 0.0 {
+        let look = app.dropdown_look(T::ProfilePicker, l.profile_picker, window_focused, false);
+        draw_dropdown(p, &pal, l.profile_picker, &app.dds[PROFILE_PICKER_SLOT], look);
+    }
     if let Some(name) = labels.get(app.cur_profile)
         && l.drives.w > 60.0
     {
@@ -40,9 +44,18 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         let mut x = l.drives.x;
         let cy = l.drives.cy();
         x += p.text(Face::Ui, 12.0, x, cy, &lead, pal.muted, l.drives.w) + 8.0;
-        for fan in &fans {
-            if x + ui::chip_w(p, fan) > l.right {
-                break;
+        let chips_w: f32 = fans.iter().map(|fan| ui::chip_w(p, fan) + 6.0).sum();
+        let compact = x + chips_w - 6.0 > l.drives.right();
+        for (i, fan) in fans.iter().enumerate() {
+            if compact {
+                let remaining = format!("+{}", fans.len() - i);
+                let width = ui::chip_w(p, &remaining);
+                if x + ui::chip_w(p, fan) + 6.0 + width > l.drives.right() {
+                    if x + width <= l.drives.right() {
+                        ui::chip(p, &pal, x, cy, &remaining, ui::Tone::Neutral);
+                    }
+                    break;
+                }
             }
             x += ui::chip(p, &pal, x, cy, fan, ui::Tone::Neutral) + 6.0;
         }

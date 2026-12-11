@@ -5,13 +5,15 @@
 
 #[cfg(test)]
 mod render {
-    use crate::app::{FanApp, T};
+    use crate::app::{FanApp, Layout, T};
     use crate::demo::DemoStatus;
     use crate::engine::Command;
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD;
     use fanctl_core::config::{Config, FunctionKind};
     use fanctl_core::configurations::{Configurations, Name};
+    use fanctl_core::fancontrol_import;
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
@@ -45,7 +47,11 @@ mod render {
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.5);
-        app.draw_all(&mut p, w, h, false, true);
+        if page == Page::Sensors && name.starts_with("sensors-mix") {
+            let layout = Layout::compute(&mut p, app, w, h);
+            app.hover_history_for_test(&layout, 0.77);
+        }
+        app.draw_all(&mut p, (w, h), false, true, |_, _| {});
         let path = dir.join(format!("{name}.png"));
         bmp.write_png(&path).unwrap();
         println!("{}", path.display());
@@ -121,6 +127,48 @@ mod render {
         render(&mut app, Page::Overview, &format!("configuration-switch-pending{tag}"), dark, dir, size);
     }
 
+    fn render_sensors(dark: bool, tag: &str, dir: &std::path::Path, size: (f32, f32)) {
+        let config = Config::example();
+        let demo = DemoStatus::new(config.clone()).with_history();
+        let mut app = FanApp::new(config, false, None, Box::new(demo), None)
+            .with_configurations(None, Name::default());
+        let now = logic::unix_now_ms();
+        for age in (0..60).rev() {
+            app.poll_for_test(now - age * 1000);
+        }
+        render(&mut app, Page::Sensors, &format!("sensors{tag}"), dark, dir, size);
+        app.select_sensor(2); // Case Temp (Mix)
+        app.show_history_rpm_for_test();
+        render(&mut app, Page::Sensors, &format!("sensors-mix{tag}"), dark, dir, size);
+    }
+
+    fn import_review() -> FanApp {
+        let json = br#"{"FanControl":{
+            "FanCurves":[
+                {"Name":"CPU curve","SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/22","NickName":"CPU Package"},
+                 "Points":["27,24","62,51","87,100"],
+                 "HysteresisConfig":{"HysteresisValueUp":2,"HysteresisValueDown":3,
+                  "ResponseTimeUp":3,"ResponseTimeDown":4,"IgnoreHysteresisAtLimits":true}},
+                {"Name":"Rear follows CPU","SelectedControl":{"Identifier":"/lpc/nct6687d/control/0"}},
+                {"Name":"Case mix","SelectedFanCurves":[{"Name":"CPU curve"},{"Name":"Rear follows CPU"}]}
+            ],
+            "Controls":[
+                {"NickName":"CPU fan","Enable":true,"Identifier":"/lpc/nct6687d/control/0",
+                 "SelectedFanCurve":{"Name":"CPU curve"},"MinimumPercent":26,"SelectedStart":41},
+                {"NickName":"Rear","Enable":true,"Identifier":"/lpc/nct6687d/control/2",
+                 "SelectedFanCurve":{"Name":"Rear follows CPU"},"MinimumPercent":33},
+                {"NickName":"Front","Enable":false,"Identifier":"/lpc/nct6687d/control/3"}
+            ]
+        }}"#;
+        let import = fancontrol_import::from_json(json, Some(DEMO_BOARD)).unwrap();
+        let config = import.config.clone();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None)
+            .with_configurations(None, Name::default());
+        app.go_to_page(Page::Settings);
+        app.show_import(Ok(import));
+        app
+    }
+
     #[test]
     #[ignore = "writes every screen's PNGs for visual review"]
     fn shots() {
@@ -181,13 +229,12 @@ mod render {
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
+                render(&mut import_review(), Page::Settings, &format!("import-summary{tag}"), dark, &dir, size);
 
-                // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
-                render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);
-                curves.select_sensor(2); // Case Temp (Mix)
-                render(&mut curves, Page::Sensors, &format!("sensors-mix{tag}"), dark, &dir, size);
+                // 6. Sensors (history with duty and RPM, each with a different editor).
+                render_sensors(dark, &tag, &dir, size);
 
-                // 7. Fans (with an active Identify countdown on Back).
+                // 7. Fans (with an active Identify countdown on Rear).
                 let now = logic::unix_now_ms();
                 let mut fans = fresh_app();
                 let mut demo_f = DemoStatus::new(Config::example());
@@ -207,6 +254,7 @@ mod render {
                 render(&mut fans, Page::Fans, &format!("fans-stalled{tag}"), dark, &dir, size);
                 setup_shots(&tag, dark, &dir, size);
                 configuration_shots(&store, &tag, dark, &dir, size);
+                render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);
             }
         }
     }

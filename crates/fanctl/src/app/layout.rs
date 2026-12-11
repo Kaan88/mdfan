@@ -23,7 +23,7 @@ use super::{FanApp, T};
 use crate::logic::{self, Page};
 
 /// A row of the sensor list: a name over its kind.
-pub const SENSOR_ROW_H: f32 = 46.0;
+pub const SENSOR_ROW_H: f32 = 38.0;
 /// The width of a response sentence's number fields.
 const SENTENCE_FIELD_W: f32 = 58.0;
 /// The label column of the sensor editor.
@@ -73,6 +73,7 @@ pub struct Layout {
     // Curves
     pub selector: Rect,
     pub segs: Vec<Rect>,
+    pub profile_picker: Rect,
     pub drives: Rect,
     pub stacked: bool,
     pub plot_card: Rect,
@@ -96,6 +97,13 @@ pub struct Layout {
     pub kind_dd: Rect,
     pub resp_note: Rect,
     // Sensors
+    pub history_card: Rect,
+    pub history_plot: Rect,
+    pub history_series: Rect,
+    pub history_metric: Rect,
+    pub history_range: Rect,
+    pub history_legend: Rect,
+    pub history_legend_columns: usize,
     pub list: Rect,
     pub list_rows: Rect,
     pub list_view: f32,
@@ -105,7 +113,9 @@ pub struct Layout {
     pub remove_sensor: Rect,
     pub editor: Rect,
     pub se_head: Rect,
-    pub se_live: Rect,
+    pub s_body: Rect,
+    pub s_scroll_max: f32,
+    pub s_scrollbar: Option<(Rect, Rect)>,
     pub s_name: Rect,
     pub s_kind: Rect,
     pub s_source: Rect,
@@ -114,7 +124,6 @@ pub struct Layout {
     pub s_window_hint: Rect,
     pub s_chips: Vec<Rect>,
     pub s_add_source: Rect,
-    pub s_sources_bottom: f32,
     pub s_note: Rect,
     // Fans
     pub f_card: Rect,
@@ -128,6 +137,7 @@ pub struct Layout {
     pub c_pump_chip: [Option<Rect>; CHANNEL_COUNT],
     pub f_visible: std::ops::Range<usize>,
     pub f_note: Rect,
+    pub(super) window_settings: super::settings::Areas,
     // The footer
     pub footer: Rect,
     pub footer_text: Rect,
@@ -156,6 +166,7 @@ impl Layout {
                 Page::Sensors => l.sensors(p, app),
                 Page::Fans if app.wizard.is_some() => l.setup = super::setup::SetupLayout::new(&l, app),
                 Page::Fans => l.fans(p, app),
+                Page::Settings => l.window_settings = super::settings::Areas::new(p, &l, &app.settings),
             }
             if app.page.edits() && app.wizard.is_none() {
                 l.footer_of(p, app);
@@ -166,6 +177,7 @@ impl Layout {
 
     fn blank(w: f32, h: f32) -> Layout {
         Layout {
+            window_settings: super::settings::Areas::default(),
             w,
             content: Rect::default(),
             rail: Rect::default(),
@@ -196,6 +208,7 @@ impl Layout {
             grid: logic::fan_grid(Rect::default(), 0),
             selector: Rect::default(),
             segs: Vec::new(),
+            profile_picker: Rect::default(),
             drives: Rect::default(),
             stacked: false,
             plot_card: Rect::default(),
@@ -215,6 +228,13 @@ impl Layout {
             limit_check: Rect::default(),
             kind_dd: Rect::default(),
             resp_note: Rect::default(),
+            history_card: Rect::default(),
+            history_plot: Rect::default(),
+            history_series: Rect::default(),
+            history_metric: Rect::default(),
+            history_range: Rect::default(),
+            history_legend: Rect::default(),
+            history_legend_columns: 1,
             list: Rect::default(),
             list_rows: Rect::default(),
             list_view: 0.0,
@@ -224,7 +244,9 @@ impl Layout {
             remove_sensor: Rect::default(),
             editor: Rect::default(),
             se_head: Rect::default(),
-            se_live: Rect::default(),
+            s_body: Rect::default(),
+            s_scroll_max: 0.0,
+            s_scrollbar: None,
             s_name: Rect::default(),
             s_kind: Rect::default(),
             s_source: Rect::default(),
@@ -233,7 +255,6 @@ impl Layout {
             s_window_hint: Rect::default(),
             s_chips: Vec::new(),
             s_add_source: Rect::default(),
-            s_sources_bottom: 0.0,
             s_note: Rect::default(),
             f_card: Rect::default(),
             f_cols: logic::fans_cols(0.0, 0.0),
@@ -343,13 +364,17 @@ impl Layout {
         let sel_y = self.content.y + 50.0;
         let labels: Vec<&str> = app.edit.profiles.iter().map(|profile| profile.name.as_str()).collect();
         if !labels.is_empty() {
-            // The picker keeps most of the row; the rest says what the profile drives.
-            let bar_w = segments::bar_width(p, &labels).min((width * 0.6).max(120.0));
-            self.selector = Rect::new(left, sel_y, bar_w, 30.0);
-            self.segs = segments::selector_rects(p, self.selector, &labels);
+            let available = width * 0.6;
+            let bar_w = segments::bar_width(p, &labels);
+            if bar_w <= available {
+                self.selector = Rect::new(left, sel_y, bar_w, 30.0);
+                self.segs = segments::selector_rects(p, self.selector, &labels);
+            } else {
+                self.profile_picker = Rect::new(left, sel_y, available.min(236.0), 30.0);
+            }
+            let drives_x = self.selector.right().max(self.profile_picker.right()) + 16.0;
+            self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
         }
-        let drives_x = if self.selector.w > 0.0 { self.selector.right() + 18.0 } else { left };
-        self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
 
         let stacked = width < STACK_BELOW;
         self.stacked = stacked;
@@ -454,7 +479,19 @@ impl Layout {
     fn sensors(&mut self, p: &mut Painter, app: &FanApp) {
         let (left, right, width) = (self.left, self.right, self.width);
         self.bottom = self.footer_top;
-        let y = self.content.y + 52.0;
+        let top = self.content.y + 52.0;
+        let history_h = ((self.footer_top - 12.0 - top) * 0.39).clamp(168.0, 248.0);
+        self.history_card = Rect::new(left, top, width, history_h);
+        let controls_y = top + 10.0;
+        self.history_range = Rect::new(right - 130.0, controls_y, 118.0, DROPDOWN_H);
+        self.history_metric = Rect::new(self.history_range.x - 108.0, controls_y, 100.0, DROPDOWN_H);
+        self.history_series = Rect::new(self.history_metric.x - 108.0, controls_y, 100.0, DROPDOWN_H);
+        self.history_plot = Rect::new(left + 49.0, top + 58.0, width - 103.0, history_h - 108.0);
+        self.history_legend_columns = ((width - 102.0) / 154.0).floor().max(1.0) as usize;
+        if app.history.series_count() > self.history_legend_columns {
+            self.history_legend = Rect::new(right - 86.0, self.history_card.bottom() - 30.0, 74.0, 26.0);
+        }
+        let y = self.history_card.bottom() + 12.0;
         let card_h = (self.footer_top - 12.0 - y).max(0.0);
         let list_w = 288.0_f32.min(width * 0.36);
         self.list = Rect::new(left, y, list_w, card_h);
@@ -465,7 +502,7 @@ impl Layout {
         // to add one more. "Remove" sits at the right of the caption row.
         let inner = self.list.inset(10.0);
         let rows_top = inner.y + 26.0;
-        self.list_view = (self.list.bottom() - 44.0 - rows_top).max(0.0);
+        self.list_view = (self.list.bottom() - 58.0 - rows_top).max(0.0);
         self.list_rows = Rect::new(inner.x, rows_top, inner.w, self.list_view);
         let mut rows = mdshared_ui::rows::Rows::new(SENSOR_ROW_H, self.list_view, app.edit.sensors.len());
         rows.scroll = rows.clamp_scroll(app.list_scroll);
@@ -477,14 +514,14 @@ impl Layout {
         self.remove_sensor = Rect::new(inner.right() - remove_w, inner.y - 2.0, remove_w, 28.0);
 
         // The editor of the selected sensor: its name and live value over its fields.
-        let inner = self.editor.inset(18.0);
-        let compact = card_h < 500.0;
-        self.se_head = Rect::new(inner.x, inner.y, inner.w, 34.0);
-        let mut y = inner.y + if compact { 54.0 } else { 62.0 };
+        let inner = self.editor.inset(14.0);
+        self.se_head = Rect::new(inner.x, inner.y, inner.w, 31.0);
+        self.s_body = Rect::new(inner.x - 2.0, inner.y + 32.0, inner.w + 4.0, inner.h - 26.0);
+        let mut y = self.s_body.y + 4.0;
         let field_x = inner.x + LABEL_W.min(inner.w * 0.3);
         let field_w = (inner.right() - field_x).min(260.0);
-        let name_step = if compact { 40.0 } else { 44.0 };
-        let dd_step = if compact { 50.0 } else { 58.0 };
+        let name_step = 34.0;
+        let dd_step = DROPDOWN_H + 5.0;
         self.s_name = Rect::new(field_x, y, field_w, 30.0);
         y += name_step;
         self.s_kind = Rect::new(field_x, y, field_w, DROPDOWN_H);
@@ -492,8 +529,7 @@ impl Layout {
         if app.sensor_is_mix() {
             self.s_mixfn = Rect::new(field_x, y, field_w, DROPDOWN_H);
             y += dd_step;
-            // Wrap chips and "Add source…" cleanly onto a second row when narrow, so nothing
-            // ever overlaps.
+            // Keep Add beneath the label and let the chips wrap independently.
             let mut x = field_x;
             let mut row_y = y;
             let max_row_w = (inner.right() - field_x).max(60.0);
@@ -507,14 +543,8 @@ impl Layout {
                 self.s_chips.push(Rect::new(x, row_y, chip_w, CHIP_H));
                 x += chip_w + 8.0;
             }
-            let add_w = 136.0_f32.min(max_row_w);
-            if x > field_x && x + add_w > inner.right() {
-                x = field_x;
-                row_y += CHIP_H + 8.0;
-            }
-            self.s_add_source = Rect::new(x, row_y + (CHIP_H - DROPDOWN_H) / 2.0, add_w, DROPDOWN_H);
-            self.s_sources_bottom = row_y + CHIP_H;
-            y = self.s_sources_bottom + if compact { 24.0 } else { 30.0 };
+            self.s_add_source = Rect::new(inner.x, y + 24.0, field_x - inner.x - 8.0, DROPDOWN_H);
+            y = (row_y + CHIP_H).max(self.s_add_source.bottom()) + 6.0;
         } else {
             self.s_source = Rect::new(field_x, y, field_w, DROPDOWN_H);
             y += dd_step;
@@ -527,15 +557,28 @@ impl Layout {
             if hint_x + hint_w <= inner.right() - 4.0 {
                 self.s_window_hint = Rect::new(hint_x, y + 4.0, hint_w, 22.0);
             }
-            y += if compact { 44.0 } else { 56.0 };
+            y += 38.0;
         }
-        // What the sensor is for, then its recent history in the space that is left.
+        // What the sensor is for.
         let note = app.sensor_note();
         let note_h = p.paragraph_height_wrapped(Face::Ui, 11.5, inner.w, &note, Wrap::Words);
         self.s_note = Rect::new(inner.x, y, inner.w, note_h);
-        y += note_h + if compact { 12.0 } else { 16.0 };
-        if y + 42.0 < inner.bottom() {
-            self.se_live = Rect::new(inner.x, y + 18.0, inner.w, (inner.bottom() - y - 20.0).max(0.0));
+
+        // Keep the title pinned and let long source lists scroll within the card.
+        let total = self.s_note.bottom() - self.s_body.y;
+        self.s_scroll_max = (total - self.s_body.h).max(0.0);
+        let offset = app.sensor_scroll.min(self.s_scroll_max);
+        if self.s_scroll_max > 0.0 {
+            let mut rows = mdshared_ui::rows::Rows::new(1.0, self.s_body.h, total.ceil() as usize);
+            rows.scroll = offset;
+            let track_area = Rect::new(self.s_body.x, self.s_body.y, self.s_body.w + 10.0, self.s_body.h);
+            self.s_scrollbar = rows.thumb(track_area);
+        }
+        for rect in [
+            &mut self.s_name, &mut self.s_kind, &mut self.s_source, &mut self.s_mixfn, &mut self.s_window,
+            &mut self.s_window_hint, &mut self.s_add_source, &mut self.s_note,
+        ].into_iter().chain(&mut self.s_chips) {
+            rect.y -= offset;
         }
     }
 
@@ -612,7 +655,7 @@ impl Layout {
     /// a target that is hit-tested elsewhere (the caption buttons, the rail, a chip's button).
     pub fn rect_of(&self, t: T) -> Option<Rect> {
         Some(match t {
-            T::Caption(_) | T::Rail => return None,
+            T::Caption(_) | T::Rail | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
             T::ChipSource(i) => self.s_chips.get(i).copied().unwrap_or_default(),
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),
@@ -627,6 +670,7 @@ impl Layout {
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
+            T::ProfilePicker => self.profile_picker,
             T::Graph => self.plot,
             T::PointTemp => self.point_temp,
             T::PointDuty => self.point_duty,
@@ -643,6 +687,10 @@ impl Layout {
             T::SkipDown => self.resp_fields[7],
             T::LimitCheck => self.limit_check,
             T::SensorRow(i) => self.sensor_rows.get(i).copied().unwrap_or_default(),
+            T::HistorySeries => self.history_series,
+            T::HistoryMetric => self.history_metric,
+            T::HistoryRange => self.history_range,
+            T::HistoryLegend => self.history_legend,
             T::AddSensor => self.add_sensor,
             T::RemoveSensor => self.remove_sensor,
             T::SensorName => self.s_name,
@@ -656,6 +704,8 @@ impl Layout {
             T::ChanMin(i) => self.c_min[usize::from(i)],
             T::NoTach(i) => self.c_tach[usize::from(i)],
             T::Identify(i) => self.c_identify[usize::from(i)].unwrap_or_default(),
+            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => return self.window_settings.rect(t),
             T::Apply => self.apply,
             T::Revert => self.revert,
         })

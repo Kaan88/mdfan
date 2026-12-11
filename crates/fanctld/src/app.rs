@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::board::RealBoard;
 use crate::config_file::ConfigFile;
 use crate::daemon::{Daemon, IDENTIFY_POLL_MS, Mode, Request};
-use crate::shm::Section;
+use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
 
@@ -40,6 +40,7 @@ const CONFIG_POLL_MS: u32 = 500;
 thread_local! {
     static DAEMON: RefCell<Option<Daemon<RealBoard>>> = const { RefCell::new(None) };
     static SECTION: RefCell<Option<Section>> = const { RefCell::new(None) };
+    static HISTORY: RefCell<Option<HistorySection>> = const { RefCell::new(None) };
     static CONFIG_FILE: RefCell<Option<ConfigFile>> = const { RefCell::new(None) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
@@ -305,7 +306,9 @@ fn on_tick(hwnd: HWND) {
     DAEMON.with_borrow_mut(|daemon| {
         let Some(daemon) = daemon.as_mut() else { return };
         apply_requests(daemon, now);
-        published = Some(*daemon.tick(now, unix_ms()));
+        published = HISTORY.with_borrow(|section| {
+            Some(*daemon.tick(now, unix_ms(), section.as_ref().map(HistorySection::block)))
+        });
         alerts = Some(daemon.take_stall_alerts());
         text = Some(daemon.tray_text());
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
@@ -446,6 +449,10 @@ fn start(hwnd: HWND) {
             FAILED.with_borrow_mut(|slot| *slot = Some(block));
         }
         Ok(board) => {
+            match HistorySection::create() {
+                Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
+                Err(error) => log::write(&error),
+            }
             let daemon = Daemon::new(board, &identity, config, mtime, error, Instant::now(), log::write);
             DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
         }

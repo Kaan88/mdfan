@@ -10,7 +10,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 
 use super::{FanApp, Layout, Page, T, icon, ui};
 
-pub(super) const RAIL_ID: u32 = 4;
+pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
 pub(super) const BUTTONS: [T; 7] = [
     T::ConfigSwitch,
     T::ConfigNew,
@@ -351,6 +351,29 @@ impl FanApp {
         store.save(&manager.current, &self.edit, self.load_error.is_some())
     }
 
+    pub(super) fn editing_configuration(&self) -> Option<&Name> {
+        self.configurations.as_ref().map(|manager| &manager.current)
+    }
+
+    /// Refresh the editor's destination before turning an import review into pending edits.
+    pub(super) fn prepare_import_configuration(&mut self) -> Result<(), String> {
+        self.poll_configurations();
+        if let Some(manager) = &self.configurations {
+            let store = manager.store.as_ref().ok_or("Could not open the configuration folder.")?;
+            let active = store.active().map_err(|error| format!("Could not read the active configuration. {error}"))?;
+            if active != manager.current {
+                if let Some(error) = &manager.selector_error {
+                    return Err(format!("Could not load the active configuration. {error}"));
+                }
+                return Err(format!(
+                    "The active configuration changed to {active}. Apply or discard the edits to {} before importing.",
+                    manager.current
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The tray and external edits can change the selector while the window is open.
     /// Keep pending edits attached to their original file until the user resolves them.
     pub(super) fn poll_configurations(&mut self) -> bool {
@@ -581,6 +604,36 @@ mod tests {
         f.app.configuration_action(T::ConfigSwitch);
         f.app.configuration_action(T::ConfigDiscard);
         assert_eq!(f.app.edit, Config::example());
+        assert_eq!(f.store.load(&Name::default(), None).unwrap(), Config::generic());
+    }
+
+    #[test]
+    fn an_import_stages_for_the_active_configuration_and_apply_writes_only_that_file() {
+        let mut f = Fixture::new("import");
+        f.app.go_to_page(Page::Settings);
+        f.store.select(&f.night, None).unwrap();
+        let board = f.app.description();
+        let imported = || fanctl_core::fancontrol_import::from_json(
+            br#"{"FanControl":{"FanCurves":[{"Name":"Flat","Percent":42}],"Controls":[]}}"#,
+            board,
+        );
+        let pending = f.app.edit.clone();
+        f.app.show_import(imported());
+        f.app.finish_import(true);
+        assert_eq!(f.app.page, Page::Settings);
+        assert_eq!(f.app.edit, pending);
+        f.app.finish_import(false);
+        f.app.do_revert();
+
+        f.app.show_import(imported());
+        f.app.finish_import(true);
+        assert_eq!(f.app.editing_configuration(), Some(&f.night));
+        assert_eq!(f.app.page, Page::Curves);
+        assert!(!f.app.pending.is_empty());
+        assert_eq!(f.store.load(&f.night, None).unwrap(), Config::example());
+        f.app.do_apply();
+        assert!(f.app.pending.is_empty());
+        assert_eq!(f.store.load(&f.night, None).unwrap().profiles[0].name, "Flat");
         assert_eq!(f.store.load(&Name::default(), None).unwrap(), Config::generic());
     }
 }

@@ -12,12 +12,24 @@ path = "src/main.rs"
 [dependencies]
 fanctl-core = { path = "../fanctl-core" }
 mdshared-app = { workspace = true }
+mdshared-fetch = { workspace = true }
 mdshared-text = { workspace = true }
 mdshared-ui = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.9"
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
 windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

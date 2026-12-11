@@ -40,6 +40,7 @@ Run the last command when the window's headless screenshots are affected.
 | Path | Responsibility |
 |---|---|
 | `crates/fanctl-core` | Board table and Windows firmware identity in `board.rs`, TOML config, status block and control messages |
+| `crates/fanctl-core/src/fancontrol_import.rs` | Pure converter from Fan Control JSON to a board-validated mdfan config and import notes |
 | `crates/fanctl-hw` | PawnIO and ISA mutex, `Chip` discovery and driver modules, CPUID-selected CPU temperature readers, NVML GPU temperature |
 | `crates/fanctl-engine` | Hardware-free curve, sensor, hysteresis and failsafe logic |
 | `crates/fanctld` | Engine process and tray, the `Board` interface, startup validation, restore policy and fake-board tests |

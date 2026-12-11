@@ -5,6 +5,7 @@
 //! the elevated token's default DACL would keep the window out. The name is in the `Local\`
 //! namespace, so only processes of this logon session see it at all.
 
+use fanctl_core::history::{self, HistoryBlock};
 use fanctl_core::status::{PREVIOUS_SHM_NAME, SHM_NAME, StatusBlock, VERSION, publish};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -40,6 +41,12 @@ impl Section {
     }
 
     pub fn create() -> Result<Self, String> {
+        let section = Self::create_named(SHM_NAME, size_of::<StatusBlock>())?;
+        section.publish(&StatusBlock { pid: std::process::id(), ..StatusBlock::default() });
+        Ok(section)
+    }
+
+    fn create_named(name: &str, size: usize) -> Result<Self, String> {
         let sddl = wide(SDDL);
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated; the descriptor is freed with LocalFree below.
@@ -47,24 +54,25 @@ impl Section {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut())
         };
         if ok == 0 {
-            return Err(format!("the status block's security descriptor failed: {}", std::io::Error::last_os_error()));
+            return Err(format!("{name}: the security descriptor failed: {}", std::io::Error::last_os_error()));
         }
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let name = wide(SHM_NAME);
-        let size = size_of::<StatusBlock>() as u32;
+        let wide_name = wide(name);
         // SAFETY: a pagefile-backed section of `size` bytes; the name and attributes outlive the call.
-        let map = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, size, name.as_ptr()) };
+        let map = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, size as u32, wide_name.as_ptr())
+        };
         let create_error = std::io::Error::last_os_error();
         // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
         unsafe { LocalFree(descriptor) };
         if map.is_null() {
-            return Err(format!("the status block could not be created: {create_error}"));
+            return Err(format!("{name} could not be created: {create_error}"));
         }
-        if create_error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+        if name == SHM_NAME && create_error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
             // An older writer or a window holding a stale view can leave a section behind.
             // Reuse it only if its layout is ours and it has the full expected size.
             let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, 2 * size_of::<u32>()) };
@@ -84,22 +92,34 @@ impl Section {
             }
         }
         // SAFETY: `map` is the section just created; the view is unmapped in Drop.
-        let view = unsafe { MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, size as usize) };
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, size) };
         if view.Value.is_null() {
             let error = std::io::Error::last_os_error();
             // SAFETY: the handle is ours.
             unsafe { CloseHandle(map) };
-            return Err(format!("the status block could not be mapped: {error}"));
+            return Err(format!("{name} could not be mapped: {error}"));
         }
-        let section = Section { map, view };
-        section.publish(&StatusBlock { pid: std::process::id(), ..StatusBlock::default() });
-        Ok(section)
+        Ok(Self { map, view })
     }
 
     pub fn publish(&self, block: &StatusBlock) {
         // SAFETY: the view is a writable mapping of at least size_of::<StatusBlock>() bytes,
         // page-aligned, and only this process writes it.
         unsafe { publish(self.view.Value.cast::<StatusBlock>(), block) };
+    }
+}
+
+pub struct HistorySection(Section);
+
+impl HistorySection {
+    pub fn create() -> Result<Self, String> {
+        Section::create_named(history::SHM_NAME, size_of::<HistoryBlock>()).map(Self)
+    }
+
+    pub fn block(&self) -> &HistoryBlock {
+        // SAFETY: create mapped the entire block at a page boundary. All fields are atomic
+        // and valid in the pagefile's zero-initialized memory. The section outlives the borrow.
+        unsafe { &*self.0.view.Value.cast::<HistoryBlock>() }
     }
 }
 

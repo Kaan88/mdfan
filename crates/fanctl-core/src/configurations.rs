@@ -76,6 +76,10 @@ impl Configurations {
         Self { root }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn path(&self, name: &Name) -> PathBuf {
         self.root.join("configs").join(format!("{name}.toml"))
     }

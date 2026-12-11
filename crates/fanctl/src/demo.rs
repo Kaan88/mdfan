@@ -11,13 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
 use fanctl_core::config::{CHANNEL_COUNT, Config, MixFunction, SensorKind};
 use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::history::{History, HistoryBlock, Names, Sample, SECONDS, SENSORS, RAW_SENSORS};
 use fanctl_core::status::{
     ChannelStatus, EngineState, SensorValue, StatusBlock, MAGIC, MAX_SENSORS, NAME_LEN, TEXT_LEN,
     VERSION, write_padded,
 };
 
 use crate::engine::Command;
-use crate::logic::{BuiltIn, duty_at, has_speed_signal};
+use crate::logic::{self, BuiltIn, duty_at};
 use crate::shm::StatusSource;
 
 /// What a lost reading counts as, as in the engine.
@@ -50,6 +51,9 @@ pub struct DemoStatus {
     identify: [u8; CHANNEL_COUNT],
     /// A hardware reading that is missing from tick `at` on, to show a sensor that is lost.
     lost: Option<(BuiltIn, u64)>,
+    /// The stable demo recording, including the hour before the window opened.
+    history: Option<Box<HistoryBlock>>,
+    phase: u64,
 }
 
 impl DemoStatus {
@@ -79,7 +83,45 @@ impl DemoStatus {
             mode: Mode::Controlling,
             identify: [0; CHANNEL_COUNT],
             lost: reading.map(|reading| (reading, at)),
+            history: None,
+            phase: 0,
         }
+    }
+
+    pub fn with_history(mut self) -> Self {
+        let history = HistoryBlock::boxed();
+        let names = Names::from_config(&self.config, DEMO_BOARD.headers.iter().map(|header| header.name));
+        history.reset(4242, &names);
+        let lost = self.lost.take();
+        for second in 1..=SECONDS as u32 {
+            let (block, sensors) = self.block();
+            let mut sample = self.history_sample(&block, &sensors);
+            if ((SECONDS as u32 - 156)..(SECONDS as u32 - 137)).contains(&second) {
+                sample.set_sensor(1, None);
+            }
+            history.push(second, sample, None, false);
+        }
+        self.lost = lost;
+        self.phase = self.tick;
+        self.tick = 0;
+        self.history = Some(history);
+        self
+    }
+
+    fn history_sample(&self, block: &StatusBlock, sensors: &[(String, f32)]) -> Sample {
+        let mut sample = Sample::MISSING;
+        sample.set_sensor(0, Some(block.cpu_package));
+        sample.set_sensor(1, Some(block.gpu_core));
+        for (index, (_, value)) in (RAW_SENSORS..SENSORS).zip(sensors) {
+            sample.set_sensor(index, Some(*value));
+        }
+        for (index, (header, fan)) in DEMO_BOARD.headers.iter().zip(&block.channels).enumerate() {
+            let duty = f32::from(fan.pwm_raw) * (100.0 / 255.0);
+            let rpm = (header.has_speed_signal(logic::channel_of(&self.config, index)) && fan.controlled != 0)
+                .then_some(f32::from(fan.rpm));
+            sample.set_fan(index, Some(duty), rpm);
+        }
+        sample
     }
 
     /// The wall clock of this tick.
@@ -91,12 +133,12 @@ impl DemoStatus {
 
     /// A different small noise per channel, so the rows do not move in lockstep.
     fn wobble(&self, salt: u64) -> f32 {
-        ((self.tick.wrapping_mul(2_654_435_761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
+        (((self.tick + self.phase).wrapping_mul(2_654_435_761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
     }
 
     /// This tick's hardware readings: `None` for one that is lost.
     fn reading(&self, reading: BuiltIn) -> Option<f32> {
-        let t = self.tick as f32;
+        let t = (self.tick + self.phase) as f32;
         let lost = self.lost.is_some_and(|(which, at)| which == reading && self.tick >= at);
         if lost {
             return None;
@@ -183,7 +225,7 @@ impl DemoStatus {
         values
     }
 
-    fn block(&mut self) -> StatusBlock {
+    fn block(&mut self) -> (StatusBlock, Vec<(String, f32)>) {
         self.tick += 1;
         let cpu = self.reading(BuiltIn::Cpu);
         let gpu = self.reading(BuiltIn::Gpu);
@@ -267,7 +309,7 @@ impl DemoStatus {
                 from + (target - from).clamp(-step, step)
             };
             self.applied[index] = duty;
-            let tach = has_speed_signal(header, Some(channel));
+            let tach = header.has_speed_signal(Some(channel));
             // Paused, the BIOS drives the header at some speed of its own.
             let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
             let (duty, manual, rpm) = if controlling {
@@ -287,7 +329,7 @@ impl DemoStatus {
                 applied_duty: duty.unwrap_or(f32::NAN),
             };
         }
-        block
+        (block, sensors)
     }
 }
 
@@ -297,7 +339,22 @@ impl StatusSource for DemoStatus {
     }
 
     fn poll(&mut self) -> Option<StatusBlock> {
-        Some(self.block())
+        let (block, sensors) = self.block();
+        if let Some(history) = &self.history {
+            history.push((self.tick + self.phase) as u32, self.history_sample(&block, &sensors), None, false);
+        }
+        Some(block)
+    }
+
+    fn poll_history(&mut self, pid: Option<u32>, copy: &mut History) -> bool {
+        match (pid, &self.history) {
+            (Some(pid), Some(history)) => history.read(pid, copy),
+            _ => {
+                let changed = copy.names().is_some();
+                copy.clear();
+                changed
+            }
+        }
     }
 
     /// Identify needs a valid header and an engine that is controlling.
@@ -340,6 +397,22 @@ mod tests {
             block = demo.poll().unwrap();
         }
         block
+    }
+
+    #[test]
+    fn demo_history_has_a_full_hour_and_advances_with_live_values() {
+        let mut demo = DemoStatus::new(Config::example()).with_history();
+        let mut copy = History::default();
+        assert!(demo.poll_history(Some(4242), &mut copy));
+        assert_eq!(copy.len(), SECONDS);
+        assert!(copy.value(1, 145, false).is_nan());
+        assert_eq!(copy.names().unwrap().get(RAW_SENSORS + 2), "Case Temp");
+        assert_eq!(copy.names().unwrap().get(SENSORS), "CPU fan");
+        assert!(copy.value(SENSORS + 3, 0, true).is_nan()); // Front has no tach.
+        let status = demo.poll().unwrap();
+        assert!(demo.poll_history(Some(status.pid), &mut copy));
+        assert_eq!(copy.value(0, 0, false), status.cpu_package);
+        assert_eq!(copy.value(SENSORS, 0, true), f32::from(status.channels[0].rpm));
     }
 
     /// Every tick changes the block (the demo animates), the block stays valid for the reader,

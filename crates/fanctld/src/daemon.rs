@@ -105,10 +105,8 @@ pub trait Board {
     fn gpu_temp(&mut self, now: Instant) -> Option<f32>;
     /// Every header's RPM, PWM and control mode; `None` when the bus was busy.
     fn snapshot(&mut self) -> Option<Snapshot>;
-    /// Save one header's BIOS default before the first write.
-    fn take(&mut self, channel: usize) -> Result<Self::Saved, String>;
-    /// Put one header in manual mode at `raw` (0..=255).
-    fn write(&mut self, channel: usize, raw: u8) -> Result<(), String>;
+    /// Under one bus lock, save into an empty restore slot, then issue the manual command.
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>) -> Result<(), String>;
     /// Hand one header back to BIOS auto, using its saved state.
     fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
     /// Whether Fan Control is running.
@@ -482,6 +480,9 @@ impl<B: Board> Daemon<B> {
                 if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
                     (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
                 }
+                if manual == Some(false) {
+                    self.saved[channel] = None;
+                }
                 match self.write(channel, raw) {
                     Ok(()) => {
                         self.stalls[channel].taken_at.get_or_insert(now);
@@ -531,17 +532,20 @@ impl<B: Board> Daemon<B> {
     }
 
     fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
-        if self.saved[channel].is_none() {
-            let saved = self.board.take(channel)?;
-            self.saved[channel] = Some(saved);
-        }
-        match self.board.write(channel, raw) {
+        match self.board.write(channel, raw, &mut self.saved[channel]) {
             Ok(()) => {
                 self.last_raw[channel] = Some(raw);
                 Ok(())
             }
             Err(error) => {
-                self.last_raw[channel] = None; // retried next tick
+                self.last_raw[channel] = None;
+                if let Some(saved) = self.saved[channel].as_ref() {
+                    if let Err(rollback) = self.board.restore(channel, saved) {
+                        return Err(format!("{error}; rollback failed: {rollback}"));
+                    }
+                    self.saved[channel] = None;
+                    self.stalls[channel] = StallWatch::default();
+                }
                 Err(error)
             }
         }
@@ -551,10 +555,10 @@ impl<B: Board> Daemon<B> {
     /// [`RELEASE_RETRY`] while not controlling, at the next write's release, and at exit).
     fn release(&mut self, channel: usize, now: Instant) -> bool {
         let Some(saved) = self.saved[channel].as_ref() else { return true };
+        self.last_raw[channel] = None;
         match self.board.restore(channel, saved) {
             Ok(()) => {
                 self.saved[channel] = None;
-                self.last_raw[channel] = None;
                 self.stalls[channel] = StallWatch::default();
                 self.recovered(channel);
                 true
@@ -756,15 +760,15 @@ mod tests {
                 error: None,
             })
         }
-        fn take(&mut self, channel: usize) -> Result<u8, String> {
-            self.ops.push(Op::Take(channel));
-            Ok(128 + channel as u8)
-        }
-        fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
-            if self.fail_writes {
-                return Err("bus busy".into());
+        fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>) -> Result<(), String> {
+            if saved.is_none() {
+                self.ops.push(Op::Take(channel));
+                *saved = Some(128 + channel as u8);
             }
             self.manual |= 1 << channel;
+            if self.fail_writes {
+                return Err("command failed after setting manual mode".into());
+            }
             self.ops.push(Op::Write(channel, raw));
             Ok(())
         }
@@ -1228,8 +1232,7 @@ mod tests {
         run.board().manual &= !(1 << 2); // the BIOS has SYS_FAN1 again
         run.tick();
         let ops = run.ops();
-        assert_eq!(ops.len(), 1);
-        assert!(matches!(ops[0], Op::Write(2, _)));
+        assert!(matches!(&ops[..], [Op::Take(2), Op::Write(2, _)]));
     }
 
     #[test]
@@ -1248,9 +1251,24 @@ mod tests {
         let mut run = Run::new(Fake { fail_writes: true, ..warm() });
         let status = run.tick();
         assert!(status.message().contains("failed"));
+        assert_eq!(run.board().manual, 0, "rollback must finish in the failing tick");
+        assert!(!run.daemon.is_taken(0));
         run.board().fail_writes = false;
         run.tick();
         assert!(run.ops().iter().filter(|op| matches!(op, Op::Write(..))).count() >= CONTROLLED.len());
+    }
+
+    #[test]
+    fn failed_restore_invalidates_the_cached_command_and_keeps_the_save() {
+        let mut run = Run::new(warm());
+        run.tick();
+        assert!(run.daemon.last_raw[0].is_some());
+        run.board().fail_restores = true;
+        assert!(!run.daemon.release(0, run.now()));
+        assert!(run.daemon.is_taken(0));
+        assert_eq!(run.daemon.last_raw[0], None);
+        run.board().fail_restores = false;
+        assert!(run.daemon.release(0, run.now()));
     }
 
     #[test]

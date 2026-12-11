@@ -76,13 +76,11 @@ impl Board for RealBoard {
         Some(snapshot)
     }
 
-    fn take(&mut self, channel: usize) -> Result<Self::Saved, String> {
+    fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>) -> Result<(), String> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        self.chip.save(channel)
-    }
-
-    fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
-        let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
+        if saved.is_none() {
+            *saved = Some(self.chip.save(channel)?);
+        }
         self.chip.write(channel, raw)
     }
 

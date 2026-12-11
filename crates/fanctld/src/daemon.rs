@@ -33,6 +33,11 @@ use fanctl_hw::chip::{Snapshot, pwm_percent};
 /// How often a header that could not be given back is tried again while not controlling. Each
 /// try may wait up to a second for the bus, so not every tick.
 pub const RELEASE_RETRY: Duration = Duration::from_secs(5);
+/// Waiting for the bus before giving a fan back: the longest wait, since it may be the last chance.
+pub const RESTORE_WAIT: Duration = Duration::from_secs(1);
+/// Windows allows about two seconds for a suspend notification. Every hand-back attempt,
+/// including retries, shares this deadline before the engine acknowledges.
+pub const SUSPEND_BUDGET: Duration = Duration::from_millis(1500);
 /// How long a write or restore error stays in the status message.
 const ERROR_SHOWN_FOR: Duration = Duration::from_secs(30);
 const STALL_GRACE: Duration = Duration::from_secs(15);
@@ -107,8 +112,9 @@ pub trait Board {
     /// Taking a header (an empty slot or `resave`) checks for Fan Control again once the bus
     /// lock is held, right before the first manual write: the lock wait can last 250 ms.
     fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure>;
-    /// Hand one header back to BIOS auto, using its saved state.
-    fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String>;
+    /// Hand one header back to BIOS auto, using its saved state, waiting at most `wait` for
+    /// the bus.
+    fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String>;
     /// Whether Fan Control is running.
     fn fan_control_running(&mut self) -> Option<bool>;
     /// Under the bus lock, hand back every header an earlier process recorded in the durable
@@ -409,11 +415,15 @@ impl<B: Board> Daemon<B> {
             }
             Request::Suspending => {
                 self.suspended = true;
-                let failures = self.release_all(now);
+                let failures = self.release_before(now, Instant::now() + SUSPEND_BUDGET);
                 (self.log)(&format!("suspend hand-back: {failures} unconfirmed headers"));
             }
             Request::ResumedFromSleep => {
                 self.suspended = false;
+                let kept: Vec<&str> = (0..CHANNEL_COUNT).filter(|&channel| self.is_taken(channel)).map(|channel| self.header_name(channel)).collect();
+                if !kept.is_empty() {
+                    (self.log)(&format!("{} stayed manual through sleep; their saves and recovery records are kept", kept.join(", ")));
+                }
                 self.engine = Engine::with_headers(&self.config, self.description.map(|b| b.headers));
                 self.force_write = true;
                 self.stalls = [StallWatch::default(); CHANNEL_COUNT];
@@ -518,7 +528,17 @@ impl<B: Board> Daemon<B> {
             self.block.tick = self.ticks;
             self.block.unix_ms = unix_ms;
             self.block.state = EngineState::Paused as u32;
-            self.block.set_message("System suspending; mdfan has suspended manual writes.");
+            let kept: Vec<&str> = (0..CHANNEL_COUNT).filter(|&channel| self.is_taken(channel)).map(|channel| self.header_name(channel)).collect();
+            if kept.is_empty() {
+                self.block.set_message("System suspending; mdfan has suspended manual writes.");
+            } else {
+                self.block.set_message(&format!("System suspending; {} could not be given back to the BIOS yet; retrying", kept.join(", ")));
+            }
+            for (channel, status) in self.block.channels.iter_mut().enumerate() {
+                if self.saved[channel].is_some() {
+                    status.manual = 2;
+                }
+            }
             return &self.block;
         }
 
@@ -694,7 +714,7 @@ impl<B: Board> Daemon<B> {
             Err(WriteFailure::Hardware(error)) => {
                 self.last_raw[channel] = None;
                 if let Some(saved) = self.saved[channel].as_ref() {
-                    if let Err(rollback) = self.board.restore(channel, saved) {
+                    if let Err(rollback) = self.board.restore(channel, saved, RESTORE_WAIT) {
                         self.unverified[channel] = true;
                         return Err(WriteFailure::Hardware(format!("{error}; rollback failed: {rollback}")));
                     }
@@ -709,9 +729,13 @@ impl<B: Board> Daemon<B> {
     /// Gives one taken header back; on failure it stays taken, and is retried (every
     /// [`RELEASE_RETRY`] while not controlling, at the next write's release, and at exit).
     fn release(&mut self, channel: usize, now: Instant) -> bool {
+        self.release_waiting(channel, now, RESTORE_WAIT)
+    }
+
+    fn release_waiting(&mut self, channel: usize, now: Instant, wait: Duration) -> bool {
         let Some(saved) = self.saved[channel].as_ref() else { return true };
         self.last_raw[channel] = None;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.board.restore(channel, saved)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.board.restore(channel, saved, wait)))
             .unwrap_or_else(|_| Err("restore panicked".into()));
         match result {
             Ok(()) => {
@@ -726,6 +750,35 @@ impl<B: Board> Daemon<B> {
                 self.channel_failed(now, channel, format!("giving {} back to the BIOS failed: {error}", self.header_name(channel)));
                 false
             }
+        }
+    }
+
+    /// Before suspend: CPU and pump headers first, then the rest, all sharing one deadline, and
+    /// failed ones retried until it passes. Headers that remain keep their save and durable
+    /// record through sleep and wake. Returns how many remain.
+    fn release_before(&mut self, now: Instant, deadline: Instant) -> usize {
+        self.identify = None;
+        let headers = self.description.map_or(&[][..], |board| board.headers);
+        let mut order: Vec<usize> = (0..CHANNEL_COUNT).collect();
+        order.sort_by_key(|&channel| match headers.get(channel).map(|header| header.role) {
+            Some(HeaderRole::Cpu | HeaderRole::Pump) => 0,
+            _ => 1,
+        });
+        loop {
+            let mut remaining = 0;
+            for &channel in &order {
+                if !self.is_taken(channel) {
+                    continue;
+                }
+                let wait = deadline.saturating_duration_since(Instant::now()).min(RESTORE_WAIT);
+                if wait.is_zero() || !self.release_waiting(channel, now, wait) {
+                    remaining += 1;
+                }
+            }
+            if remaining == 0 || Instant::now() + Duration::from_millis(50) >= deadline {
+                return remaining;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -923,6 +976,11 @@ mod tests {
         write_busy: bool,
         /// Fan Control starts while the write waits for the bus.
         fan_control_starts_on_lock: bool,
+        /// Every restore waits its full bus timeout, then fails.
+        restore_bus_busy: bool,
+        restore_waits: Vec<(usize, Duration)>,
+        /// The next this many restores fail.
+        failing_restores: u32,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -975,9 +1033,18 @@ mod tests {
             self.ops.push(Op::Write(channel, raw));
             Ok(())
         }
-        fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {
+        fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String> {
             assert_ne!(self.panic_restoring, Some(channel), "injected restore panic");
+            self.restore_waits.push((channel, wait));
+            if self.restore_bus_busy {
+                std::thread::sleep(wait);
+                return Err("the bus is busy".into());
+            }
             if self.fail_restores {
+                return Err("bus busy".into());
+            }
+            if self.failing_restores > 0 {
+                self.failing_restores -= 1;
                 return Err("bus busy".into());
             }
             self.manual &= !(1 << channel);
@@ -1902,5 +1969,43 @@ mod tests {
         run.board().fail_restores = false;
         let status = run.tick();
         assert_eq!(status.channels[0].manual, 1, "a fresh read settles it");
+    }
+
+    #[test]
+    fn suspend_hand_back_shares_one_deadline_cpu_and_pump_first_and_keeps_failures_through_wake() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.ops();
+        run.board().restore_bus_busy = true;
+        let started = Instant::now();
+        run.daemon.request(Request::Suspending, run.now());
+        let elapsed = started.elapsed();
+        assert!(elapsed < SUSPEND_BUDGET + Duration::from_millis(300), "{elapsed:?}");
+        let waits = std::mem::take(&mut run.board().restore_waits);
+        assert_eq!(waits[0].0, 0, "CPU first");
+        assert_eq!(waits[1].0, 1, "then the pump");
+        let total: Duration = waits.iter().map(|(_, wait)| *wait).sum();
+        assert!(total <= SUSPEND_BUDGET, "{total:?}");
+        assert!(CONTROLLED.iter().all(|&channel| run.daemon.is_taken(channel)));
+        assert_eq!(logged("suspend hand-back: 5 unconfirmed headers"), 1);
+        // Neither the save nor the durable record is dropped while asleep or at wake.
+        assert_eq!(run.board().recorded, 0b1_1111);
+        run.board().restore_bus_busy = false;
+        run.daemon.request(Request::ResumedFromSleep, run.now());
+        assert_eq!(logged("stayed manual through sleep"), 1);
+        assert!(CONTROLLED.iter().all(|&channel| run.daemon.is_taken(channel)));
+        assert_eq!(run.daemon.release_all(run.now()), 0);
+        assert_eq!(run.board().recorded, 0);
+    }
+
+    #[test]
+    fn a_failed_suspend_hand_back_is_retried_before_acknowledging() {
+        let mut run = Run::new(warm());
+        run.tick();
+        // A transient failure: the first two attempts find the bus busy.
+        run.board().failing_restores = 2;
+        run.daemon.request(Request::Suspending, run.now());
+        assert_eq!(logged("suspend hand-back: 0 unconfirmed headers"), 1);
+        assert_eq!(run.board().manual, 0);
     }
 }

@@ -33,6 +33,10 @@ const EC_SPACE_DATA_REGISTER_OFFSET: u16 = 6; // :104
 const EC_SPACE_PAGE_SELECT: u8 = 0xFF;
 /// Busy-wait budget for the page register (`Nct677X.cs:1137`).
 const EC_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Total time one telemetry snapshot may spend waiting for a busy EC. Each of its 25 byte reads
+/// could otherwise wait the full 500 ms on the engine's message thread, delaying hand-back,
+/// suspend and stop. Writes and hand-back keep LHM's per-byte wait.
+pub const SNAPSHOT_BUDGET: Duration = Duration::from_millis(250);
 
 // --- NCT6687D register map (EC-space addresses) ---
 /// Fan RPM high-byte registers, channels 0-7 (`Nct677X.cs:605-609`; the low
@@ -149,6 +153,12 @@ impl<'a> Registers<'a> {
     /// EC-space byte read — direct port of `Nct677X.ReadByte`
     /// (`Nct677X.cs:1118-1152`, NCT668x branch).
     fn ec_read_byte(&self, address: u16) -> Result<u8, PawnError> {
+        Ok(self.ec_read_byte_by(address, None)?.expect("no deadline"))
+    }
+
+    /// [`Self::ec_read_byte`] that gives up, touching no port, when the EC is still busy at
+    /// `deadline` (`Ok(None)`). LHM's 500 ms wait still applies within it.
+    fn ec_read_byte_by(&self, address: u16, deadline: Option<Instant>) -> Result<Option<u8>, PawnError> {
         let page = (address >> 8) as u8;
         let index = (address & 0xFF) as u8;
         let page_port = self.base + EC_SPACE_PAGE_REGISTER_OFFSET;
@@ -164,6 +174,9 @@ impl<'a> Registers<'a> {
             if current == EC_SPACE_PAGE_SELECT || start.elapsed() >= EC_BUSY_TIMEOUT {
                 break;
             }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(None);
+            }
             thread::sleep(Duration::from_millis(1));
         }
         if current != EC_SPACE_PAGE_SELECT {
@@ -173,39 +186,52 @@ impl<'a> Registers<'a> {
         self.port.write_io_port(index_port, index)?; // :1148
         let value = self.port.read_io_port(data_port)?; // :1149
         self.port.write_io_port(page_port, EC_SPACE_PAGE_SELECT)?; // :1150
-        Ok(value)
+        Ok(Some(value))
     }
 
     /// RPM for one channel (`Nct677X.cs:985-994`).
-    fn fan_rpm(&self, index: usize) -> Result<u16, PawnError> {
+    fn fan_rpm(&self, index: usize, deadline: Instant) -> Result<Option<u16>, PawnError> {
         let register = FAN_RPM_REGISTERS[index];
-        let high = self.ec_read_byte(register)?;
-        let low = self.ec_read_byte(register + 1)?;
-        Ok(rpm_from_bytes(high, low))
+        let Some(high) = self.ec_read_byte_by(register, Some(deadline))? else { return Ok(None) };
+        let Some(low) = self.ec_read_byte_by(register + 1, Some(deadline))? else { return Ok(None) };
+        Ok(Some(rpm_from_bytes(high, low)))
     }
 
     /// Current PWM output value for one control channel
     /// (`Nct677X.cs:1007`, register `FAN_PWM_OUT_REG[index]`).
-    fn pwm_out(&self, index: usize) -> Result<u8, PawnError> {
-        self.ec_read_byte(FAN_PWM_OUT_FIRST + index as u16)
+    fn pwm_out(&self, index: usize, deadline: Instant) -> Result<Option<u8>, PawnError> {
+        self.ec_read_byte_by(FAN_PWM_OUT_FIRST + index as u16, Some(deadline))
     }
 
     /// Read every channel's RPM, PWM and the shared mode register. Callers must
     /// hold the ISA bus mutex around this batch, exactly like
     /// `Nct677X.Update` (`Nct677X.cs:742-744`).
     pub fn read_snapshot(&self) -> Snapshot {
+        self.read_snapshot_within(SNAPSHOT_BUDGET)
+    }
+
+    /// The mode register first (ownership), then RPM and PWM, which are dropped once `budget`
+    /// is spent waiting for a busy EC.
+    fn read_snapshot_within(&self, budget: Duration) -> Snapshot {
+        let deadline = Instant::now() + budget;
         let mut error: Option<String> = None;
+        let expired = "the EC stayed busy past the snapshot deadline";
 
         let mut mode_bits = None;
-        match self.ec_read_byte(FAN_CONTROL_MODE_REGISTER) {
-            Ok(bits) => mode_bits = Some(bits),
+        match self.ec_read_byte_by(FAN_CONTROL_MODE_REGISTER, Some(deadline)) {
+            Ok(Some(bits)) => mode_bits = Some(bits),
+            Ok(None) => error = Some(format!("mode register: {expired}")),
             Err(e) => error = Some(format!("mode register: {e}")),
         }
 
         let mut rpm = [None; FAN_CHANNELS];
         for (index, slot) in rpm.iter_mut().enumerate() {
-            match self.fan_rpm(index) {
-                Ok(value) => *slot = Some(value),
+            if Instant::now() >= deadline {
+                error.get_or_insert_with(|| format!("fan {index} rpm: {expired}"));
+                break;
+            }
+            match self.fan_rpm(index, deadline) {
+                Ok(value) => *slot = value,
                 Err(e) if error.is_none() => error = Some(format!("fan {index} rpm: {e}")),
                 Err(_) => {}
             }
@@ -213,8 +239,12 @@ impl<'a> Registers<'a> {
 
         let mut pwm = [None; FAN_CHANNELS];
         for (index, slot) in pwm.iter_mut().enumerate() {
-            match self.pwm_out(index) {
-                Ok(value) => *slot = Some(value),
+            if Instant::now() >= deadline {
+                error.get_or_insert_with(|| format!("fan {index} pwm: {expired}"));
+                break;
+            }
+            match self.pwm_out(index, deadline) {
+                Ok(value) => *slot = value,
                 Err(e) if error.is_none() => error = Some(format!("fan {index} pwm: {e}")),
                 Err(_) => {}
             }
@@ -696,6 +726,35 @@ mod recovery_tests {
             result = Some(registers.release_to_auto(index).map_err(|e| e.to_string()));
         });
         result.unwrap()
+    }
+
+    #[test]
+    fn a_busy_ec_snapshot_gives_up_at_its_deadline_without_touching_the_ports() {
+        let mut ec = FakeEc::new(BASE);
+        ec.busy = true;
+        let started = Instant::now();
+        let mut snapshot = None;
+        with_fake_ec(&mut ec, |module| {
+            let registers = Registers::new(LpcPort::attach(&module, 0x4e, 0x4f), BASE);
+            snapshot = Some(registers.read_snapshot());
+        });
+        let elapsed = started.elapsed();
+        let snapshot = snapshot.unwrap();
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}: 25 reads at 500 ms each would take 12.5 s");
+        assert!(snapshot.channels.iter().all(|c| c.manual.is_none() && c.rpm.is_none() && c.pwm_out.is_none()));
+        assert!(snapshot.error.unwrap().contains("snapshot deadline"));
+        assert!(ec.port_writes == 0, "no page reset of a busy EC");
+
+        // Idle: the whole snapshot.
+        let mut ec = FakeEc::new(BASE);
+        ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)] = 0b10;
+        with_fake_ec(&mut ec, |module| {
+            let registers = Registers::new(LpcPort::attach(&module, 0x4e, 0x4f), BASE);
+            let snapshot = registers.read_snapshot();
+            assert!(snapshot.error.is_none());
+            assert_eq!(snapshot.channels[1].manual, Some(true));
+            assert_eq!(snapshot.channels[7].pwm_out, Some(0));
+        });
     }
 
     #[test]

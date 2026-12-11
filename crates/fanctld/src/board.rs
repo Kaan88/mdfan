@@ -91,8 +91,9 @@ impl Board for RealBoard {
         Ok(self.chip.write(channel, raw)?)
     }
 
-    fn restore(&mut self, channel: usize, saved: &Self::Saved) -> Result<(), String> {
-        let _guard = self.isa.lock(RESTORE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
+    fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String> {
+        let wait = u32::try_from(wait.as_millis()).unwrap_or(RESTORE_MUTEX_MS).min(RESTORE_MUTEX_MS);
+        let _guard = self.isa.lock(wait).map_err(|error| format!("the bus is busy: {error}"))?;
         self.chip.restore(channel, saved.as_ref())?;
         self.chip.confirm_auto(channel)?;
         fanctl_core::ownership::mark_header(channel, false).map_err(|e| format!("recording hand-back: {e}"))

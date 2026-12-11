@@ -300,6 +300,10 @@ pub(crate) struct FakeEc {
     pub writes: Vec<(u16, u8)>,
     /// A data-port write to this EC address fails.
     pub fail_write_to: Option<u16>,
+    /// The page register never reads idle.
+    pub busy: bool,
+    /// Every port write, including page and index selection.
+    pub port_writes: usize,
     base: u16,
     page: u8,
     index: u8,
@@ -308,7 +312,7 @@ pub(crate) struct FakeEc {
 #[cfg(test)]
 impl FakeEc {
     pub fn new(base: u16) -> Self {
-        FakeEc { memory: vec![0; 0x10000], writes: Vec::new(), fail_write_to: None, base, page: 0xFF, index: 0 }
+        FakeEc { memory: vec![0; 0x10000], writes: Vec::new(), fail_write_to: None, busy: false, port_writes: 0, base, page: 0xFF, index: 0 }
     }
 
     fn address(&self) -> u16 {
@@ -318,8 +322,12 @@ impl FakeEc {
     fn port(&mut self, name: &CStr, input: &[u64]) -> Result<u64, ()> {
         let port = input[0] as u16;
         if name == c"ioctl_pio_inb" {
+            if port == self.base + 4 && self.busy {
+                return Ok(0x00);
+            }
             return Ok(if port == self.base + 6 { u64::from(self.memory[usize::from(self.address())]) } else { 0xFF });
         }
+        self.port_writes += 1;
         let value = input[1] as u8;
         match port.wrapping_sub(self.base) {
             4 => self.page = value,

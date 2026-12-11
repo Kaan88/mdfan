@@ -373,6 +373,16 @@ fn on_tick(hwnd: HWND) {
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         interval_ms = timer_ms(daemon.poll_interval());
     });
+    // A request sent while the daemon was borrowed (suspend, pause) is applied now rather
+    // than a whole poll later.
+    if REQUESTS.with_borrow(|requests| !requests.is_empty()) {
+        DAEMON.with_borrow_mut(|daemon| {
+            if let Some(daemon) = daemon.as_mut() {
+                apply_requests(daemon, Instant::now());
+                PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
+            }
+        });
+    }
     if published.is_none() {
         // No daemon: the hardware failed at start. Keep publishing why, so the window does not
         // take this for a dead engine.

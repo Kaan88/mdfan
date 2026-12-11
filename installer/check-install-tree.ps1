@@ -36,6 +36,19 @@ function Assert-ProtectedItem($item, $ancestor) {
     Assert-ProtectedAcl $descriptor $item.FullName $ancestor
 }
 
+# A file loaded by an elevated process, such as PawnIOLib.dll: the file and its folder must be
+# protected like the installation, and every folder above them like the Program Files ancestors.
+function Assert-ProtectedFile([string]$path) {
+    $file = [IO.FileInfo]::new($path)
+    if (-not $file.Exists -or -not [IO.Path]::IsPathRooted($path)) { throw ('Missing file: ' + $path) }
+    Assert-ProtectedItem $file $false
+    $ancestor = $false
+    for ($dir = $file.Directory; $null -ne $dir; $dir = $dir.Parent) {
+        Assert-ProtectedItem $dir $ancestor
+        $ancestor = $true
+    }
+}
+
 function Get-ProtectedEnginePath {
     $programs = [IO.DirectoryInfo]::new([Environment]::GetFolderPath('ProgramFiles'))
     $parents = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()

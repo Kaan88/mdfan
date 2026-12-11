@@ -335,12 +335,12 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
         }
     }
     for sensor in &mut config.sensors {
-        if let SensorKind::Mix { sources, .. } = &mut sensor.kind {
-            for source in sources.iter_mut() {
-                if *source == old {
-                    *source = to.to_string();
-                }
-            }
+        let sources: &mut [String] = match &mut sensor.kind {
+            SensorKind::Mix { sources, .. } => sources,
+            SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => std::slice::from_mut(source),
+        };
+        for source in sources {
+            if *source == old { *source = to.to_owned(); }
         }
     }
 }
@@ -1538,7 +1538,7 @@ pub fn set_at_limits(f: &mut Function, on: bool) {
 /// back restores the values the profile had instead of the defaults. `Default` is empty.
 #[derive(Default)]
 pub struct ResponseMemory {
-    kinds: Vec<Option<FunctionKind>>,
+    kinds: Vec<Option<Function>>,
 }
 
 /// Switches the response of the profile `at` between the two kinds: "Smoothed" (a Standard
@@ -1551,15 +1551,13 @@ pub fn set_response_kind(f: &mut Function, at: usize, standard: bool, memory: &m
         memory.kinds.resize(at + 1, None);
     }
     if standard {
-        f.kind = memory.kinds[at].take().unwrap_or_else(|| {
-            let mut f = Function { kind: FunctionKind::Identity, ..Function::default() };
-            make_standard(&mut f);
-            f.kind
-        });
+        if let Some(saved) = memory.kinds[at].take() {
+            *f = saved;
+        } else {
+            make_standard(f);
+        }
     } else if matches!(f.kind, FunctionKind::Standard { .. }) {
-        memory.kinds[at] = Some(std::mem::replace(&mut f.kind, FunctionKind::Identity));
-    } else {
-        f.kind = FunctionKind::Identity;
+        memory.kinds[at] = Some(std::mem::replace(f, Function { step_size_min: 1, ..Function::default() }));
     }
 }
 

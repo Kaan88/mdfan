@@ -92,7 +92,7 @@ pub struct Layout {
     /// The response's number fields: deviance up, delay up, step up, deviance down, delay
     /// down, step down, skip up, skip down (each zero-width when not shown).
     pub resp_fields: [Rect; 8],
-    /// "Skip the wait at the curve's ends" (a Standard response only).
+    /// "Skip the temperature band at the curve's ends" (a Standard response only).
     pub limit_check: Rect,
     pub kind_dd: Rect,
     pub resp_note: Rect,
@@ -435,8 +435,8 @@ impl Layout {
             return;
         };
         let (first_cy, second_cy) = if stacked { (ry + 42.0, ry + 76.0) } else { (ry + 36.0, ry + 72.0) };
-        let up = ["once it is", "\u{b0}C warmer for", "s, by at most", "% a second"];
-        let down = ["once it is", "\u{b0}C cooler for", "s, by at most", "% a second"];
+        let up = ["once it is", "\u{b0}C warmer for", "s, by at most", "% per poll"];
+        let down = ["once it is", "\u{b0}C cooler for", "s, by at most", "% per poll"];
         let up_fields = sentence(p, rx + 96.0, first_cy, up);
         let down_fields = sentence(p, rx + 96.0, second_cy, down);
         self.resp_fields[..3].copy_from_slice(&up_fields);
@@ -468,8 +468,8 @@ impl Layout {
             }
         }
 
-        // "Skip the wait at the curve's ends", on its own row under the sentences.
-        let check_label = "Skip the wait at the curve's ends";
+        // "Skip the temperature band at the curve's ends", on its own row under the sentences.
+        let check_label = "Skip the temperature band at the curve's ends";
         let check_y = if stacked { ry + 96.0 } else { ry + 128.0 };
         self.limit_check = checkbox::rect(p, Rect::new(rx, check_y, (inner.right() - rx).max(0.0), 28.0), check_label);
     }

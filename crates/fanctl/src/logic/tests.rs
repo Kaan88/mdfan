@@ -833,7 +833,15 @@ fn renaming_a_sensor_rewrites_the_profiles_and_mixes_that_read_it() {
     let mut config = Config::example();
     // 0 CPU Avg (reads cpu_package); 2 Case Temp mixes CPU Avg and GPU Avg; the CPU and Pump
     // profiles read CPU Avg.
+    for kind in [
+        SensorKind::TimeAverage { source: "CPU Avg".into(), time_window_seconds: 5 },
+        SensorKind::ExponentialMovingAvg { source: "CPU Avg".into(), time_window_seconds: 5 },
+    ] {
+        config.sensors.push(fanctl_core::config::CustomSensor { name: format!("Window {}", config.sensors.len()), kind });
+    }
     rename_sensor(&mut config, 0, "CPU Smoothed");
+    assert!(config.validate().is_ok());
+    assert_eq!(config.sensors.last().unwrap().kind.sources(), ["CPU Smoothed"]);
     assert_eq!(config.sensors[0].name, "CPU Smoothed");
     assert_eq!(config.profiles[0].sensor, "CPU Smoothed");
     assert_eq!(config.profiles[1].sensor, "CPU Smoothed");
@@ -1281,9 +1289,12 @@ fn switching_to_direct_and_back_keeps_the_standard_values() {
     let mut function = standard(None, None); // deviance 2.0, delay 3
     set_deviance_up(&mut function, 2.5);
     set_delay_up(&mut function, 7);
+    function.step_size_max = 4;
     set_response_kind(&mut function, 0, false, &mut memory);
     assert_eq!(function.kind, FunctionKind::Identity);
+    assert_eq!((function.step_size_min, function.step_size_max), (1, 100));
     set_response_kind(&mut function, 0, true, &mut memory);
+    assert_eq!(function.step_size_max, 4);
     let FunctionKind::Standard { deviance, response_delay, .. } = &function.kind else {
         panic!("Standard again");
     };
@@ -1333,6 +1344,7 @@ fn the_ends_switch_survives_the_direct_smoothed_round_trip() {
     set_at_limits(&mut function, true);
     set_response_kind(&mut function, 0, false, &mut memory);
     assert_eq!(function.kind, FunctionKind::Identity);
+    assert_eq!((function.step_size_min, function.step_size_max), (1, 100));
     set_response_kind(&mut function, 0, true, &mut memory);
     assert!(response(&function).unwrap().at_limits, "the round trip kept the switch");
 }

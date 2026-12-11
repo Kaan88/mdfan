@@ -121,7 +121,7 @@ pub enum T {
     StepDown,
     SkipUp,
     SkipDown,
-    /// "Skip the wait at the curve's ends" (a Standard response only).
+    /// "Skip the temperature band at the curve's ends" (a Standard response only).
     LimitCheck,
     // Sensors
     HistorySeries,

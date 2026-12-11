@@ -239,7 +239,7 @@ fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: b
             l.resp_note.x,
             l.resp_note.y,
             l.resp_note.w,
-            "Follows the curve directly on every tick, with no hysteresis or delay. Switch to \"Smoothed\" to add hysteresis and step limits.",
+            "Uses the current reading each poll. Existing TOML duty step limits still apply. Switch to Smoothed to edit them.",
             pal.muted,
         );
         return;
@@ -254,7 +254,7 @@ fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: b
         "Speed up",
         [T::DevUp, T::DelayUp, T::StepUp],
         &l.resp_fields[..3],
-        ["once it is", "\u{b0}C warmer for", "s, by at most", "% a second"],
+        ["once it is", "\u{b0}C warmer for", "s, by at most", "% per poll"],
         caret_on,
         window_focused,
     );
@@ -266,7 +266,7 @@ fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: b
         "Slow down",
         [T::DevDown, T::DelayDown, T::StepDown],
         &l.resp_fields[3..6],
-        ["once it is", "\u{b0}C cooler for", "s, by at most", "% a second"],
+        ["once it is", "\u{b0}C cooler for", "s, by at most", "% per poll"],
         caret_on,
         window_focused,
     );
@@ -285,13 +285,13 @@ fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: b
         p.text(Face::Ui, 12.0, skip_up.right() + 6.0, skip_cy, "%", pal.muted, 20.0);
     }
 
-    // "Skip the wait at the curve's ends": at an end of the curve the band no longer holds,
+    // "Skip the temperature band at the curve's ends": at an end of the curve the band no longer holds,
     // the delay still does (Fan Control's "Ignore hysteresis at limits").
     let check = l.limit_check;
     if check.w > 0.0 {
         let state = if response.at_limits { CheckState::Checked } else { CheckState::Unchecked };
         let look = app.checkbox_look(T::LimitCheck, l, window_focused);
-        checkbox::draw(p, &pal, check, "Skip the wait at the curve's ends", state, look);
+        checkbox::draw(p, &pal, check, "Skip the temperature band at the curve's ends", state, look);
     }
 }
 

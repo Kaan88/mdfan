@@ -1,29 +1,84 @@
-//! `fanctl --demo`: an in-process fake status block, changing once a second, so the UI can be
-//! seen without the engine. Temperatures drift on slow sines, duties follow the config's
-//! curves roughly (a step toward the curve's duty each tick), and the three fans with tachs
-//! report speeds. Nothing here touches hardware or the real shared memory.
+//! `mdfan --demo`: an in-process fake engine, changing once a second, so the window can be seen
+//! without the engine. Temperatures drift on slow sines; the derived sensors are worked out the
+//! way the engine does (a time average over its window, a mix of its sources, and a lost reading
+//! counted as 100 °C); duties follow the config's curves a step a tick; and the three fans with
+//! tachs report speeds. The window's commands are simulated: an Identify counts down, a pause
+//! hands the fans to the BIOS. Nothing here touches hardware or the real shared memory.
 
+use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fanctl_core::config::{Config, MixFunction, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE};
-use fanctl_core::status::{ChannelStatus, SensorValue, StatusBlock, NAME_LEN, write_padded};
-use fanctl_core::config::CHANNEL_COUNT;
+use fanctl_core::config::{CHANNEL_COUNT, Config, MixFunction, SensorKind};
+use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::status::{
+    ChannelStatus, EngineState, SensorValue, StatusBlock, MAGIC, MAX_SENSORS, NAME_LEN, TEXT_LEN,
+    VERSION, write_padded,
+};
 
-use crate::logic::duty_at;
+use crate::engine::Command;
+use crate::logic::{BuiltIn, duty_at};
 use crate::shm::StatusSource;
+
+/// What a lost reading counts as, as in the engine.
+const FAILSAFE: f32 = 100.0;
+/// The daemon's own words when it is paused from the window.
+const PAUSED: &str = "Paused: every fan is on BIOS control until you resume";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Controlling,
+    Paused,
+}
+
+/// The readings a sensor that averages over time keeps, oldest first.
+struct Window {
+    samples: VecDeque<Option<f32>>,
+    len: usize,
+}
 
 /// The fake engine. Each `poll` is one tick later.
 pub struct DemoStatus {
     tick: u64,
     /// The config the fake engine "loaded" (the one the UI started with).
     config: Config,
-    /// Each channel's applied duty, moved toward its curve's target a step per tick.
+    /// Each channel's applied duty, moved toward its curve's duty a step a tick.
     applied: [f32; CHANNEL_COUNT],
+    windows: Vec<Window>,
+    mode: Mode,
+    /// Seconds left of each header's Identify run.
+    identify: [u8; CHANNEL_COUNT],
+    /// A hardware reading that is missing from tick `at` on, to show a sensor that is lost.
+    lost: Option<(BuiltIn, u64)>,
 }
 
 impl DemoStatus {
     pub fn new(config: Config) -> Self {
-        DemoStatus { tick: 0, config, applied: [f32::NAN; CHANNEL_COUNT] }
+        Self::losing(config, None, 0)
+    }
+
+    /// The same engine, with the hardware reading `reading` missing from tick `at` on.
+    pub fn losing(config: Config, reading: Option<BuiltIn>, at: u64) -> Self {
+        let windows = config
+            .sensors
+            .iter()
+            .map(|sensor| match &sensor.kind {
+                SensorKind::TimeAverage { time_window_seconds, .. }
+                | SensorKind::ExponentialMovingAvg { time_window_seconds, .. } => Window {
+                    samples: VecDeque::with_capacity(usize::from(*time_window_seconds).max(1)),
+                    len: usize::from(*time_window_seconds).max(1),
+                },
+                SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
+            })
+            .collect();
+        DemoStatus {
+            tick: 0,
+            config,
+            applied: [f32::NAN; CHANNEL_COUNT],
+            windows,
+            mode: Mode::Controlling,
+            identify: [0; CHANNEL_COUNT],
+            lost: reading.map(|reading| (reading, at)),
+        }
     }
 
     /// The wall clock of this tick.
@@ -33,61 +88,91 @@ impl DemoStatus {
             .map_or(0, |d| d.as_millis() as u64)
     }
 
-    /// A package temperature drifting 38..64 °C with a little noise on top.
-    fn cpu(&self) -> f32 {
-        51.0 + 13.0 * (self.tick as f32 / 25.0).sin() + self.wobble(0)
-    }
-
-    /// A core temperature drifting 40..72 °C, on its own slower sine.
-    fn gpu(&self) -> f32 {
-        56.0 + 16.0 * (self.tick as f32 / 34.0 + 1.7).sin() + self.wobble(1)
-    }
-
     /// A different small noise per channel, so the rows do not move in lockstep.
     fn wobble(&self, salt: u64) -> f32 {
-        ((self.tick.wrapping_mul(2654435761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
+        ((self.tick.wrapping_mul(2_654_435_761).wrapping_add(salt) % 17) as f32 / 17.0) - 0.5
     }
 
-    /// The custom sensors of the config, computed the way the engine would (roughly: a time
-    /// average trails its source a little, an EMA trails less, a mix combines its sources).
-    fn sensors(&self, cpu: f32, gpu: f32) -> Vec<(String, f32)> {
-        let mut values: Vec<(String, f32)> = vec![];
-        let source_value = |name: &str, values: &[(String, f32)], cpu, gpu| -> f32 {
-            match name {
-                SOURCE_CPU_PACKAGE => cpu,
-                SOURCE_GPU_CORE => gpu,
-                _ => values
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map_or(f32::NAN, |(_, v)| *v),
-            }
+    /// This tick's hardware readings: `None` for one that is lost.
+    fn reading(&self, reading: BuiltIn) -> Option<f32> {
+        let t = self.tick as f32;
+        let lost = self.lost.is_some_and(|(which, at)| which == reading && self.tick >= at);
+        if lost {
+            return None;
+        }
+        Some(match reading {
+            BuiltIn::Cpu => 51.0 + 13.0 * (t / 25.0).sin() + self.wobble(0),
+            BuiltIn::Gpu => 56.0 + 16.0 * (t / 34.0 + 1.7).sin() + self.wobble(1),
+        })
+    }
+
+    /// The config's custom sensors, evaluated in order as the engine does: a time average skips
+    /// the readings that are missing and counts as 100 °C once its window holds nothing else;
+    /// a mix of a missing hardware reading counts as 100 °C at once, and a mix of derived
+    /// sensors combines what they report.
+    fn sensors(&mut self, cpu: Option<f32>, gpu: Option<f32>) -> Vec<(String, f32)> {
+        let mut values: Vec<(String, f32)> = Vec::with_capacity(self.config.sensors.len());
+        let derived = |values: &[(String, f32)], name: &str| {
+            values.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
         };
-        for sensor in &self.config.sensors {
-            let lag = |v: f32, amount: f32| v - amount + 0.6 * (self.tick as f32 / 9.0 + lag_salt(&sensor.name)).sin();
+        let mut scratch: Vec<f32> = Vec::new();
+        for (index, sensor) in self.config.sensors.iter().enumerate() {
             let value = match &sensor.kind {
-                SensorKind::TimeAverage { source, .. } => {
-                    lag(source_value(source, &values, cpu, gpu), 1.6)
-                }
-                SensorKind::ExponentialMovingAvg { source, .. } => {
-                    lag(source_value(source, &values, cpu, gpu), 0.7)
+                SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
+                    let sample = match source.as_str() {
+                        "cpu_package" => cpu,
+                        "gpu_core" => gpu,
+                        name => derived(&values, name),
+                    };
+                    let window = &mut self.windows[index];
+                    window.samples.push_back(sample);
+                    while window.samples.len() > window.len {
+                        window.samples.pop_front();
+                    }
+                    let readings = window.samples.iter().flatten().copied().collect::<Vec<f32>>();
+                    let ema = matches!(sensor.kind, SensorKind::ExponentialMovingAvg { .. });
+                    let computed = if readings.is_empty() {
+                        None
+                    } else if ema {
+                        let alpha = 2.0 / (window.len as f32 + 1.0);
+                        readings.into_iter().fold(None, |ema, value| {
+                            Some(match ema {
+                                Some(previous) => previous + (value - previous) * alpha,
+                                None => value,
+                            })
+                        })
+                    } else {
+                        Some(readings.iter().sum::<f32>() / readings.len() as f32)
+                    };
+                    computed.unwrap_or(FAILSAFE)
                 }
                 SensorKind::Mix { mix_function, sources } => {
-                    let picked: Vec<f32> = sources
-                        .iter()
-                        .map(|s| source_value(s, &values, cpu, gpu))
-                        .collect();
-                    if picked.iter().any(|v| v.is_nan()) {
-                        f32::NAN
+                    scratch.clear();
+                    let mut lost = false;
+                    for name in sources {
+                        // A hardware reading that is missing this tick is not a value at all.
+                        let value = match name.as_str() {
+                            "cpu_package" => cpu,
+                            "gpu_core" => gpu,
+                            name => derived(&values, name),
+                        };
+                        match value {
+                            Some(value) => scratch.push(value),
+                            None => lost = true,
+                        }
+                    }
+                    if lost || scratch.is_empty() {
+                        FAILSAFE
                     } else {
                         match mix_function {
-                            MixFunction::Min => picked.iter().copied().fold(f32::INFINITY, f32::min),
-                            MixFunction::Max => picked.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                            MixFunction::Min => scratch.iter().copied().fold(f32::INFINITY, f32::min),
+                            MixFunction::Max => scratch.iter().copied().fold(f32::NEG_INFINITY, f32::max),
                             MixFunction::Delta => {
-                                picked.iter().copied().fold(f32::NEG_INFINITY, f32::max)
-                                    - picked.iter().copied().fold(f32::INFINITY, f32::min)
+                                scratch.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                                    - scratch.iter().copied().fold(f32::INFINITY, f32::min)
                             }
-                            MixFunction::Avg => picked.iter().sum::<f32>() / picked.len() as f32,
-                            MixFunction::Sum => picked.iter().sum(),
+                            MixFunction::Avg => scratch.iter().sum::<f32>() / scratch.len() as f32,
+                            MixFunction::Sum => scratch.iter().sum::<f32>().clamp(0.0, 150.0),
                         }
                     }
                 }
@@ -99,105 +184,146 @@ impl DemoStatus {
 
     fn block(&mut self) -> StatusBlock {
         self.tick += 1;
-        let cpu = self.cpu();
-        let gpu = self.gpu();
+        let cpu = self.reading(BuiltIn::Cpu);
+        let gpu = self.reading(BuiltIn::Gpu);
         let sensors = self.sensors(cpu, gpu);
-        let now = Self::unix_ms();
+        let controlling = self.mode == Mode::Controlling;
         let mut block = StatusBlock {
-            magic: fanctl_core::status::MAGIC,
-            version: fanctl_core::status::VERSION,
+            magic: MAGIC,
+            version: VERSION,
             seq: (self.tick * 2) as u32,
-            state: fanctl_core::status::EngineState::Running as u32,
+            state: if controlling { EngineState::Running } else { EngineState::Paused } as u32,
             pid: 4242,
-            sensor_count: sensors.len().min(fanctl_core::status::MAX_SENSORS) as u32,
+            sensor_count: sensors.len().min(MAX_SENSORS) as u32,
             tick: self.tick,
-            unix_ms: now,
+            unix_ms: Self::unix_ms(),
             config_mtime: 0,
-            cpu_package: cpu,
-            gpu_core: gpu,
-            sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; fanctl_core::status::MAX_SENSORS],
+            cpu_package: cpu.unwrap_or(f32::NAN),
+            gpu_core: gpu.unwrap_or(f32::NAN),
+            sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; MAX_SENSORS],
             channels: [ChannelStatus {
                 rpm: 0,
                 pwm_raw: 0,
                 manual: 0,
                 controlled: 0,
-                identify: 0, _pad: [0; 2],
+                identify: 0,
+                _pad: [0; 2],
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
-            message: [0; fanctl_core::status::TEXT_LEN],
+            message: [0; TEXT_LEN],
         };
-        for (i, (name, value)) in sensors.iter().enumerate().take(fanctl_core::status::MAX_SENSORS) {
+        if !controlling {
+            block.set_message(PAUSED);
+        }
+        for (slot, (name, value)) in sensors.iter().enumerate().take(MAX_SENSORS) {
             let mut padded = [0u8; NAME_LEN];
             write_padded(&mut padded, name);
-            block.sensors[i] = SensorValue { name: padded, value: *value };
+            block.sensors[slot] = SensorValue { name: padded, value: *value };
         }
         for channel in &self.config.channels {
-            let index = channel.index as usize;
+            let index = usize::from(channel.index);
             if index >= CHANNEL_COUNT {
                 continue;
             }
+            // BIOS: the engine reports the registers it last saw; keep them quiet.
             let Some(profile_name) = &channel.profile else {
-                // BIOS: the engine reports the register it last saw; keep 0.
                 continue;
             };
             let Some(profile) = self.config.profiles.iter().find(|p| &p.name == profile_name) else {
                 continue;
             };
-            let sensor_temp = match profile.sensor.as_str() {
-                SOURCE_CPU_PACKAGE => cpu,
-                SOURCE_GPU_CORE => gpu,
-                name => sensors
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map_or(f32::NAN, |(_, v)| *v),
-            };
-            let target = duty_at(&profile.speed_profile, sensor_temp);
+            let temp = match profile.sensor.as_str() {
+                "cpu_package" => cpu,
+                "gpu_core" => gpu,
+                name => sensors.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
+            }
+            .unwrap_or(FAILSAFE);
             let floor = f32::from(channel.min_duty);
-            let target = target.max(floor).clamp(0.0, 100.0);
+            let target = duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0);
+            if self.applied[index].is_nan() {
+                self.applied[index] = target;
+            }
+            let identify = self.identify[index] > 0;
             let step = f32::from(profile.function.step_size_max).max(1.0);
-            let applied = match self.applied[index] {
-                v if v.is_nan() => target,
-                v => {
-                    let towards = target - v;
-                    let limited = towards.clamp(-step, step);
-                    // "roughly": a fixed fraction of what is left, at most the step size
-                    if towards.abs() <= step { target } else { v + limited * 0.6 }
-                }
+            let duty = if identify {
+                100.0
+            } else {
+                let from = self.applied[index];
+                from + (target - from).clamp(-step, step)
             };
-            self.applied[index] = applied;
-            let floor_applied = applied.max(floor).clamp(0.0, 100.0);
+            self.applied[index] = duty;
+            if identify {
+                self.identify[index] = self.identify[index].saturating_sub(1);
+            }
+            let tach = index < 3;
+            // Paused, the BIOS drives the header at some speed of its own.
+            let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
+            let (duty, manual, rpm) = if controlling {
+                (Some(duty), 1, if tach { rpm(duty) } else { 0 })
+            } else {
+                (None, 0, if tach { rpm(35.0) } else { 0 })
+            };
             block.channels[index] = ChannelStatus {
-                rpm: if index < 3 {
-                    (650.0 + floor_applied * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16
-                } else {
-                    0
-                },
-                pwm_raw: (floor_applied * 2.55).round().clamp(0.0, 255.0) as u8,
-                manual: 1,
+                rpm,
+                pwm_raw: duty.map(|duty| (duty * 2.55).round().clamp(0.0, 255.0) as u8).unwrap_or(89),
+                manual,
                 controlled: 1,
-                identify: 0, _pad: [0; 2],
+                identify: if identify { self.identify[index] + 1 } else { 0 },
+                _pad: [0; 2],
                 target_duty: target,
-                applied_duty: floor_applied,
+                applied_duty: duty.unwrap_or(f32::NAN),
             };
         }
         block
     }
 }
 
-fn lag_salt(name: &str) -> f32 {
-    name.len() as f32 * 0.7
-}
-
 impl StatusSource for DemoStatus {
     fn poll(&mut self) -> Option<StatusBlock> {
         Some(self.block())
+    }
+
+    /// The engine's answers, as its own are: an Identify needs a driven header and an engine
+    /// that is controlling; a pause hands the fans to the BIOS and ends every Identify.
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        match command {
+            Command::Identify(channel) => {
+                let index = usize::from(channel);
+                let driven = self.config.channels.iter().any(|c| usize::from(c.index) == index && c.profile.is_some());
+                if self.mode == Mode::Controlling && index < CHANNEL_COUNT && driven {
+                    self.identify[index] = IDENTIFY_SECONDS;
+                    Ok(())
+                } else {
+                    Err("the engine is not driving that header now".to_string())
+                }
+            }
+            Command::Pause => {
+                self.mode = Mode::Paused;
+                self.identify = [0; CHANNEL_COUNT];
+                Ok(())
+            }
+            Command::Resume => {
+                self.mode = Mode::Controlling;
+                Ok(())
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fanctl_core::config::SOURCE_GPU_CORE;
+    use fanctl_core::status::read_consistent;
+
+    fn advance(demo: &mut DemoStatus, ticks: u64) -> StatusBlock {
+        let mut block = demo.poll().unwrap();
+        for _ in 1..ticks {
+            block = demo.poll().unwrap();
+        }
+        block
+    }
 
     /// Every tick changes the block (the demo animates), the block stays valid for the reader,
     /// controlled channels carry duties and the three tach'd fans report speeds.
@@ -205,9 +331,10 @@ mod tests {
     fn demo_blocks_change_each_tick_and_stay_valid() {
         let mut demo = DemoStatus::new(Config::balanced());
         let first = demo.poll().unwrap();
-        assert_eq!(first.state(), fanctl_core::status::EngineState::Running);
+        assert_eq!(first.state(), EngineState::Running);
         assert_eq!(first.pid, 4242);
         assert_eq!(first.sensor_count, 4); // the balanced config's four custom sensors
+        assert!(!first.cpu_package.is_nan() && !first.gpu_core.is_nan());
         std::thread::sleep(std::time::Duration::from_millis(2));
         let second = demo.poll().unwrap();
         assert_eq!(second.tick, first.tick + 1);
@@ -227,7 +354,102 @@ mod tests {
             }
         }
         // A read through the core's sequence lock sees a consistent block.
-        let read = unsafe { fanctl_core::status::read_consistent(&second) };
+        let read = unsafe { read_consistent(&second) };
         assert!(read.is_some());
+    }
+
+    /// A sensor that averages over time counts a lost reading as 100 °C once its window has
+    /// run out, and the fans that read it follow: the shape of the lost-sensor screen.
+    #[test]
+    fn a_lost_reading_reaches_the_sensors_that_read_it_and_their_fans() {
+        let mut demo = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 4);
+        let block = advance(&mut demo, 3);
+        assert!(!block.gpu_core.is_nan());
+        let block = advance(&mut demo, 1);
+        assert!(block.gpu_core.is_nan());
+        assert!(!block.cpu_package.is_nan());
+        let value = |block: &StatusBlock, name: &str| block.sensors().find(|(n, _)| *n == name).unwrap().1;
+        // GPU Avg has a 10 s window: it keeps its real readings for a while, then counts as
+        // 100 °C, and the mix that follows it does too.
+        assert!(value(&block, "GPU Avg") < 100.0);
+        let mut waited = 0;
+        let mut block = block;
+        while value(&block, "GPU Avg") < FAILSAFE && waited < 20 {
+            block = advance(&mut demo, 1);
+            waited += 1;
+        }
+        assert!(waited > 1 && waited <= 10, "waited {waited} ticks");
+        assert_eq!(value(&block, "Case Temp"), FAILSAFE);
+        assert!(value(&block, "CPU Avg") < 70.0, "CPU Avg reads only the CPU");
+        // The four Case fans are on the failsafe: their target is full speed at once, and they
+        // ramp there at the profile's step.
+        for index in [2usize, 3, 5, 6] {
+            assert_eq!(block.channels[index].target_duty, 100.0);
+        }
+        let block = advance(&mut demo, 14);
+        for index in [2usize, 3, 5, 6] {
+            assert_eq!(block.channels[index].applied_duty, 100.0);
+        }
+        assert!(block.channels[0].target_duty < 100.0, "the Radiator reads the CPU only");
+    }
+
+    /// Identify runs one header at full speed for five seconds, and only while the engine
+    /// controls the fans.
+    #[test]
+    fn identify_counts_down_from_five_at_full_speed() {
+        let mut demo = DemoStatus::new(Config::balanced());
+        advance(&mut demo, 3);
+        assert!(demo.command(Command::Identify(4)).is_err(), "SYS_FAN3 has no profile");
+        demo.command(Command::Identify(2)).unwrap();
+        let block = advance(&mut demo, 1);
+        assert_eq!(block.channels[2].identify, IDENTIFY_SECONDS);
+        assert_eq!(block.channels[2].applied_duty, 100.0);
+        assert!(block.channels[2].rpm > 1500);
+        assert_eq!(block.channels[3].identify, 0);
+        let block = advance(&mut demo, 2);
+        assert_eq!(block.channels[2].identify, IDENTIFY_SECONDS - 2);
+        let block = advance(&mut demo, IDENTIFY_SECONDS as u64);
+        assert_eq!(block.channels[2].identify, 0);
+        assert!(block.channels[2].applied_duty < 100.0);
+        demo.command(Command::Pause).unwrap();
+        assert!(demo.command(Command::Identify(2)).is_err(), "paused: the BIOS has the fans");
+    }
+
+    /// A pause hands the fans to the BIOS (no applied duty, the daemon's message) and a resume
+    /// takes them again.
+    #[test]
+    fn pause_and_resume_follow_the_engine() {
+        let mut demo = DemoStatus::new(Config::balanced());
+        advance(&mut demo, 2);
+        demo.command(Command::Pause).unwrap();
+        let block = advance(&mut demo, 1);
+        assert_eq!(block.state(), EngineState::Paused);
+        assert_eq!(block.message(), PAUSED);
+        assert!(block.channels[0].applied_duty.is_nan());
+        assert_eq!(block.channels[0].manual, 0);
+        assert_eq!(block.channels[0].controlled, 1);
+        assert!(!block.channels[0].target_duty.is_nan(), "the engine still computes");
+        assert!(!block.cpu_package.is_nan(), "and still reads the sensors");
+        demo.command(Command::Resume).unwrap();
+        let block = advance(&mut demo, 1);
+        assert_eq!(block.state(), EngineState::Running);
+        assert!(!block.channels[0].applied_duty.is_nan());
+    }
+
+    /// A mix that reads a hardware reading directly is on the failsafe the tick it is lost.
+    #[test]
+    fn a_mix_of_a_lost_hardware_reading_is_the_failsafe_at_once() {
+        let mut config = Config::balanced();
+        config.sensors.push(fanctl_core::config::CustomSensor {
+            name: "Coldest".into(),
+            kind: SensorKind::Mix {
+                mix_function: MixFunction::Min,
+                sources: vec!["cpu_package".into(), SOURCE_GPU_CORE.into()],
+            },
+        });
+        let mut demo = DemoStatus::losing(config, Some(BuiltIn::Gpu), 2);
+        let block = advance(&mut demo, 2);
+        let coldest = block.sensors().find(|(name, _)| *name == "Coldest").unwrap().1;
+        assert_eq!(coldest, FAILSAFE);
     }
 }

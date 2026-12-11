@@ -1,31 +1,43 @@
-//! Renders the sections to PNGs, headless: `cargo test -p fanctl -- --ignored shots`. The same
-//! `draw_all` a live frame uses, on a bare `Bitmap` + `Painter`, with a demo status block
-//! filled in, light and dark, at the default and the minimum window size. No window, no clock,
-//! nothing elevated.
+//! Renders every screen of the window to PNGs, headless: `cargo test -p fanctl -- --ignored
+//! shots`. The same `draw_all` a live frame uses, on a bare `Bitmap` + `Painter`, light and
+//! dark, at the default (1100 × 720) and the minimum (860 × 600) window size. No window, no
+//! clock, nothing elevated.
 
 #[cfg(test)]
 mod render {
-    use crate::app::{H, W, FanApp};
+    use crate::app::FanApp;
     use crate::demo::DemoStatus;
+    use crate::engine::Command;
+    use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
-    use fanctl_core::config::Config;
+    use fanctl_core::config::{Config, FunctionKind};
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
-    /// A plausible demo status, some ticks in, for the live cells and the graph's markers.
-    fn demo_status(app: &mut FanApp) {
-        let mut demo = DemoStatus::new(app.edit.clone());
-        let mut block = demo.poll().unwrap();
-        for _ in 0..12 {
-            block = demo.poll().unwrap();
+    /// Feeds `ticks` seconds of demo readings into `app`, ending at `now_ms`.
+    fn prime(app: &mut FanApp, demo: &mut DemoStatus, ticks: u64, now_ms: u64) {
+        let start = now_ms.saturating_sub(ticks * 1000);
+        for k in 0..ticks {
+            let mut block = demo.poll().unwrap();
+            let at = start + (k + 1) * 1000;
+            block.unix_ms = at;
+            app.step_for_test(Some(block), at);
         }
-        app.status = Some(block);
     }
 
-    fn render(app: &mut FanApp, section: usize, name: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
-        app.section = section;
-        demo_status(app);
-        app.pal = if dark { mdshared_ui::theme::DARK } else { mdshared_ui::theme::LIGHT };
+    fn fresh_app() -> FanApp {
+        FanApp::new(
+            Config::balanced(),
+            false,
+            None,
+            Box::new(DemoStatus::new(Config::balanced())),
+            None,
+        )
+    }
+
+    fn render(app: &mut FanApp, page: Page, name: &str, dark: bool, dir: &std::path::Path, size: (f32, f32)) {
+        app.go_to_page(page);
+        app.set_theme_for_test(dark);
         let (w, h) = size;
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);
         let mut gfx = Gfx::new();
@@ -36,38 +48,85 @@ mod render {
         println!("{}", path.display());
     }
 
-    fn app() -> FanApp {
-        FanApp::new(
-            Config::balanced(),
-            false,
-            None,
-            Box::new(DemoStatus::new(Config::balanced())),
-            None,
-        )
+    /// Two edits pending on the Case profile, matching the Curves and Sensors mockups.
+    fn make_case_edits(app: &mut FanApp, now: u64) {
+        app.edit.profiles[2].speed_profile[4].1 = 60;
+        if let FunctionKind::Standard { deviance, .. } = &mut app.edit.profiles[2].function.kind {
+            *deviance = Some(2.5);
+        }
+        app.refresh_edits_for_test(now);
     }
 
     #[test]
-    #[ignore = "writes the sections' PNGs for visual review"]
+    #[ignore = "writes every screen's PNGs for visual review"]
     fn shots() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
         std::fs::create_dir_all(&dir).unwrap();
-        let min = (760.0, 600.0); // the host's minimum window size
-        for (dark, suffix) in [(false, ""), (true, "-dark")] {
-            // A fresh app per palette: the widgets' text is synced at construction.
-            let mut a = app();
-            render(&mut a, 0, &format!("overview{suffix}"), dark, &dir, (W, H));
-            render(&mut a, 1, &format!("curves{suffix}"), dark, &dir, (W, H));
-            render(&mut a, 2, &format!("sensors{suffix}"), dark, &dir, (W, H));
-            // The mix sensor's editor: kind, mix function, source chips, add-source dropdown.
-            a.select_sensor(2); // "CPU+GPU Avg", a mix
-            render(&mut a, 2, &format!("sensors-mix{suffix}"), dark, &dir, (W, H));
-            render(&mut a, 3, &format!("channels{suffix}"), dark, &dir, (W, H));
-            // The minimum window size: everything still laid out, nothing over the footer.
-            let mut m = app();
-            render(&mut m, 0, &format!("overview-min{suffix}"), dark, &dir, min);
-            render(&mut m, 1, &format!("curves-min{suffix}"), dark, &dir, min);
-            render(&mut m, 2, &format!("sensors-min{suffix}"), dark, &dir, min);
-            render(&mut m, 3, &format!("channels-min{suffix}"), dark, &dir, min);
+        let sizes = [("", (W, H)), ("-min", (MIN_W, MIN_H))];
+
+        for (dark, theme) in [(false, ""), (true, "-dark")] {
+            for (size_tag, size) in sizes {
+                let tag = format!("{size_tag}{theme}");
+
+                // 1. Overview (running, with a full minute of history for the drift caption).
+                let now = logic::unix_now_ms();
+                let mut a = fresh_app();
+                let mut demo = DemoStatus::new(Config::balanced());
+                prime(&mut a, &mut demo, 65, now);
+                render(&mut a, Page::Overview, &format!("overview{tag}"), dark, &dir, size);
+
+                // 2. Overview (stopped / engine not running).
+                let now = logic::unix_now_ms();
+                let mut stopped = fresh_app();
+                stopped.step_for_test(None, now);
+                render(&mut stopped, Page::Overview, &format!("overview-stopped{tag}"), dark, &dir, size);
+
+                // 3. Overview (paused).
+                let now = logic::unix_now_ms();
+                let mut paused = fresh_app();
+                let mut demo_p = DemoStatus::new(Config::balanced());
+                prime(&mut paused, &mut demo_p, 62, now - 2000);
+                demo_p.command(Command::Pause).unwrap();
+                prime(&mut paused, &mut demo_p, 2, now);
+                render(&mut paused, Page::Overview, &format!("overview-paused{tag}"), dark, &dir, size);
+
+                // 4. Overview (sensor missing: GPU core stopped 42 s ago).
+                let now = logic::unix_now_ms();
+                let mut missing = fresh_app();
+                let mut demo_m = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 21);
+                prime(&mut missing, &mut demo_m, 62, now);
+                render(
+                    &mut missing,
+                    Page::Overview,
+                    &format!("overview-sensor-missing{tag}"),
+                    dark,
+                    &dir,
+                    size,
+                );
+
+                // 5. Curves (Case profile with 2 unsaved changes).
+                let now = logic::unix_now_ms();
+                let mut curves = fresh_app();
+                let mut demo_c = DemoStatus::new(Config::balanced());
+                prime(&mut curves, &mut demo_c, 65, now);
+                curves.show_profile(2);
+                make_case_edits(&mut curves, now);
+                render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
+
+                // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
+                render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);
+                curves.select_sensor(3); // Case Temp (Mix)
+                render(&mut curves, Page::Sensors, &format!("sensors-mix{tag}"), dark, &dir, size);
+
+                // 7. Fans (with an active Identify countdown on Back).
+                let now = logic::unix_now_ms();
+                let mut fans = fresh_app();
+                let mut demo_f = DemoStatus::new(Config::balanced());
+                prime(&mut fans, &mut demo_f, 12, now - 2000);
+                demo_f.command(Command::Identify(2)).unwrap();
+                prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s
+                render(&mut fans, Page::Fans, &format!("fans{tag}"), dark, &dir, size);
+            }
         }
     }
 }

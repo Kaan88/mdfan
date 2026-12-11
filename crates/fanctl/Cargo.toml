@@ -14,7 +14,15 @@ fanctl-core = { path = "../fanctl-core" }
 mdshared-app = { workspace = true }
 mdshared-text = { workspace = true }
 mdshared-ui = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+windows-sys = { workspace = true, features = [
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints.clippy]
 all = "warn"
+
+[build-dependencies]
+embed-resource = "3"

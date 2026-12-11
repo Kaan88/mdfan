@@ -1,11 +1,14 @@
-//! `fanctl`: the fan control UI. One host window over the config in
-//! `%APPDATA%\fanctl\config.toml` and the engine's shared status block. `--demo` feeds the
-//! same window from an in-process fake status block, so the UI runs without the engine.
-//! `--seconds N` closes the window after N seconds (a smoke run). The process exits when the
-//! window closes.
+//! `mdfan`: the fan control window. One host window over the config in
+//! `%APPDATA%\mdfan\config.toml` and the engine's shared status block. `--demo` feeds the same
+//! window from an in-process fake engine, so it runs without the engine. `--seconds N` closes the
+//! window after N seconds (a smoke run). The process exits when the window closes.
+//!
+//! Nothing here touches hardware: the window reads the engine's status block and posts it three
+//! messages; reading the sensors and writing the fans is the engine's.
 
 mod app;
 mod demo;
+mod engine;
 mod logic;
 #[cfg(test)]
 mod shots;
@@ -14,8 +17,8 @@ mod shm;
 use fanctl_core::config::{Config, config_path};
 use mdshared_ui::host;
 
-use crate::logic::{expand_channels};
 use crate::app::{FanApp, host_config};
+use crate::logic::{BuiltIn, expand_channels};
 use crate::shm::{ShmStatus, StatusSource};
 
 /// What the startup found, shown in the footer.
@@ -53,39 +56,55 @@ fn load() -> Loaded {
     }
 }
 
-fn main() {
-    let mut demo = false;
-    let mut seconds: Option<u64> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--demo" => demo = true,
-            "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
-            other => eprintln!("fanctl: unknown argument {other:?} (use --demo, --seconds N)"),
+/// The command line: `--demo`, `--demo-missing cpu|gpu` (the demo loses that reading), and
+/// `--seconds N`.
+struct Args {
+    demo: bool,
+    missing: Option<BuiltIn>,
+    seconds: Option<u64>,
+}
+
+fn parse_args() -> Args {
+    let mut args = Args { demo: false, missing: Option::None, seconds: None };
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--demo" => args.demo = true,
+            "--demo-missing" => match iter.next().as_deref() {
+                Some("cpu") => args.missing = Some(BuiltIn::Cpu),
+                Some("gpu") => args.missing = Some(BuiltIn::Gpu),
+                other => eprintln!("mdfan: --demo-missing takes cpu or gpu, not {other:?}"),
+            },
+            "--seconds" => args.seconds = iter.next().and_then(|s| s.parse().ok()),
+            other => eprintln!("mdfan: unknown argument {other:?} (use --demo, --demo-missing <cpu|gpu>, --seconds N)"),
         }
     }
+    args
+}
 
+fn main() {
+    let args = parse_args();
     let loaded = load();
-    let config = Loaded {
-        config: Config {
-            channels: expand_channels(loaded.config.channels),
-            ..loaded.config
-        },
-        fresh: loaded.fresh,
-        error: loaded.error,
+    let config = Config {
+        channels: expand_channels(loaded.config.channels),
+        ..loaded.config
     };
+    let missing = args.missing.filter(|_| args.demo);
 
-    let source: Box<dyn StatusSource> = if demo {
-        Box::new(demo::DemoStatus::new(config.config.clone()))
+    let source: Box<dyn StatusSource> = if args.demo {
+        match missing {
+            Some(which) => Box::new(demo::DemoStatus::losing(config.clone(), Some(which), 6)),
+            None => Box::new(demo::DemoStatus::new(config.clone())),
+        }
     } else {
         Box::new(ShmStatus::new())
     };
-    let app = FanApp::new(config.config, config.fresh, config.error, source, seconds)
-        .with_place(mdshared_app::settings::default_settings_path("fanctl"));
+    let app = FanApp::new(config, loaded.fresh, loaded.error, source, args.seconds)
+        .with_place(mdshared_app::settings::default_settings_path("mdfan"));
 
-    let title = if demo { "fanctl (demo)" } else { "fanctl" };
+    let title = if args.demo { "mdfan (demo)" } else { "mdfan" };
     if let Err(e) = host::run(host_config(title), app) {
-        eprintln!("fanctl: {e}");
+        eprintln!("mdfan: {e}");
         std::process::exit(1);
     }
 }

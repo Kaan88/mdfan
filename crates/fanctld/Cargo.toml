@@ -27,3 +27,6 @@ windows-sys = { workspace = true, features = [
 
 [lints.clippy]
 all = "warn"
+
+[build-dependencies]
+embed-resource = "3"

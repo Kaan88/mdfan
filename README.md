@@ -115,7 +115,10 @@ fake board; the first hardware run is the owner's.
 ## Building and running
 
 Requirements: Windows 10/11 x64, Rust (edition 2024), and the [PawnIO](https://github.com/namazso/PawnIO) driver
-installed. Hardware access needs **administrator** rights; building and the window's `--demo` mode do not.
+installed. Hardware access needs **administrator** rights; building and the window's `--demo` mode do not. Embedding
+the brand icon in the two exes needs the MSVC resource compiler (`rc.exe`, which the Windows SDK installed alongside
+the MSVC Rust toolchain has); without it the build still works, and both programs run without their icon, with a
+`cargo:warning` to say so.
 
 ```
 cargo build --release

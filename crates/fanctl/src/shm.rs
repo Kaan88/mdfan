@@ -13,6 +13,8 @@ use windows_sys::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
 };
 
+use crate::engine::{self, Command};
+
 /// How often the UI retries opening the section while the engine has not made it.
 pub const OPEN_RETRY: Duration = Duration::from_secs(2);
 
@@ -21,6 +23,13 @@ pub trait StatusSource {
     /// One read per tick: a consistent copy of the block, or `None` when there is none to read
     /// (the section missing, or a block that kept torn for every attempt).
     fn poll(&mut self) -> Option<StatusBlock>;
+
+    /// Asks the engine to do something. By default the message is posted to the engine's
+    /// window ([`engine::post`]); the demo's fake engine simulates it instead. `Err` says why
+    /// nothing was sent.
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        engine::post(command)
+    }
 }
 
 /// The engine's shared memory, opened lazily.

@@ -1,216 +1,1589 @@
-//! The pure logic of the UI: status-to-row formatting, the engine state line, and the curve
-//! editor's geometry. No painter, no window, no clock (times and statuses come in as
-//! arguments), so every rule of the interface is testable here.
+//! The pure logic of the window: what each page shows and what each edit means, worked out from
+//! the config and the status block. No painter, no window and no clock (the time comes in as an
+//! argument), so every rule of the interface is testable here.
+//!
+//! The window keeps one model of the Overview, built from these functions, and draws it; a tick
+//! rebuilds the model, compares it with the old one and asks for the redraw of what differs.
+//! Nothing here talks to the engine or reads a file.
 
-use fanctl_core::config::{Channel, Config, PUMP_CHANNEL};
+use std::collections::VecDeque;
+
+use fanctl_core::config::{
+    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, PUMP_CHANNEL,
+    PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE,
+};
+use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::status::{EngineState, StatusBlock};
+use mdshared_ui::controls::display::StatusTone;
 use mdshared_ui::gfx::Rect;
+use mdshared_ui::infobar::{ActionKind, Severity};
 
-/// The engine's last tick may be this many ms old before the UI says "engine not running".
+/// How long the window trusts the engine's last tick, at least, in ms. A block older than the
+/// greater of this and three of the engine's poll intervals is stale: a tick may be late by
+/// whole intervals by design (the config allows a 5 s poll, as long as this grace), and a fixed
+/// 5 s would flap the Overview to "engine not running" between its own ticks.
 pub const STALE_MS: u64 = 5000;
 
-/// The host reports a wheel turn as notches × [`WHEEL_LINE`], touchpad fractions included.
+/// Readings kept for the sparklines: two minutes at one poll a second.
+pub const HISTORY: usize = 120;
+
+/// The host reports a wheel turn as notches times this many logical px.
 pub const WHEEL_LINE: f32 = 48.0;
 
-// ---- status to text ---------------------------------------------------------------------------
+// ---- the window's grid ------------------------------------------------------------------------
 
-/// A temperature as the Overview shows it.
-pub fn temp_text(v: f32) -> String {
-    if v.is_nan() {
-        "\u{2014}".to_string() // em dash: no value
+/// The window's size (logical px).
+pub const W: f32 = 1100.0;
+pub const H: f32 = 720.0;
+/// The smallest window the host allows.
+pub const MIN_W: f32 = 860.0;
+pub const MIN_H: f32 = 600.0;
+/// The title row, the navigation rail, the footer strip and a page's padding.
+pub const TITLE: f32 = 48.0;
+pub const RAIL: f32 = 200.0;
+pub const FOOTER: f32 = 56.0;
+pub const PAD: f32 = 24.0;
+
+/// The card a page is drawn on: from the rail's edge and under the title row to the window's
+/// edges. Its right and bottom corners run off the window, so only the top-left one is round.
+pub fn content_rect(w: f32, h: f32) -> Rect {
+    Rect::new(RAIL, TITLE, (w - RAIL).max(0.0), (h - TITLE).max(0.0))
+}
+
+/// A page's own width: the card less a padding on each side.
+pub fn page_width(w: f32) -> f32 {
+    (w - RAIL - 2.0 * PAD).max(0.0)
+}
+
+/// The top of the footer strip on a window `h` tall.
+pub const fn footer_top(h: f32) -> f32 {
+    h - FOOTER
+}
+
+/// Whether two rectangles share a pixel.
+#[cfg(test)]
+pub fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// The smallest rectangle holding both.
+pub fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+// ---- the pages --------------------------------------------------------------------------------
+
+/// The four pages, in the rail's order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Page {
+    Overview,
+    Curves,
+    Sensors,
+    Fans,
+}
+
+impl Page {
+    pub const ALL: [Page; 4] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans];
+
+    /// The page's place in the rail.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::Curves => "Curves",
+            Page::Sensors => "Sensors",
+            Page::Fans => "Fans",
+        }
+    }
+
+    /// Whether the page edits the config, and so has the Apply/Revert footer.
+    pub const fn edits(self) -> bool {
+        !matches!(self, Page::Overview)
+    }
+}
+
+/// The board mdfan reads, as the Overview's heading says it. The status block carries no board
+/// name, so this is the one board the hardware crate accepts; a fork for another board changes
+/// this line and [`HEADERS`].
+pub const BOARD: &str = "MSI MPG Z790 Carbon WiFi \u{b7} NCT6687D";
+
+/// The fan headers of the board, by channel index.
+pub const HEADERS: [&str; CHANNEL_COUNT] = [
+    "CPU_FAN",
+    "PUMP_FAN",
+    "SYS_FAN1",
+    "SYS_FAN2",
+    "SYS_FAN3",
+    "SYS_FAN4",
+    "SYS_FAN5",
+    "SYS_FAN6",
+];
+
+/// The header of channel `index` on the board.
+pub const fn header(index: usize) -> &'static str {
+    if index < HEADERS.len() {
+        HEADERS[index]
     } else {
-        format!("{v:.1} \u{b0}C")
+        "Channel"
     }
 }
 
-/// A duty in percent as the Overview shows it.
-pub fn pct_text(v: f32) -> String {
-    if v.is_nan() {
-        "\u{2014}".to_string()
-    } else {
-        format!("{v:.0} %")
-    }
+/// The name of a header the config lists no entry for.
+pub fn spare_name(index: usize) -> String {
+    format!("Channel {index}")
 }
 
-/// The PWM register (0..=255) as a duty percentage.
-pub fn pwm_text(raw: u8) -> String {
-    format!("{:.1} %", f32::from(raw) / 2.55)
+/// The channel entry of header `index`, or `None` when the config lists none.
+pub fn channel_of(config: &Config, index: usize) -> Option<&Channel> {
+    config.channels.iter().find(|c| usize::from(c.index) == index)
 }
 
-/// RPM cell: the three tach-less fans show "no tach" while the engine controls them.
-pub fn rpm_text(rpm: u16, controlled: bool, running: bool) -> String {
-    if rpm == 0 && controlled && running {
-        "no tach".to_string()
-    } else {
-        rpm.to_string()
-    }
+// ---- the engine state -------------------------------------------------------------------------
+
+/// What the window knows of the engine from its status block.
+#[derive(Clone, PartialEq, Debug)]
+pub enum EngineView {
+    /// Driving the fans.
+    Running,
+    /// Driving the fans on the last good config: the file on disk was refused. The message says
+    /// why.
+    ConfigError(String),
+    /// Running, but the fans are with the BIOS until it resumes. The message says why.
+    Paused(String),
+    /// Waiting for the first GPU reading; no fan is taken yet.
+    Starting,
+    /// The engine runs but could not read the hardware: nothing is controlled.
+    Failed(String),
+    /// No fresh block: the engine is not running, or it stopped.
+    Off,
 }
 
-/// One row of the Overview's channel table.
-pub struct ChannelRow {
-    pub name: String,
-    pub profile: String,
-    pub target: String,
-    pub applied: String,
-    pub pwm: String,
-    pub rpm: String,
-    pub mode: String,
-}
-
-/// The Overview's eight channel rows: names and profiles from the config, the live cells from
-/// the status block. A channel missing from the config shows as `Channel <i>` (BIOS).
-pub fn channel_rows(config: &Config, status: &StatusBlock) -> Vec<ChannelRow> {
-    let running = status.state() == EngineState::Running;
-    let mut rows = Vec::with_capacity(fanctl_core::config::CHANNEL_COUNT);
-    for (i, st) in status.channels.iter().enumerate() {
-        let index = i as u8;
-        let channel = config.channels.iter().find(|c| c.index == index);
-        let profile = channel.map_or_else(|| "BIOS".to_string(), |c| {
-            c.profile.clone().unwrap_or_else(|| "BIOS".into())
-        });
-        rows.push(ChannelRow {
-            name: channel.map_or_else(|| format!("Channel {index}"), |c| c.name.clone()),
-            profile,
-            target: pct_text(st.target_duty),
-            applied: pct_text(st.applied_duty),
-            pwm: pwm_text(st.pwm_raw),
-            rpm: rpm_text(st.rpm, st.controlled == 1, running),
-            mode: if st.manual == 1 { "manual" } else { "auto" }.to_string(),
-        });
-    }
-    rows
-}
-
-/// The Overview's temperature lines: (name, value) for CPU package, GPU core and every custom
-/// sensor the engine reports.
-pub fn sensor_lines(status: &StatusBlock) -> Vec<(String, String)> {
-    let mut lines = vec![
-        (
-            "CPU package".to_string(),
-            temp_text(status.cpu_package),
-        ),
-        ("GPU core".to_string(), temp_text(status.gpu_core)),
-    ];
-    for (name, value) in status.sensors() {
-        lines.push((name.to_string(), temp_text(value)));
-    }
-    lines
-}
-
-/// A profile sensor's current temperature: the built-ins by field, custom sensors by name.
-pub fn sensor_value(status: &StatusBlock, sensor: &str) -> f32 {
-    use fanctl_core::config::{SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE};
-    match sensor {
-        SOURCE_CPU_PACKAGE => status.cpu_package,
-        SOURCE_GPU_CORE => status.gpu_core,
-        _ => status
-            .sensors()
-            .find(|(n, _)| *n == sensor)
-            .map_or(f32::NAN, |(_, v)| v),
-    }
-}
-
-/// The engine state line: `running`, `config error` with the message, `failed`, `stopped`, or
-/// `engine not running` when there is no status block or its last tick is older than
-/// [`STALE_MS`]. `now_unix_ms` is the wall clock of this call.
-pub fn engine_line(status: Option<&StatusBlock>, now_unix_ms: u64) -> String {
+/// The engine state a status block describes. `now_unix_ms` is the wall clock of this call and
+/// `poll_interval_ms` the config's poll interval: a block whose last tick is older than
+/// [`STALE_MS`] or three intervals, whichever is longer, is `Off`, as is none at all.
+pub fn engine_view(status: Option<&StatusBlock>, now_unix_ms: u64, poll_interval_ms: u32) -> EngineView {
     let Some(block) = status else {
-        return "engine not running".to_string();
+        return EngineView::Off;
     };
-    if is_stale(block, now_unix_ms) {
-        return "engine not running".to_string();
+    let grace = STALE_MS.max(u64::from(poll_interval_ms) * 3);
+    if block.unix_ms.abs_diff(now_unix_ms) > grace {
+        return EngineView::Off;
     }
+    let message = || block.message().trim().to_string();
     match block.state() {
-        EngineState::Running => "running".to_string(),
-        EngineState::ConfigError => {
-            let message = block.message();
-            if message.is_empty() {
-                "config error".to_string()
-            } else {
-                format!("config error: {message}")
+        EngineState::Running => EngineView::Running,
+        EngineState::ConfigError => EngineView::ConfigError(message()),
+        EngineState::Paused => EngineView::Paused(message()),
+        EngineState::Starting => EngineView::Starting,
+        EngineState::Failed => EngineView::Failed(message()),
+        EngineState::Stopped => EngineView::Off,
+    }
+}
+
+/// Why the engine last stopped, when the block it left behind says: the message of a block whose
+/// state is `Stopped`, if it has one.
+pub fn stopped_message(status: Option<&StatusBlock>) -> Option<String> {
+    let block = status?;
+    let message = block.message().trim();
+    (block.state() == EngineState::Stopped && !message.is_empty()).then(|| message.to_string())
+}
+
+impl EngineView {
+    /// The engine is driving the fans, and reading the sensors for them.
+    pub fn controlling(&self) -> bool {
+        matches!(self, EngineView::Running | EngineView::ConfigError(_))
+    }
+
+    /// The engine publishes a fresh block.
+    pub fn alive(&self) -> bool {
+        !matches!(self, EngineView::Off)
+    }
+
+    /// The engine publishes a fresh block and reads the hardware, so the window may show the
+    /// live readings it carries: every state but `Failed` (whose engine could not open the
+    /// hardware, so its block carries no readings) and `Off`.
+    pub fn reading(&self) -> bool {
+        !matches!(self, EngineView::Failed(_) | EngineView::Off)
+    }
+
+    /// The header's "Pause control" may be used.
+    pub fn can_pause(&self) -> bool {
+        self.controlling()
+    }
+
+    /// The banner's "Resume" may be used.
+    pub fn can_resume(&self) -> bool {
+        matches!(self, EngineView::Paused(_))
+    }
+}
+
+/// How the header says the engine is, as a chip.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Badge {
+    pub label: String,
+    pub tone: StatusTone,
+}
+
+/// The header's chip for an engine state. `None` with no engine: the banner says it instead.
+pub fn badge(view: &EngineView, missing: &[BuiltIn]) -> Option<Badge> {
+    let (label, tone) = match view {
+        EngineView::Off => return None,
+        EngineView::Running if missing.is_empty() => ("Engine running", StatusTone::Success),
+        EngineView::Running => ("Running on failsafe", StatusTone::Warning),
+        EngineView::ConfigError(_) => ("Config error", StatusTone::Warning),
+        EngineView::Paused(_) => ("Paused", StatusTone::Warning),
+        EngineView::Starting => ("Starting", StatusTone::Info),
+        EngineView::Failed(_) => ("Failed", StatusTone::Error),
+    };
+    Some(Badge { label: label.to_string(), tone })
+}
+
+/// "polling every 1 s": the engine's tick as the header says it.
+pub fn poll_text(poll_interval_ms: u32) -> String {
+    if poll_interval_ms.is_multiple_of(1000) {
+        format!("polling every {} s", poll_interval_ms / 1000)
+    } else {
+        format!("polling every {poll_interval_ms} ms")
+    }
+}
+
+// ---- a lost sensor ----------------------------------------------------------------------------
+
+/// The two temperatures read straight from the hardware.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BuiltIn {
+    Cpu,
+    Gpu,
+}
+
+impl BuiltIn {
+    pub const BOTH: [BuiltIn; 2] = [BuiltIn::Cpu, BuiltIn::Gpu];
+
+    /// The config's name of the source.
+    pub const fn source(self) -> &'static str {
+        match self {
+            BuiltIn::Cpu => SOURCE_CPU_PACKAGE,
+            BuiltIn::Gpu => SOURCE_GPU_CORE,
+        }
+    }
+
+    /// How the window names it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            BuiltIn::Cpu => "CPU package",
+            BuiltIn::Gpu => "GPU core",
+        }
+    }
+
+    /// The reading in a status block (NaN when it is missing).
+    pub fn value(self, status: &StatusBlock) -> f32 {
+        match self {
+            BuiltIn::Cpu => status.cpu_package,
+            BuiltIn::Gpu => status.gpu_core,
+        }
+    }
+
+    /// Its place in the window's per-reading tables.
+    pub const fn at(self) -> usize {
+        self as usize
+    }
+}
+
+/// The built-in readings a controlling engine reports as missing. Only while the engine drives
+/// the fans: at start it waits for the first GPU reading, which is not a loss, and when it is
+/// off nothing reports anything.
+pub fn missing_builtins(view: &EngineView, status: Option<&StatusBlock>) -> Vec<BuiltIn> {
+    let Some(block) = status.filter(|_| view.controlling()) else {
+        return Vec::new();
+    };
+    BuiltIn::BOTH.into_iter().filter(|b| b.value(block).is_nan()).collect()
+}
+
+/// The derived sensors (by their place in the config) that read `source`, through other
+/// sensors: a mix of an average of `source` is one of them. The answer comes from the config's
+/// own sources, so it holds whatever the engine reports for them.
+pub fn sensors_reading(config: &Config, source: &str) -> Vec<usize> {
+    let sensors = &config.sensors;
+    let mut reads = vec![false; sensors.len()];
+    // Each pass reaches one sensor further down the chain, so one pass more than there are
+    // sensors reaches the end of any chain; a cycle (which the validation refuses) stops adding.
+    for _ in 0..=sensors.len() {
+        let mut changed = false;
+        for (i, sensor) in sensors.iter().enumerate() {
+            if reads[i] {
+                continue;
+            }
+            let reads_source = sensor.kind.sources().iter().any(|s| {
+                *s == source
+                    || sensors
+                        .iter()
+                        .position(|other| other.name == *s)
+                        .is_some_and(|j| reads[j])
+            });
+            if reads_source {
+                reads[i] = true;
+                changed = true;
             }
         }
-        EngineState::Failed => "failed".to_string(),
-        EngineState::Stopped => "stopped".to_string(),
-        EngineState::Starting => "starting".to_string(),
-        EngineState::Paused => match block.message() {
-            "" => "paused".to_string(),
-            message => format!("paused: {message}"),
-        },
-    }
-}
-
-/// Whether the engine line's text would change between two blocks, without formatting the two
-/// strings: the state word, the message bytes, or a crossing of the staleness bound. The tick
-/// asks this every second.
-pub fn engine_changed(old: Option<&StatusBlock>, new: Option<&StatusBlock>, now_unix_ms: u64) -> bool {
-    match (old, new) {
-        (None, None) => false,
-        (Some(a), Some(b)) => {
-            a.state != b.state
-                || a.message != b.message
-                || is_stale(a, now_unix_ms) != is_stale(b, now_unix_ms)
+        if !changed {
+            break;
         }
-        _ => true,
     }
+    (0..sensors.len()).filter(|&i| reads[i]).collect()
 }
 
-fn is_stale(block: &StatusBlock, now_unix_ms: u64) -> bool {
-    block.unix_ms.abs_diff(now_unix_ms) > STALE_MS
+/// Whether the sensor at `index` reads `source`, through other sensors.
+pub fn sensor_reads(config: &Config, index: usize, source: &str) -> bool {
+    index < config.sensors.len() && sensors_reading(config, source).contains(&index)
 }
 
-/// Whether Apply may fire: only with unsaved changes. The button is drawn disabled and is no
-/// Tab stop otherwise, and this is the rule its activation checks too.
-pub fn apply_enabled(dirty: bool) -> bool {
-    dirty
-}
-
-/// The footer's state line. A load error keeps its place in front of the save state until a
-/// save succeeds clears it: the file on disk is not the UI's, and the user should keep seeing
-/// why.
-pub fn footer_state(dirty: bool, fresh: bool, load_error: Option<&str>) -> String {
-    let state = if dirty {
-        "unsaved changes"
-    } else if fresh {
-        "not saved yet"
-    } else {
-        "saved"
+/// Renames the sensor at `index` to `to`, rewriting what reads it by name: the profiles that
+/// use it as their input and the mixes that take it as a source. A rename to the same name is
+/// no change, and an index past the last sensor does nothing.
+pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
+    let Some(old) = config.sensors.get(index).map(|s| s.name.clone()) else {
+        return;
     };
-    match load_error {
-        Some(error) => format!("{error} \u{2014} {state}"),
-        None => state.to_string(),
+    if old == to {
+        return;
+    }
+    config.sensors[index].name = to.to_string();
+    for profile in &mut config.profiles {
+        if profile.sensor == old {
+            profile.sensor = to.to_string();
+        }
+    }
+    for sensor in &mut config.sensors {
+        if let SensorKind::Mix { sources, .. } = &mut sensor.kind {
+            for source in sources.iter_mut() {
+                if *source == old {
+                    *source = to.to_string();
+                }
+            }
+        }
     }
 }
 
-/// Splits the host's wheel delta (`notches × WHEEL_LINE`, a touchpad's device fractions
-/// included) into whole notches to step a number field by, and the fraction kept for the next
-/// turn. A wheel reports whole multiples; a touchpad's halves and quarters accumulate until a
-/// whole notch is reached.
-pub fn wheel_notches(dy: f32, remainder: f32) -> (f32, f32) {
-    let total = dy / WHEEL_LINE + remainder;
-    let whole = total.trunc();
-    (whole, total - whole)
+/// The first lost reading that the profile at `index` reads, straight from the hardware or
+/// through a derived sensor: the engine counts that reading as 100 °C, so the profile's fans
+/// are on the failsafe.
+pub fn profile_lost(config: &Config, index: usize, missing: &[BuiltIn]) -> Option<BuiltIn> {
+    let profile = config.profiles.get(index)?;
+    missing.iter().copied().find(|&lost| {
+        profile.sensor == lost.source()
+            || config
+                .sensors
+                .iter()
+                .position(|sensor| sensor.name == profile.sensor)
+                .is_some_and(|i| sensors_reading(config, lost.source()).contains(&i))
+    })
 }
 
-/// The wall clock in milliseconds since the Unix epoch.
-pub fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+/// The profiles the config's channels use, by their place in the config, in header order and
+/// once each.
+pub fn profiles_in_use(config: &Config) -> Vec<usize> {
+    let mut used: Vec<usize> = Vec::new();
+    for index in 0..CHANNEL_COUNT {
+        let profile = channel_of(config, index)
+            .and_then(|channel| channel.profile.as_deref())
+            .and_then(|name| config.profiles.iter().position(|p| p.name == name));
+        if let Some(k) = profile
+            && !used.contains(&k)
+        {
+            used.push(k);
+        }
+    }
+    used
 }
 
-// ---- curve editor geometry --------------------------------------------------------------------
+/// A reading and the wall clock (ms) it was seen at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LastReading {
+    pub value: f32,
+    pub at_ms: u64,
+}
 
-/// The graph's axes: 20..110 °C across, 0..100 % down.
+/// The last good reading of one source that the window saw.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Watch {
+    pub last: Option<LastReading>,
+}
+
+impl Watch {
+    /// Notes `value` seen at `now_ms`. A missing reading (NaN) notes nothing.
+    pub fn observe(&mut self, value: f32, now_ms: u64) {
+        if value.is_finite() {
+            self.last = Some(LastReading { value, at_ms: now_ms });
+        }
+    }
+
+    /// How long ago the last good reading was seen, if there was one.
+    pub fn ago_ms(&self, now_ms: u64) -> Option<u64> {
+        self.last.map(|last| now_ms.saturating_sub(last.at_ms))
+    }
+}
+
+/// A duration as a person reads it: "42 s", "3 min", "2 h".
+pub fn ago_text(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{} h", s / 3600)
+    }
+}
+
+// ---- the histories ----------------------------------------------------------------------------
+
+/// The last [`HISTORY`] readings of one sensor, oldest first. A missing reading is a NaN: the
+/// sparkline breaks there instead of joining across a gap.
+#[derive(Clone, PartialEq, Debug)]
+pub struct History {
+    samples: VecDeque<f32>,
+    cap: usize,
+}
+
+impl History {
+    pub fn new(cap: usize) -> History {
+        History { samples: VecDeque::with_capacity(cap), cap: cap.max(2) }
+    }
+
+    pub fn push(&mut self, value: f32) {
+        while self.samples.len() >= self.cap {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(value);
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// The reading at `i` from the oldest (0), whether or not it is a number.
+    pub fn at(&self, i: usize) -> Option<f32> {
+        self.samples.get(i).copied()
+    }
+
+    /// The reading `back` places before the newest (0 is the newest).
+    pub fn ago(&self, back: usize) -> Option<f32> {
+        self.samples.len().checked_sub(1 + back).and_then(|i| self.samples.get(i).copied())
+    }
+
+    /// The newest reading.
+    #[cfg(test)]
+    pub fn last(&self) -> Option<f32> {
+        self.samples.back().copied()
+    }
+
+    /// The newest reading less the one `back` places before it, when both are readings (a
+    /// missing one in between is no drift).
+    pub fn drift(&self, back: usize) -> Option<f32> {
+        match (self.ago(0), self.ago(back)) {
+            (Some(newest), Some(old)) if newest.is_finite() && old.is_finite() => Some(newest - old),
+            _ => None,
+        }
+    }
+
+    /// The least and greatest reading, padded by 15 % (at least a degree either way), so a flat
+    /// line is not drawn as a cliff. `None` with no readings.
+    pub fn span(&self) -> Option<(f32, f32)> {
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &v in &self.samples {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !lo.is_finite() {
+            return None;
+        }
+        let pad = ((hi - lo) * 0.15).max(1.0);
+        Some((lo - pad, hi + pad))
+    }
+}
+
+/// One [`History`] per name: the two hardware readings and every derived sensor the engine
+/// reports.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Histories {
+    slots: Vec<(String, History)>,
+}
+
+impl Histories {
+    pub fn new() -> Histories {
+        Histories { slots: Vec::new() }
+    }
+
+    /// The slot of `name`, made if there is none yet.
+    pub fn slot(&mut self, name: &str) -> usize {
+        if let Some(i) = self.slots.iter().position(|(n, _)| n == name) {
+            return i;
+        }
+        self.slots.push((name.to_string(), History::new(HISTORY)));
+        self.slots.len() - 1
+    }
+
+    pub fn get(&self, slot: usize) -> Option<&History> {
+        self.slots.get(slot).map(|(_, history)| history)
+    }
+
+    pub fn push(&mut self, slot: usize, value: f32) {
+        if let Some((_, history)) = self.slots.get_mut(slot) {
+            history.push(value);
+        }
+    }
+
+    /// Forgets the names that are not in `names` (a sensor that was renamed or removed).
+    pub fn retain(&mut self, names: &[&str]) {
+        self.slots.retain(|(name, _)| names.contains(&name.as_str()));
+    }
+}
+
+// ---- what the Overview shows ------------------------------------------------------------------
+
+/// A tile whose source is lost.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Loss {
+    /// The last reading before the source was lost, if this window saw one.
+    pub last: Option<LastReading>,
+    /// How long ago that was, if there was one.
+    pub ago_ms: Option<u64>,
+}
+
+/// One temperature tile: a hardware reading or a derived sensor.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Tile {
+    /// "CPU package", or the sensor's name.
+    pub label: String,
+    /// "Time average \u{b7} 20 s" for a derived sensor; empty for a hardware reading.
+    pub kind: String,
+    /// The reading now, when there is one.
+    pub value: Option<f32>,
+    /// The source is lost while the engine drives the fans with it.
+    pub lost: Option<Loss>,
+    /// A line under a missing value saying why it is missing; empty beside a reading or a loss.
+    pub hint: String,
+    /// The lost hardware reading this sensor reads, so the engine counts it as 100 °C.
+    pub failsafe: Option<BuiltIn>,
+    /// Where the sparkline's readings are, and how many it holds (a new one redraws it).
+    pub slot: usize,
+    pub samples: usize,
+}
+
+/// How fast a fan turns, as a row says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Speed {
+    Rpm(u16),
+    /// The header's tach reads nothing while the engine reads the hardware.
+    NoTach,
+    /// Nothing to show: no engine that reads the hardware is publishing.
+    None,
+}
+
+/// The duty a row shows, and who is writing it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Duty {
+    /// The engine drives this header: the duty it wrote this tick (`applied_duty`), in percent.
+    Engine(f32),
+    /// The BIOS has this header while an engine that reads the hardware is alive (paused, or a
+    /// header the config gives no profile): the BIOS's own PWM register (`pwm_raw`), in percent.
+    Bios(f32),
+    /// Nothing to show: the header is not driven and no engine is publishing readings.
+    None,
+}
+
+/// The ink family of a row's chip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowTone {
+    Neutral,
+    Warn,
+    Outline,
+}
+
+/// One row of the fan-header card.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FanRow {
+    /// The name the config gives the header.
+    pub name: String,
+    /// The header's own name on the board.
+    pub header: String,
+    pub profile: Option<String>,
+    /// What drives the header: "Case \u{b7} 68.7 \u{b0}C", "Case \u{b7} failsafe", "Case \u{b7} off"
+    /// or "BIOS control".
+    pub chip: String,
+    pub tone: RowTone,
+    /// The duty the row shows and who writes it: the engine's (`applied_duty`), the BIOS's own
+    /// (`pwm_raw`, while the engine is alive but the header is not taken), or none.
+    pub duty: Duty,
+    pub speed: Speed,
+    /// The profile's sensor is lost, so the engine runs this fan on the failsafe.
+    pub failsafe: bool,
+    /// The engine drives the header, so the row opens the profile on Curves.
+    pub clickable: bool,
+}
+
+/// The chip of one fan header: its label and its ink family.
+pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) -> (String, RowTone) {
+    let Some(profile) = profile else {
+        return ("BIOS control".to_string(), RowTone::Outline);
+    };
+    if !driven {
+        return (format!("{profile} \u{b7} off"), RowTone::Outline);
+    }
+    if failsafe {
+        return (format!("{profile} \u{b7} failsafe"), RowTone::Warn);
+    }
+    if temp.is_nan() {
+        return (format!("{profile} \u{b7} \u{2014}"), RowTone::Neutral);
+    }
+    (format!("{profile} \u{b7} {temp:.1} \u{b0}C"), RowTone::Neutral)
+}
+
+/// The fan headers as the Overview lists them: names and profiles from the config the engine
+/// runs, live cells from the status block. `missing` is [`missing_builtins`]. While an engine
+/// that reads the hardware is alive but a header is not on mdfan control (paused, or the config
+/// gives it no profile), the row still shows the BIOS's own duty and the live tach — the fans
+/// spin, whatever has them; only with no reading engine (`Off`) do the cells go empty.
+pub fn fan_rows(
+    config: &Config,
+    status: Option<&StatusBlock>,
+    view: &EngineView,
+    missing: &[BuiltIn],
+) -> Vec<FanRow> {
+    let driven = view.controlling();
+    let reading = view.reading();
+    (0..CHANNEL_COUNT)
+        .map(|i| {
+            let profile = channel_of(config, i).and_then(|c| c.profile.as_deref());
+            let live = || status.map(|s| &s.channels[i]);
+            let taken = driven && live().is_some_and(|c| c.controlled == 1);
+            let lost = profile
+                .and_then(|p| config.profiles.iter().position(|x| x.name == p))
+                .is_some_and(|k| profile_lost(config, k, missing).is_some());
+            let temp = profile
+                .and_then(|p| config.profiles.iter().find(|x| x.name == p))
+                .map_or(f32::NAN, |x| status.map_or(f32::NAN, |s| sensor_value(s, &x.sensor)));
+            let (chip, tone) = fan_chip(profile, taken, taken && lost, temp);
+            let duty = if taken {
+                live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)
+            } else if reading {
+                // The BIOS's own PWM register, while an engine that reads the hardware is up.
+                live().map(|c| Duty::Bios(f32::from(c.pwm_raw) * 100.0 / 255.0)).unwrap_or(Duty::None)
+            } else {
+                Duty::None
+            };
+            let speed = match live().filter(|_| reading) {
+                Some(c) if c.rpm > 0 => Speed::Rpm(c.rpm),
+                Some(_) => Speed::NoTach,
+                None => Speed::None,
+            };
+            FanRow {
+                name: channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()),
+                header: header(i).to_string(),
+                profile: profile.map(str::to_string),
+                chip,
+                tone,
+                duty,
+                speed,
+                failsafe: taken && lost,
+                clickable: taken,
+            }
+        })
+        .collect()
+}
+
+/// "6 of 8 on mdfan control", or "all 8 on BIOS control".
+pub fn fan_summary(rows: &[FanRow]) -> String {
+    let driven = rows.iter().filter(|r| r.clickable).count();
+    if driven == 0 {
+        format!("all {} on BIOS control", rows.len())
+    } else {
+        format!("{driven} of {} on mdfan control", rows.len())
+    }
+}
+
+/// What the Overview's banner offers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BannerAction {
+    /// Run the engine's scheduled task.
+    StartEngine,
+    /// Post the engine the resume message.
+    Resume,
+    /// Open Curves on this profile.
+    ShowProfile(usize),
+}
+
+/// The id the InfoBar reports a hit on its one action with.
+pub const BANNER_ACTION: u32 = 0;
+
+impl BannerAction {
+    pub fn kind(&self) -> ActionKind {
+        match self {
+            BannerAction::StartEngine | BannerAction::Resume => ActionKind::Accent,
+            BannerAction::ShowProfile(_) => ActionKind::Secondary,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Action {
+    pub what: BannerAction,
+    pub label: String,
+}
+
+/// The bar over the Overview that says what is wrong and what to do.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Banner {
+    pub severity: Severity,
+    pub title: String,
+    pub message: String,
+    pub action: Option<Action>,
+}
+
+/// `names` as a person lists them: "Back", "Back and Bottom", "Back, Bottom and Side".
+pub fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        _ => format!("{}, and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+    }
+}
+
+/// Everything the Overview is built from, besides the histories.
+#[derive(Clone, Copy, Debug)]
+pub struct Live<'a> {
+    /// The config the engine runs (the one last applied).
+    pub config: &'a Config,
+    pub status: Option<&'a StatusBlock>,
+    pub view: &'a EngineView,
+    /// The last good reading of each hardware source.
+    pub watch: &'a [Watch; 2],
+    /// The wall clock now, in ms.
+    pub now_ms: u64,
+    /// Why the last "Start the engine" failed.
+    pub start_error: Option<&'a str>,
+    /// "Start the engine" is under way.
+    pub starting: bool,
+    /// A pause was posted and the engine has not answered yet.
+    pub pausing: bool,
+    /// A resume was posted and the engine has not answered yet.
+    pub resuming: bool,
+}
+
+/// The banner the Overview shows, if any. The engine's own troubles come first; a lost sensor
+/// comes before a refused config, because its fans are on the failsafe now.
+pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
+    let config = live.config;
+    let stopped = stopped_message(live.status);
+    let default_off = "Fans are on the motherboard's automatic control.";
+    let off = |severity, title: String, message: String| Banner {
+        severity,
+        title,
+        message,
+        action: Some(Action { what: BannerAction::StartEngine, label: "Start the engine".into() }),
+    };
+    Some(match live.view {
+        EngineView::Off if live.starting => off(
+            Severity::Warning,
+            "Starting the engine\u{2026}".into(),
+            stopped.unwrap_or_else(|| default_off.into()),
+        ),
+        EngineView::Off if live.start_error.is_some() => off(
+            Severity::Error,
+            "The engine could not be started".into(),
+            live.start_error.unwrap_or_default().into(),
+        ),
+        EngineView::Off => off(
+            Severity::Warning,
+            "The engine is not running".into(),
+            stopped.unwrap_or_else(|| default_off.into()),
+        ),
+        EngineView::Failed(message) => Banner {
+            severity: Severity::Error,
+            title: "The engine could not read the hardware".into(),
+            message: if message.is_empty() {
+                "Nothing is controlled; the fans are on the motherboard's automatic control.".into()
+            } else {
+                message.clone()
+            },
+            action: None,
+        },
+        EngineView::Paused(message) => Banner {
+            severity: Severity::Warning,
+            title: "Control is paused".into(),
+            message: if message.is_empty() {
+                "Every fan is on the motherboard's automatic control until you resume.".into()
+            } else {
+                message.clone()
+            },
+            // While the resume is under way the button stays, disabled, so the bar keeps its
+            // height; the window disables it from `Live::resuming`.
+            action: Some(Action { what: BannerAction::Resume, label: "Resume".into() }),
+        },
+        _ if !missing.is_empty() => return Some(lost_banner(config, missing, live.watch, live.now_ms)),
+        EngineView::ConfigError(message) => Banner {
+            severity: Severity::Error,
+            title: "The config file has an error".into(),
+            message: format!(
+                "{} The engine keeps its last good config until the file is fixed.",
+                message.trim_end_matches('.')
+            ),
+            action: None,
+        },
+        EngineView::Starting => Banner {
+            severity: Severity::Info,
+            title: "The engine is starting".into(),
+            message: "Waiting for the first GPU reading; no fan is taken until there is one.".into(),
+            action: None,
+        },
+        EngineView::Running => return None,
+    })
+}
+
+/// The banner for a hardware reading that stopped reporting.
+fn lost_banner(config: &Config, missing: &[BuiltIn], watch: &[Watch; 2], now_ms: u64) -> Banner {
+    let names = join_names(&missing.iter().map(|b| b.label()).collect::<Vec<_>>());
+    let it = if missing.len() == 1 { "it" } else { "them" };
+    let ago = missing.iter().filter_map(|b| watch[b.at()].ago_ms(now_ms)).min();
+    let title = match ago {
+        Some(ms) => format!("{names} stopped reporting {} ago", ago_text(ms)),
+        None => format!("{names} is not reporting"),
+    };
+    let action = profiles_in_use(config)
+        .into_iter()
+        .find(|&k| profile_lost(config, k, missing).is_some())
+        .map(|k| Action {
+            what: BannerAction::ShowProfile(k),
+            label: format!("Show the {} profile", config.profiles[k].name),
+        });
+    Banner {
+        severity: Severity::Warning,
+        title,
+        message: format!(
+            "Sensors that read {it} count {it} as 100 \u{b0}C \u{2014} a mix at once, an average once its window has \
+             run out \u{2014} so the fans they drive run at full speed until {it} is back."
+        ),
+        action,
+    }
+}
+
+/// Everything the Overview draws.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Overview {
+    pub badge: Option<Badge>,
+    pub banner: Option<Banner>,
+    pub tiles: Vec<Tile>,
+    pub rows: Vec<FanRow>,
+    pub summary: String,
+    /// "polling every 1 s"; empty when the engine is not publishing.
+    pub poll: String,
+    /// The header offers "Pause control".
+    pub pause: bool,
+    pub pausing: bool,
+    /// A resume was posted and the engine has not answered yet.
+    pub resuming: bool,
+}
+
+/// The Overview's model: the header's chip and banner, one tile per temperature, and one row per
+/// fan header. Each tile is given its history's slot (made on first use), and the histories of
+/// names no longer shown are let go.
+pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
+    let (config, status, view) = (live.config, live.status, live.view);
+    let missing = missing_builtins(view, status);
+    let alive = view.alive();
+    let controlling = view.controlling();
+    let no_reading = match view {
+        EngineView::Starting => "waiting for the first reading",
+        EngineView::Off | EngineView::Failed(_) => "waiting for the engine",
+        _ => "no reading",
+    };
+    let mut tiles: Vec<Tile> = BuiltIn::BOTH
+        .into_iter()
+        .map(|b| {
+            let value = status.map(|s| b.value(s)).filter(|v| v.is_finite());
+            let lost = controlling && status.is_some() && value.is_none();
+            let slot = hist.slot(b.source());
+            Tile {
+                label: b.label().to_string(),
+                kind: String::new(),
+                value,
+                lost: lost.then(|| Loss { last: live.watch[b.at()].last, ago_ms: live.watch[b.at()].ago_ms(live.now_ms) }),
+                hint: if value.is_none() && !lost { no_reading.to_string() } else { String::new() },
+                failsafe: None,
+                slot,
+                samples: hist.get(slot).map_or(0, History::len),
+            }
+        })
+        .collect();
+    // The derived sensors as the engine reports them; with no engine, as the config has them.
+    let named: Vec<(String, Option<f32>, Option<usize>)> = match status.filter(|_| alive) {
+        Some(block) => block
+            .sensors()
+            .map(|(name, value)| {
+                (name.to_string(), value.is_finite().then_some(value), config.sensors.iter().position(|s| s.name == name))
+            })
+            .collect(),
+        None => config
+            .sensors
+            .iter()
+            .enumerate()
+            .map(|(i, sensor)| (sensor.name.clone(), None, Some(i)))
+            .collect(),
+    };
+    for (name, value, index) in named {
+        let failsafe = missing
+            .iter()
+            .copied()
+            .find(|&lost| index.is_some_and(|i| sensor_reads(config, i, lost.source())));
+        let slot = hist.slot(&name);
+        tiles.push(Tile {
+            label: name,
+            kind: index.map_or_else(String::new, |i| sensor_kind_text(&config.sensors[i].kind)),
+            value,
+            lost: None,
+            hint: if alive && value.is_none() { no_reading.to_string() } else { String::new() },
+            failsafe,
+            slot,
+            samples: hist.get(slot).map_or(0, History::len),
+        });
+    }
+    let keys: Vec<&str> = tiles
+        .iter()
+        .enumerate()
+        .map(|(i, tile)| BuiltIn::BOTH.get(i).map_or(tile.label.as_str(), |b| b.source()))
+        .collect();
+    hist.retain(&keys);
+    let rows = fan_rows(config, status, view, &missing);
+    Overview {
+        badge: badge(view, &missing),
+        banner: banner(live, &missing),
+        summary: fan_summary(&rows),
+        poll: if alive { poll_text(config.poll_interval_ms) } else { String::new() },
+        pause: view.can_pause(),
+        pausing: live.pausing && view.can_pause(),
+        resuming: live.resuming && view.can_resume(),
+        rows,
+        tiles,
+    }
+}
+
+// ---- what the sensors page says ---------------------------------------------------------------
+
+/// How a derived sensor's kind is written: "Time average \u{b7} 20 s", "Mix \u{b7} maximum".
+pub fn sensor_kind_text(kind: &SensorKind) -> String {
+    match kind {
+        SensorKind::TimeAverage { time_window_seconds, .. } => {
+            format!("Time average \u{b7} {time_window_seconds} s")
+        }
+        SensorKind::ExponentialMovingAvg { time_window_seconds, .. } => {
+            format!("EMA \u{b7} {time_window_seconds} s")
+        }
+        SensorKind::Mix { mix_function, .. } => {
+            format!("Mix \u{b7} {}", mix_function_text(*mix_function))
+        }
+    }
+}
+
+/// "minimum", "maximum", "delta", "average" or "sum".
+pub fn mix_function_text(f: MixFunction) -> &'static str {
+    match f {
+        MixFunction::Min => "minimum",
+        MixFunction::Max => "maximum",
+        MixFunction::Delta => "delta",
+        MixFunction::Avg => "average",
+        MixFunction::Sum => "sum",
+    }
+}
+
+/// The fans a profile drives, in header order.
+pub fn fans_of(config: &Config, profile: &str) -> Vec<String> {
+    (0..CHANNEL_COUNT)
+        .filter_map(|i| channel_of(config, i))
+        .filter(|c| c.profile.as_deref() == Some(profile))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// What the sensor at `index` is for: which profiles read it, which fans they run, and what its
+/// kind does. `None` past the last sensor.
+pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
+    let sensor = config.sensors.get(index)?;
+    let profiles: Vec<&str> = config
+        .profiles
+        .iter()
+        .filter(|p| p.sensor == sensor.name)
+        .map(|p| p.name.as_str())
+        .collect();
+    let fans: Vec<String> = profiles.iter().flat_map(|p| fans_of(config, p)).collect();
+    let fans: Vec<&str> = fans.iter().map(String::as_str).collect();
+    let mut text = match profiles.as_slice() {
+        [] => format!("{} drives no profile yet.", sensor.name),
+        [one] => format!("{} drives the {} profile", sensor.name, one),
+        _ => format!("{} drives the {} profiles", sensor.name, join_names(&profiles)),
+    };
+    if !profiles.is_empty() {
+        if fans.is_empty() {
+            text.push('.');
+        } else {
+            text.push_str(&format!(", which runs {}.", join_names(&fans)));
+        }
+    }
+    text.push(' ');
+    text.push_str(match &sensor.kind {
+        SensorKind::TimeAverage { .. } => {
+            "A time average trails its input, so the fans stay quiet through short spikes."
+        }
+        SensorKind::ExponentialMovingAvg { .. } => {
+            "An exponential average follows its input a little more closely than a time average does, smoothing short spikes."
+        }
+        SensorKind::Mix { mix_function, .. } => match mix_function {
+            MixFunction::Min => "It follows the coolest of its inputs.",
+            MixFunction::Max => "It follows the warmest of its inputs.",
+            MixFunction::Avg => "It sits between its inputs.",
+            MixFunction::Delta => "It is the spread between its warmest and its coolest input.",
+            MixFunction::Sum => "It is the sum of its inputs.",
+        },
+    });
+    Some(text)
+}
+
+// ---- what the fans page says ------------------------------------------------------------------
+
+/// The widest an Identify button's label gets, so every button keeps one width.
+pub fn identify_longest() -> String {
+    format!("Identifying \u{b7} {IDENTIFY_SECONDS} s")
+}
+
+/// The Identify button's label: the countdown while it runs, an ellipsis while the engine has
+/// not answered yet, or "Identify".
+pub fn identify_label(seconds_left: u8, pending: bool) -> String {
+    if seconds_left > 0 {
+        format!("Identifying \u{b7} {seconds_left} s")
+    } else if pending {
+        "Identifying\u{2026}".into()
+    } else {
+        "Identify".into()
+    }
+}
+
+/// The driven headers whose tach reads nothing, once the engine has run a few ticks: their
+/// names, in header order.
+pub fn tachless(config: &Config, status: Option<&StatusBlock>, view: &EngineView) -> Vec<String> {
+    let Some(block) = status.filter(|_| view.controlling()) else {
+        return Vec::new();
+    };
+    if block.tick < 3 {
+        return Vec::new();
+    }
+    (0..CHANNEL_COUNT)
+        .filter(|&i| block.channels[i].controlled == 1 && block.channels[i].rpm == 0)
+        .map(|i| channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()))
+        .collect()
+}
+
+/// The note on the pump's row: the floor the config enforces for it.
+pub fn pump_note() -> String {
+    format!("never below {PUMP_MIN_DUTY} %")
+}
+
+/// The note under the fans page: what Identify does, and which driven headers report no speed.
+pub fn fans_note(tachless: &[String]) -> String {
+    let mut note = format!(
+        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %."
+    );
+    if !tachless.is_empty() {
+        let names: Vec<&str> = tachless.iter().map(String::as_str).collect();
+        if tachless.len() == 1 {
+            note.push_str(&format!(" {} reports no speed on this board; it still follows its profile.", names[0]));
+        } else {
+            note.push_str(&format!(
+                " {} report no speed on this board; they still follow their profiles.",
+                join_names(&names)
+            ));
+        }
+    }
+    note
+}
+
+// ---- the footer and the rail's badges ---------------------------------------------------------
+
+/// One thing with unsaved changes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PendingEdit {
+    pub page: Page,
+    /// What is changed, as the footer says it after the count: "to Case".
+    pub phrase: String,
+    pub changes: u32,
+    /// For a profile: how many fans it drives, so Apply can say what it changes.
+    pub fans: Option<usize>,
+}
+
+/// The difference between the config on disk and the one being edited, counted per subject.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Pending {
+    pub edits: Vec<PendingEdit>,
+}
+
+impl Pending {
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub fn total(&self) -> u32 {
+        self.edits.iter().map(|e| e.changes).sum()
+    }
+
+    /// The count the rail puts on a page; `None` when the page has nothing pending.
+    pub fn count_on(&self, page: Page) -> Option<u32> {
+        let count: u32 = self.edits.iter().filter(|e| e.page == page).map(|e| e.changes).sum();
+        (count > 0).then_some(count)
+    }
+
+    /// What the footer says is pending, or `None` when nothing is. `on` is the page shown, so
+    /// edits made elsewhere say where they are.
+    pub fn footer(&self, on: Page) -> Option<String> {
+        let first = self.edits.first()?;
+        let pages: Vec<(Page, u32)> = Page::ALL
+            .iter()
+            .filter_map(|p| self.count_on(*p).map(|count| (*p, count)))
+            .collect();
+        if self.edits.len() > 1 {
+            let parts: Vec<String> =
+                pages.iter().map(|(page, count)| format!("{count} on {}", page.label())).collect();
+            return Some(format!("{} \u{b7} {}", changes_text(self.total()), parts.join(", ")));
+        }
+        let mut text = format!("{} {}", changes_text(first.changes), first.phrase);
+        if first.page != on {
+            text.push_str(&format!(", on {}", first.page.label()));
+        }
+        match first.fans {
+            Some(1) => text.push_str(" \u{b7} Apply changes its fan"),
+            Some(count) => text.push_str(&format!(" \u{b7} Apply changes all {count} of its fans")),
+            None => {}
+        }
+        Some(text)
+    }
+}
+
+fn changes_text(count: u32) -> String {
+    if count == 1 {
+        "1 unsaved change".to_string()
+    } else {
+        format!("{count} unsaved changes")
+    }
+}
+
+/// How many settings of a profile's function differ.
+fn function_changes(a: &Function, b: &Function) -> u32 {
+    let mut count = u32::from(a.step_size_min != b.step_size_min)
+        + u32::from(a.step_size_max != b.step_size_max)
+        + u32::from(a.step_size_min_decreasing != b.step_size_min_decreasing)
+        + u32::from(a.step_size_max_decreasing != b.step_size_max_decreasing)
+        + u32::from(a.threshold_hopping != b.threshold_hopping)
+        + u32::from(a.bypass_min_at_extremes != b.bypass_min_at_extremes);
+    count += match (&a.kind, &b.kind) {
+        (FunctionKind::Identity, FunctionKind::Identity) => 0,
+        (
+            FunctionKind::Standard {
+                deviance: a_deviance,
+                only_downward: a_only_down,
+                response_delay: a_delay,
+                deviance_decreasing: a_deviance_down,
+                response_delay_decreasing: a_delay_down,
+            },
+            FunctionKind::Standard {
+                deviance: b_deviance,
+                only_downward: b_only_down,
+                response_delay: b_delay,
+                deviance_decreasing: b_deviance_down,
+                response_delay_decreasing: b_delay_down,
+            },
+        ) => {
+            u32::from(a_deviance != b_deviance)
+                + u32::from(a_only_down != b_only_down)
+                + u32::from(a_delay != b_delay)
+                + u32::from(a_deviance_down != b_deviance_down)
+                + u32::from(a_delay_down != b_delay_down)
+        }
+        _ => 1,
+    };
+    count
+}
+
+/// How many settings of a sensor differ (its name, its input, its window, its function, its
+/// sources; a change of kind is one).
+fn sensor_changes(a: &CustomSensor, b: &CustomSensor) -> u32 {
+    let mut count = u32::from(a.name != b.name);
+    count += match (&a.kind, &b.kind) {
+        (
+            SensorKind::TimeAverage { source: a_source, time_window_seconds: a_window },
+            SensorKind::TimeAverage { source: b_source, time_window_seconds: b_window },
+        )
+        | (
+            SensorKind::ExponentialMovingAvg { source: a_source, time_window_seconds: a_window },
+            SensorKind::ExponentialMovingAvg { source: b_source, time_window_seconds: b_window },
+        ) => u32::from(a_source != b_source) + u32::from(a_window != b_window),
+        (
+            SensorKind::Mix { mix_function: a_function, sources: a_sources },
+            SensorKind::Mix { mix_function: b_function, sources: b_sources },
+        ) => u32::from(a_function != b_function) + u32::from(a_sources != b_sources),
+        _ => 1,
+    };
+    count
+}
+
+/// The difference between the saved config and the edited one, by subject: each changed
+/// profile, sensor and fan header is one entry with the number of its settings that differ. A
+/// difference none of those sees (a field the window does not edit) still counts once, so what
+/// is pending is never shown as nothing.
+pub fn pending(saved: &Config, edit: &Config) -> Pending {
+    let mut edits = Vec::new();
+    let common = saved.profiles.len().min(edit.profiles.len());
+    for (a, b) in saved.profiles.iter().zip(&edit.profiles).take(common) {
+        let count = u32::from(a.sensor != b.sensor)
+            + u32::from(a.speed_profile != b.speed_profile)
+            + function_changes(&a.function, &b.function);
+        if count > 0 {
+            edits.push(PendingEdit {
+                page: Page::Curves,
+                phrase: format!("to {}", b.name),
+                changes: count,
+                fans: Some(fans_of(edit, &b.name).len()),
+            });
+        }
+    }
+    for added in &edit.profiles[common..] {
+        edits.push(PendingEdit {
+            page: Page::Curves,
+            phrase: format!("(the new profile {})", added.name),
+            changes: 1,
+            fans: None,
+        });
+    }
+    for removed in &saved.profiles[common..] {
+        edits.push(PendingEdit {
+            page: Page::Curves,
+            phrase: format!("(profile {} removed)", removed.name),
+            changes: 1,
+            fans: None,
+        });
+    }
+    // The sensors match by name: a removal in the middle must not turn the ones after it into
+    // phantom edits. A rename is a removal and an addition of its new name.
+    for (a, b) in saved.sensors.iter().zip(&edit.sensors).filter(|(a, b)| a.name == b.name) {
+        let count = sensor_changes(a, b);
+        if count > 0 {
+            edits.push(PendingEdit { page: Page::Sensors, phrase: format!("to {}", b.name), changes: count, fans: None });
+        }
+    }
+    for added in &edit.sensors {
+        if !saved.sensors.iter().any(|s| s.name == added.name) {
+            edits.push(PendingEdit {
+                page: Page::Sensors,
+                phrase: format!("(the new sensor {})", added.name),
+                changes: 1,
+                fans: None,
+            });
+        }
+    }
+    for removed in &saved.sensors {
+        if !edit.sensors.iter().any(|s| s.name == removed.name) {
+            edits.push(PendingEdit {
+                page: Page::Sensors,
+                phrase: format!("(sensor {} removed)", removed.name),
+                changes: 1,
+                fans: None,
+            });
+        }
+    }
+    for index in 0..CHANNEL_COUNT {
+        let cell = |config: &Config| {
+            channel_of(config, index).map_or(
+                (spare_name(index), None, 0),
+                |c| (c.name.clone(), c.profile.clone(), c.min_duty),
+            )
+        };
+        let (saved_name, saved_profile, saved_min) = cell(saved);
+        let (edit_name, edit_profile, edit_min) = cell(edit);
+        let count = u32::from(saved_name != edit_name)
+            + u32::from(saved_profile != edit_profile)
+            + u32::from(saved_min != edit_min);
+        if count > 0 {
+            let name = if edit_name.is_empty() { spare_name(index) } else { edit_name };
+            edits.push(PendingEdit { page: Page::Fans, phrase: format!("to {name}"), changes: count, fans: None });
+        }
+    }
+    if edits.is_empty() && saved != edit {
+        edits.push(PendingEdit { page: Page::Curves, phrase: "to the config".into(), changes: 1, fans: None });
+    }
+    Pending { edits }
+}
+
+/// The footer's one quiet line when nothing is pending. A config file that does not exist yet
+/// is said so: the engine is using its built-in default, not this config.
+pub fn footer_quiet(view: &EngineView, fresh: bool) -> &'static str {
+    if fresh {
+        "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them"
+    } else if view.controlling() {
+        "All changes applied \u{b7} the engine is using this config"
+    } else if matches!(view, EngineView::Paused(_)) {
+        "All changes applied \u{b7} the engine is paused"
+    } else {
+        "All changes applied \u{b7} the engine is not running"
+    }
+}
+
+// ---- the response settings --------------------------------------------------------------------
+
+/// What the engine takes for a hysteresis band or a response delay the config leaves out.
+pub const DEVIANCE_DEFAULT: f32 = 2.0;
+pub const DELAY_DEFAULT: u8 = 3;
+
+/// The numbers the two response sentences show, as the engine reads them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Response {
+    pub deviance_up: f32,
+    pub delay_up: u8,
+    pub step_up: u8,
+    pub deviance_down: f32,
+    pub delay_down: u8,
+    pub step_down: u8,
+    /// The smallest change the engine bothers to make, going up.
+    pub skip_up: u8,
+    /// The same going down, when it differs from the one going up.
+    pub skip_down: Option<u8>,
+}
+
+/// The engine's own step sizes: (least up, most up, least down, most down). A least-down of 0
+/// means the down sizes are the up ones; a most of 0 is a fixed step of the least.
+pub fn step_sizes(f: &Function) -> (u8, u8, u8, u8) {
+    let symmetric = f.step_size_min_decreasing == 0;
+    let up_min = f.step_size_min;
+    let up_max = if f.step_size_max == 0 { up_min } else { f.step_size_max };
+    let down_min = if symmetric { up_min } else { f.step_size_min_decreasing };
+    let down_max = if symmetric {
+        up_max
+    } else if f.step_size_max_decreasing == 0 {
+        down_min
+    } else {
+        f.step_size_max_decreasing
+    };
+    (up_min, up_max, down_min, down_max)
+}
+
+/// The response numbers of a Standard function; `None` for an Identity one, which has none.
+/// A down value the config leaves out is the up one, as the engine reads it.
+pub fn response(f: &Function) -> Option<Response> {
+    let FunctionKind::Standard {
+        deviance,
+        response_delay,
+        deviance_decreasing,
+        response_delay_decreasing,
+        ..
+    } = &f.kind
+    else {
+        return None;
+    };
+    let deviance_up = deviance.unwrap_or(DEVIANCE_DEFAULT);
+    let delay_up = response_delay.unwrap_or(DELAY_DEFAULT);
+    let (up_min, up_max, down_min, down_max) = step_sizes(f);
+    Some(Response {
+        deviance_up,
+        delay_up,
+        step_up: up_max,
+        deviance_down: deviance_decreasing.unwrap_or(deviance_up),
+        delay_down: response_delay_decreasing.unwrap_or(delay_up),
+        step_down: down_max,
+        skip_up: up_min,
+        skip_down: (down_min != up_min).then_some(down_min),
+    })
+}
+
+/// The eight number fields of the response, in the order deviance up, delay up, step up,
+/// deviance down, delay down, step down, skip up, skip down: the least and the greatest each
+/// takes, its value, and its decimals. A step is never smaller than the smallest change it is
+/// gated by, and the smallest change never larger than a step, so the two always agree.
+pub fn response_fields(r: &Response) -> [(f64, f64, f64, u8); 8] {
+    let skip_down = f64::from(r.skip_down.unwrap_or(r.skip_up));
+    let step_down = f64::from(r.step_down);
+    [
+        (0.0, 20.0, f64::from(r.deviance_up), 1),
+        (0.0, 60.0, f64::from(r.delay_up), 0),
+        (f64::from(r.skip_up), 100.0, f64::from(r.step_up), 0),
+        (0.0, 20.0, f64::from(r.deviance_down), 1),
+        (0.0, 60.0, f64::from(r.delay_down), 0),
+        (skip_down, 100.0, step_down, 0),
+        (1.0, f64::from(r.step_up).min(step_down), f64::from(r.skip_up), 0),
+        (1.0, f64::from(r.step_up).min(step_down), skip_down, 0),
+    ]
+}
+
+/// Makes the function a complete Standard one, as the engine needs it to act at all: the three
+/// fields it requires are filled with the defaults where the config leaves them out.
+fn make_standard(f: &mut Function) {
+    if matches!(f.kind, FunctionKind::Identity) {
+        f.kind = FunctionKind::Standard {
+            deviance: Some(DEVIANCE_DEFAULT),
+            only_downward: Some(false),
+            response_delay: Some(DELAY_DEFAULT),
+            deviance_decreasing: None,
+            response_delay_decreasing: None,
+        };
+    }
+    if let FunctionKind::Standard { deviance, only_downward, response_delay, .. } = &mut f.kind {
+        let (d, o, r) = (*deviance, *only_downward, *response_delay);
+        *deviance = Some(d.unwrap_or(DEVIANCE_DEFAULT));
+        *only_downward = Some(o.unwrap_or(false));
+        *response_delay = Some(r.unwrap_or(DELAY_DEFAULT));
+    }
+}
+
+/// Sets the hysteresis band for rising temperatures.
+pub fn set_deviance_up(f: &mut Function, value: f32) {
+    make_standard(f);
+    if let FunctionKind::Standard { deviance, .. } = &mut f.kind {
+        *deviance = Some(value);
+    }
+}
+
+/// Sets how long a rise must hold before the duty follows.
+pub fn set_delay_up(f: &mut Function, value: u8) {
+    make_standard(f);
+    if let FunctionKind::Standard { response_delay, .. } = &mut f.kind {
+        *response_delay = Some(value);
+    }
+}
+
+/// Sets the largest step up.
+pub fn set_step_up(f: &mut Function, value: u8) {
+    make_standard(f);
+    f.step_size_max = value;
+}
+
+/// Sets the hysteresis band for falling temperatures: its own value from now on (the config
+/// said "the same as rising" by leaving it out).
+pub fn set_deviance_down(f: &mut Function, value: f32) {
+    make_standard(f);
+    if let FunctionKind::Standard { deviance_decreasing, .. } = &mut f.kind {
+        *deviance_decreasing = Some(value);
+    }
+}
+
+/// Sets how long a fall must hold: its own value from now on.
+pub fn set_delay_down(f: &mut Function, value: u8) {
+    make_standard(f);
+    if let FunctionKind::Standard { response_delay_decreasing, .. } = &mut f.kind {
+        *response_delay_decreasing = Some(value);
+    }
+}
+
+/// Sets the largest step down. The down sizes become its own: a least-down of 0 would make the
+/// engine take the up sizes and ignore this one, so it gets the least-up it stood for.
+pub fn set_step_down(f: &mut Function, value: u8) {
+    make_standard(f);
+    if f.step_size_min_decreasing == 0 {
+        f.step_size_min_decreasing = f.step_size_min.max(1);
+    }
+    f.step_size_max_decreasing = value;
+}
+
+/// Sets the smallest change the engine bothers to make. The down one follows while it stood
+/// for the same number; one that was set apart keeps its own value.
+pub fn set_skip_up(f: &mut Function, value: u8) {
+    make_standard(f);
+    let shared = f.step_size_min_decreasing == f.step_size_min;
+    f.step_size_min = value.max(1);
+    if shared {
+        f.step_size_min_decreasing = f.step_size_min;
+    }
+}
+
+/// Sets the smallest change going down, apart from the one going up.
+pub fn set_skip_down(f: &mut Function, value: u8) {
+    make_standard(f);
+    f.step_size_min_decreasing = value.max(1);
+}
+
+/// The Standard responses the window switched to "Direct", one slot per profile, so switching
+/// back restores the values the profile had instead of the defaults. `Default` is empty.
+#[derive(Default)]
+pub struct ResponseMemory {
+    kinds: Vec<Option<FunctionKind>>,
+}
+
+/// Switches the response of the profile `at` between the two kinds: "Smoothed" (a Standard
+/// function with hysteresis, a response delay and step limits) or "Direct" (an Identity that
+/// follows its curve). Going Direct keeps the Standard fields in `memory`, and going back
+/// restores them — a round trip is no longer a reset to the defaults. A profile that had no
+/// Standard response still gets the completed default one, as before.
+pub fn set_response_kind(f: &mut Function, at: usize, standard: bool, memory: &mut ResponseMemory) {
+    if memory.kinds.len() <= at {
+        memory.kinds.resize(at + 1, None);
+    }
+    if standard {
+        f.kind = memory.kinds[at].take().unwrap_or_else(|| {
+            let mut f = Function { kind: FunctionKind::Identity, ..Function::default() };
+            make_standard(&mut f);
+            f.kind
+        });
+    } else if matches!(f.kind, FunctionKind::Standard { .. }) {
+        memory.kinds[at] = Some(std::mem::replace(&mut f.kind, FunctionKind::Identity));
+    } else {
+        f.kind = FunctionKind::Identity;
+    }
+}
+
+// ---- the curve editor's geometry --------------------------------------------------------------
+
+/// The range the plain editors clamp a point to: 20..110 \u{b0}C. The window's own graph uses
+/// [`temp_axis`], which ends at 100 \u{b0}C, with the `_in` forms of these functions.
 pub const TEMP_MIN: f32 = 20.0;
+#[cfg(test)]
 pub const TEMP_MAX: f32 = 110.0;
 
-/// Plot rectangle (from the window's layout) to temperature.
-pub fn temp_of_x(x: f32, plot: Rect) -> f32 {
-    if plot.w <= 0.0 {
-        return TEMP_MIN;
+/// The range the window's temperature field and its point drags clamp a point to: the field's
+/// own 0..150 \u{b0}C, wider than the graph's default axis, so a point typed outside what the
+/// axis shows widens the axis ([`temp_axis`]) instead of being pulled into it.
+pub const TEMP_FIELD_MIN: f32 = 0.0;
+pub const TEMP_FIELD_MAX: f32 = 150.0;
+
+/// Where the graph's temperature axis ends while every point is inside it.
+pub const TEMP_DEFAULT_MAX: f32 = 100.0;
+
+/// The graph's temperature axis: 20..100 \u{b0}C unless a point lies outside, then widened to
+/// the next multiple of 20 (or lowered to the previous multiple of 10) that holds it.
+pub fn temp_axis(points: &[(f32, u8)]) -> (f32, f32) {
+    let (mut lo, mut hi) = (TEMP_MIN, TEMP_DEFAULT_MAX);
+    for &(temp, _) in points {
+        if temp < lo {
+            lo = (temp.max(0.0) / 10.0).floor() * 10.0;
+        }
+        if temp > hi {
+            hi = (temp / 20.0).ceil() * 20.0;
+        }
     }
-    TEMP_MIN + (x - plot.x) / plot.w * (TEMP_MAX - TEMP_MIN)
+    (lo, hi)
+}
+
+/// Plot rectangle (from the window's layout) to temperature, on the default axes.
+#[cfg(test)]
+pub fn temp_of_x(x: f32, plot: Rect) -> f32 {
+    temp_of_x_in(x, plot, TEMP_MIN, TEMP_MAX)
+}
+
+/// [`temp_of_x`] on an axis of its own.
+pub fn temp_of_x_in(x: f32, plot: Rect, lo: f32, hi: f32) -> f32 {
+    if plot.w <= 0.0 {
+        return lo;
+    }
+    lo + (x - plot.x) / plot.w * (hi - lo)
 }
 
 /// Plot rectangle to duty.
@@ -221,76 +1594,103 @@ pub fn duty_of_y(y: f32, plot: Rect) -> f32 {
     (plot.bottom() - y) / plot.h * 100.0
 }
 
-/// Temperature to x in the plot rectangle.
-pub fn x_of_temp(t: f32, plot: Rect) -> f32 {
-    plot.x + (t - TEMP_MIN) / (TEMP_MAX - TEMP_MIN) * plot.w
+/// Temperature to x in the plot rectangle, on the default axes.
+#[cfg(test)]
+pub fn x_of_temp(temp: f32, plot: Rect) -> f32 {
+    x_of_temp_in(temp, plot, TEMP_MIN, TEMP_MAX)
+}
+
+/// [`x_of_temp`] on an axis of its own.
+pub fn x_of_temp_in(temp: f32, plot: Rect, lo: f32, hi: f32) -> f32 {
+    plot.x + (temp - lo) / (hi - lo) * plot.w
 }
 
 /// Duty to y in the plot rectangle (0 % at the bottom).
-pub fn y_of_duty(d: u8, plot: Rect) -> f32 {
-    plot.bottom() - f32::from(d) / 100.0 * plot.h
+pub fn y_of_duty(duty: u8, plot: Rect) -> f32 {
+    plot.bottom() - f32::from(duty) / 100.0 * plot.h
 }
 
-/// Half a degree, the temperature snap grid.
-pub fn snap_temp(t: f32) -> f32 {
-    (t * 2.0).round() / 2.0
-}
-
-/// One percent, the duty snap grid, clamped to 0..=100.
-pub fn snap_duty(d: f32) -> u8 {
-    d.round().clamp(0.0, 100.0) as u8
-}
-
-/// The point under `(x, y)` (window px), within a pointer's reach, or `None`.
+/// The point under `(x, y)` (window px), within a pointer's reach, or `None`, on the default
+/// axes.
+#[cfg(test)]
 pub fn point_at(points: &[(f32, u8)], plot: Rect, x: f32, y: f32) -> Option<usize> {
+    point_at_in(points, plot, x, y, TEMP_MIN, TEMP_MAX)
+}
+
+/// [`point_at`] on an axis of its own.
+pub fn point_at_in(points: &[(f32, u8)], plot: Rect, x: f32, y: f32, lo: f32, hi: f32) -> Option<usize> {
     const REACH: f32 = 8.0;
-    points.iter().position(|&(t, d)| {
-        let px = x_of_temp(t, plot);
-        let py = y_of_duty(d, plot);
+    points.iter().position(|&(temp, duty)| {
+        let px = x_of_temp_in(temp, plot, lo, hi);
+        let py = y_of_duty(duty, plot);
         (px - x).hypot(py - y) <= REACH
     })
 }
 
-/// Where dragging point `i` to `(temp, duty)` lands: duty snapped to one percent and clamped
-/// to 0..=100, temperature snapped to half a degree and clamped to the plot's range, and then
-/// kept strictly between the point's neighbours (the neighbours win over the grid: when they
-/// are closer than one snap step, the temperature stays where it is).
+/// Half a degree, the temperature snap grid.
+pub fn snap_temp(temp: f32) -> f32 {
+    (temp * 2.0).round() / 2.0
+}
+
+/// One percent, the duty snap grid, clamped to 0..=100.
+pub fn snap_duty(duty: f32) -> u8 {
+    duty.round().clamp(0.0, 100.0) as u8
+}
+
+/// Where dragging point `i` to `(temp, duty)` lands, on the default axes.
+#[cfg(test)]
 pub fn drag_point(points: &[(f32, u8)], i: usize, temp: f32, duty: f32) -> (f32, u8) {
+    drag_point_in(points, i, temp, duty, TEMP_MIN, TEMP_MAX)
+}
+
+/// [`drag_point`] on an axis of its own: duty snapped to one percent and clamped to 0..=100,
+/// temperature snapped to half a degree and clamped to the axis, and then kept strictly between
+/// the point's neighbours (the neighbours win over the grid: when they are closer than one snap
+/// step, the temperature stays where it is).
+pub fn drag_point_in(
+    points: &[(f32, u8)],
+    i: usize,
+    temp: f32,
+    duty: f32,
+    lo: f32,
+    hi: f32,
+) -> (f32, u8) {
     let Some(old) = points.get(i) else {
-        return (TEMP_MIN, 0);
+        return (lo, 0);
     };
     let duty = snap_duty(duty);
-    let temp = temp.clamp(TEMP_MIN, TEMP_MAX);
-    let snapped = snap_temp(temp);
-    let lo = if i == 0 { f32::NEG_INFINITY } else { points[i - 1].0 + 0.5 };
-    let hi = if i + 1 == points.len() {
-        f32::INFINITY
-    } else {
-        points[i + 1].0 - 0.5
-    };
-    let temp = if lo > hi {
-        old.0 // no room to move between the neighbours
-    } else if snapped < lo || snapped > hi {
-        snapped.clamp(lo, hi)
-    } else {
-        snapped
-    };
+    let temp = snap_temp(temp.clamp(lo, hi));
+    let before = if i == 0 { f32::NEG_INFINITY } else { points[i - 1].0 + 0.5 };
+    let after = if i + 1 == points.len() { f32::INFINITY } else { points[i + 1].0 - 0.5 };
+    let temp = if before > after { old.0 } else { temp.clamp(before, after) };
     (temp, duty)
 }
 
-/// A new point at `(temp, duty)` (snapped): its place in the list and its value, or `None`
-/// when it would not sit strictly between its neighbours (the list keeps at least its ends).
+/// A new point at `(temp, duty)` (snapped), on the default axes: its place in the list and its
+/// value, or `None` when it would not sit strictly between its neighbours.
+#[cfg(test)]
 pub fn insert_point(points: &[(f32, u8)], temp: f32, duty: f32) -> Option<(usize, (f32, u8))> {
-    let t = snap_temp(temp.clamp(TEMP_MIN, TEMP_MAX));
-    let d = snap_duty(duty);
-    let index = points.partition_point(|&(pt, _)| pt < t);
-    let lo = if index == 0 { f32::NEG_INFINITY } else { points[index - 1].0 };
-    let hi = if index == points.len() { f32::INFINITY } else { points[index].0 };
-    (lo < t && t < hi).then_some((index, (t, d)))
+    insert_point_in(points, temp, duty, TEMP_MIN, TEMP_MAX)
 }
 
-/// The list without point `i`; `None` when it is the last-but-one allowed (at least two points
-/// stay) or `i` is out of range.
+/// [`insert_point`] on an axis of its own.
+pub fn insert_point_in(
+    points: &[(f32, u8)],
+    temp: f32,
+    duty: f32,
+    lo: f32,
+    hi: f32,
+) -> Option<(usize, (f32, u8))> {
+    let temp = snap_temp(temp.clamp(lo, hi));
+    let duty = snap_duty(duty);
+    let index = points.partition_point(|&(point_temp, _)| point_temp < temp);
+    let before = if index == 0 { f32::NEG_INFINITY } else { points[index - 1].0 };
+    let after = if index == points.len() { f32::INFINITY } else { points[index].0 };
+    (before < temp && temp < after).then_some((index, (temp, duty)))
+}
+
+/// The list without point `i`; `None` when it would leave fewer than two points or `i` is out
+/// of range.
 pub fn remove_point(points: &[(f32, u8)], i: usize) -> Option<Vec<(f32, u8)>> {
     if points.len() <= 2 || i >= points.len() {
         return None;
@@ -298,6 +1698,25 @@ pub fn remove_point(points: &[(f32, u8)], i: usize) -> Option<Vec<(f32, u8)>> {
     let mut out = points.to_vec();
     out.remove(i);
     Some(out)
+}
+
+/// The point nearest `temp`, or the last one: what a profile opens with selected.
+pub fn nearest_point(points: &[(f32, u8)], temp: f32) -> Option<usize> {
+    if points.is_empty() {
+        return None;
+    }
+    if temp.is_nan() {
+        return Some(points.len() - 1);
+    }
+    Some(
+        points
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.0 - temp).abs().total_cmp(&(b.0 - temp).abs())
+            })
+            .map_or(points.len() - 1, |(i, _)| i),
+    )
 }
 
 /// The curve's duty at `temp`: straight lines between the points, held flat at the ends.
@@ -324,373 +1743,224 @@ pub fn duty_at(points: &[(f32, u8)], temp: f32) -> f32 {
     f32::from(last.1)
 }
 
-/// The channel entries the UI edits, one per header 0..=7: a config without an entry for a
+/// A temperature as the window writes it: "57.7 \u{b0}C", or an em dash when there is none.
+#[cfg(test)]
+pub fn temp_text(value: f32) -> String {
+    if value.is_nan() {
+        "\u{2014}".to_string()
+    } else {
+        format!("{value:.1} \u{b0}C")
+    }
+}
+
+/// A duty in percent as the window writes it: "39 %", or an em dash when there is none.
+#[cfg(test)]
+pub fn pct_text(value: f32) -> String {
+    if value.is_nan() {
+        "\u{2014}".to_string()
+    } else {
+        format!("{value:.0} %")
+    }
+}
+
+// ---- small shared rules -----------------------------------------------------------------------
+
+/// Splits the host's wheel delta (`notches × WHEEL_LINE`, a touchpad's device fractions
+/// included) into whole notches to step a number field by, and the fraction kept for the next
+/// turn. A wheel reports whole multiples; a touchpad's halves and quarters accumulate until a
+/// whole notch is reached.
+pub fn wheel_notches(dy: f32, remainder: f32) -> (f32, f32) {
+    let total = dy / WHEEL_LINE + remainder;
+    if !total.is_finite() {
+        return (0.0, 0.0);
+    }
+    let whole = total.trunc();
+    (whole, total - whole)
+}
+
+/// The wall clock in milliseconds since the Unix epoch.
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A profile sensor's current temperature: the built-ins by field, custom sensors by name.
+pub fn sensor_value(status: &StatusBlock, sensor: &str) -> f32 {
+    match sensor {
+        SOURCE_CPU_PACKAGE => status.cpu_package,
+        SOURCE_GPU_CORE => status.gpu_core,
+        _ => status
+            .sensors()
+            .find(|(name, _)| *name == sensor)
+            .map_or(f32::NAN, |(_, value)| value),
+    }
+}
+
+/// Whether Apply may fire: only with unsaved changes. The button is not there otherwise, and
+/// this is the rule its activation checks too.
+pub fn apply_enabled(pending: &Pending) -> bool {
+    !pending.is_empty()
+}
+
+/// The channel entries the window edits, one per header 0..=7: a config without an entry for a
 /// header gets a BIOS one, so every row edits a real entry.
 pub fn expand_channels(channels: Vec<Channel>) -> Vec<Channel> {
-    let mut out = Vec::with_capacity(fanctl_core::config::CHANNEL_COUNT);
-    for i in 0..fanctl_core::config::CHANNEL_COUNT {
-        let index = i as u8;
-        if let Some(c) = channels.iter().find(|c| c.index == index) {
-            out.push(c.clone());
-        } else {
-            out.push(Channel {
+    (0..CHANNEL_COUNT)
+        .map(|i| {
+            let index = i as u8;
+            channels.iter().find(|c| c.index == index).cloned().unwrap_or(Channel {
                 index,
-                name: format!("Channel {index}"),
+                name: spare_name(i),
                 profile: None,
                 min_duty: 0,
-            });
-        }
-    }
-    out
+            })
+        })
+        .collect()
 }
 
 /// The pump's floor the config enforces (shown beside the pump's min_duty field).
 pub fn min_duty_floor(index: u8) -> u8 {
     if index == PUMP_CHANNEL {
-        fanctl_core::config::PUMP_MIN_DUTY
+        PUMP_MIN_DUTY
     } else {
         0
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fanctl_core::config::CHANNEL_COUNT;
-    use fanctl_core::status::ChannelStatus;
+// ---- the page grids ---------------------------------------------------------------------------
 
-    fn block() -> StatusBlock {
-        StatusBlock::default()
-    }
+/// The sizes of the Overview's tiles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TilePlan {
+    pub big_h: f32,
+    pub small_h: f32,
+    pub gap: f32,
+    /// Columns of small tiles.
+    pub cols: usize,
+    /// The tight sizes: no drift caption, and small tiles without a sparkline beside their kind.
+    pub tight: bool,
+}
 
-    fn chan(rpm: u16, pwm: u8, manual: u8, controlled: u8, target: f32, applied: f32) -> ChannelStatus {
-        ChannelStatus { rpm, pwm_raw: pwm, manual, controlled, identify: 0, _pad: [0; 2], target_duty: target, applied_duty: applied }
-    }
+/// The height the fan card needs: its caption row, eight one-line rows and a margin.
+pub const FAN_MIN: f32 = 24.0 + CHANNEL_COUNT as f32 * 22.0 + 6.0;
 
-    // ---- formatting ---------------------------------------------------------------------------
-
-    #[test]
-    fn missing_values_show_a_dash() {
-        assert_eq!(temp_text(f32::NAN), "\u{2014}");
-        assert_eq!(pct_text(f32::NAN), "\u{2014}");
-        assert_eq!(temp_text(45.25), "45.2 \u{b0}C");
-        assert_eq!(pct_text(38.6), "39 %");
-    }
-
-    #[test]
-    fn pwm_is_the_register_over_2_55() {
-        assert_eq!(pwm_text(0), "0.0 %");
-        assert_eq!(pwm_text(255), "100.0 %");
-        assert_eq!(pwm_text(128), "50.2 %");
-    }
-
-    #[test]
-    fn tach_less_fans_say_no_tach_only_when_controlled_and_running() {
-        assert_eq!(rpm_text(0, true, true), "no tach");
-        assert_eq!(rpm_text(0, true, false), "0");
-        assert_eq!(rpm_text(0, false, true), "0");
-        assert_eq!(rpm_text(1240, true, true), "1240");
-    }
-
-    #[test]
-    fn overview_rows_come_from_config_and_status() {
-        let mut config = Config::balanced();
-        config.channels[4].profile = None; // SYS_FAN3 to the BIOS
-        let mut status = block();
-        status.cpu_package = 55.5;
-        status.channels[0] = chan(1180, 89, 1, 1, 35.4, 34.9);
-        status.channels[4] = chan(0, 64, 0, 0, f32::NAN, f32::NAN);
-        let rows = channel_rows(&config, &status);
-        assert_eq!(rows.len(), CHANNEL_COUNT);
-        let r0 = &rows[0];
-        assert_eq!(r0.name, "Radiator");
-        assert_eq!(r0.profile, "Radiator");
-        assert_eq!(r0.target, "35 %");
-        assert_eq!(r0.applied, "35 %");
-        assert_eq!(r0.pwm, "34.9 %");
-        assert_eq!(r0.rpm, "1180");
-        assert_eq!(r0.mode, "manual");
-        let r4 = &rows[4];
-        assert_eq!(r4.name, "SYS_FAN3");
-        assert_eq!(r4.profile, "BIOS");
-        assert_eq!(r4.target, "\u{2014}");
-        assert_eq!(r4.applied, "\u{2014}");
-        assert_eq!(r4.mode, "auto");
-    }
-
-    #[test]
-    fn overview_lists_builtin_and_custom_sensors() {
-        use fanctl_core::status::{SensorValue, MAX_SENSORS, NAME_LEN, write_padded};
-        let mut status = block();
-        status.cpu_package = 41.0;
-        status.gpu_core = f32::NAN;
-        status.sensor_count = 1;
-        let mut name = [0u8; NAME_LEN];
-        write_padded(&mut name, "CPU Avg");
-        status.sensors[0] = SensorValue { name, value: 43.5 };
-        let lines = sensor_lines(&status);
-        assert_eq!(lines[0], ("CPU package".into(), "41.0 \u{b0}C".into()));
-        assert_eq!(lines[1], ("GPU core".into(), "\u{2014}".into()));
-        assert_eq!(lines[2], ("CPU Avg".into(), "43.5 \u{b0}C".into()));
-        assert_eq!(lines.len(), 3);
-        let _ = MAX_SENSORS;
-    }
-
-    #[test]
-    fn profile_sensor_reads_builtin_and_custom() {
-        use fanctl_core::status::{SensorValue, NAME_LEN, write_padded};
-        let mut status = block();
-        status.cpu_package = 50.0;
-        status.gpu_core = 60.0;
-        status.sensor_count = 1;
-        let mut name = [0u8; NAME_LEN];
-        write_padded(&mut name, "Case Temp");
-        status.sensors[0] = SensorValue { name, value: 33.0 };
-        assert_eq!(sensor_value(&status, "cpu_package"), 50.0);
-        assert_eq!(sensor_value(&status, "gpu_core"), 60.0);
-        assert_eq!(sensor_value(&status, "Case Temp"), 33.0);
-        assert!(sensor_value(&status, "Nope").is_nan());
-    }
-
-    // ---- the engine line ----------------------------------------------------------------------
-
-    #[test]
-    fn engine_line_names_each_state() {
-        let mut status = block();
-        let now = unix_now_ms();
-        status.unix_ms = now;
-        for (state, want) in [
-            (1u32, "running"),
-            (3, "failed"),
-            (4, "stopped"),
-            (0, "starting"),
-        ] {
-            status.state = state;
-            assert_eq!(engine_line(Some(&status), now), want);
+/// Which tile sizes the Overview uses: the largest that leaves the fan card [`FAN_MIN`] of the
+/// `avail` height below the banner. Roomy (100 and 88) wants a page 640 wide, compact (76 and
+/// 64) 560; tight (60 and 62) always fits what it can. Small tiles take four columns from 700
+/// wide, or as soon as more than four would otherwise need a second row.
+pub fn tile_plan(width: f32, avail: f32, sensors: usize) -> TilePlan {
+    let need = |big: f32, small: f32, gap: f32, cols: usize| {
+        big + gap + sensors.div_ceil(cols.max(1)) as f32 * (small + gap)
+    };
+    let room = (avail - FAN_MIN).max(0.0);
+    let four = width >= 700.0 || sensors > 4;
+    let cols = if four { 4 } else { 2 };
+    for (least_width, big, small, gap) in [(640.0, 100.0, 88.0, 10.0), (560.0, 76.0, 64.0, 8.0)] {
+        if width >= least_width && need(big, small, gap, cols) <= room {
+            return TilePlan { big_h: big, small_h: small, gap, cols, tight: false };
         }
-        assert_eq!(engine_line(None, now), "engine not running");
     }
+    TilePlan { big_h: 60.0, small_h: 62.0, gap: 8.0, cols: sensors.div_ceil(2).clamp(4, 8), tight: true }
+}
 
-    #[test]
-    fn config_error_line_carries_the_message() {
-        let mut status = block();
-        let now = unix_now_ms();
-        status.unix_ms = now;
-        status.state = 2;
-        status.set_message("profile \"Case\": temperatures must strictly increase");
-        assert_eq!(
-            engine_line(Some(&status), now),
-            "config error: profile \"Case\": temperatures must strictly increase"
-        );
-        status.set_message("");
-        assert_eq!(engine_line(Some(&status), now), "config error");
-    }
+/// The fan card's grid: where its caption row ends and how tall its rows are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FanGrid {
+    pub head_h: f32,
+    pub rows_y: f32,
+    pub row_h: f32,
+    /// Rows tall enough for a name over its header's own name.
+    pub two_line: bool,
+    pub compact: bool,
+}
 
-    #[test]
-    fn a_stale_tick_is_engine_not_running() {
-        let mut status = block();
-        let now = unix_now_ms();
-        status.state = 1; // running, but the engine died
-        status.unix_ms = now - STALE_MS - 1;
-        assert_eq!(engine_line(Some(&status), now), "engine not running");
-        status.unix_ms = now - STALE_MS + 100;
-        assert_eq!(engine_line(Some(&status), now), "running");
-    }
+/// The fan card's rows: as tall as the card leaves, between one line (18) and 42.
+pub fn fan_grid(card: Rect, rows: usize) -> FanGrid {
+    let compact = card.w - 32.0 < 640.0;
+    let head_h = if compact { 24.0 } else { 34.0 };
+    let row_h = ((card.h - head_h - 6.0) / rows.max(1) as f32).clamp(18.0, 42.0);
+    FanGrid { head_h, rows_y: card.y + head_h, row_h, two_line: row_h >= 38.0, compact }
+}
 
-    #[test]
-    fn engine_changed_compares_without_formatting() {
-        let mut a = block();
-        let mut b = block();
-        let now = unix_now_ms();
-        a.unix_ms = now;
-        b.unix_ms = now;
-        assert!(!engine_changed(Some(&a), Some(&a), now));
-        assert!(!engine_changed(Some(&a), Some(&b), now));
-        b.state = 3;
-        assert!(engine_changed(Some(&a), Some(&b), now));
-        b.state = a.state;
-        b.set_message("config error: bad profile");
-        assert!(engine_changed(Some(&a), Some(&b), now));
-        // Crossing the staleness bound changes the line even with identical blocks.
-        let mut old_tick = block();
-        old_tick.state = 1;
-        old_tick.unix_ms = now - STALE_MS + 100;
-        let mut new_tick = old_tick;
-        new_tick.unix_ms = now - STALE_MS - 100;
-        assert!(engine_changed(Some(&old_tick), Some(&new_tick), now));
-        assert!(engine_changed(None, Some(&a), now));
-        assert!(!engine_changed(None, None, now));
-    }
+/// Where a fan row's parts are, across the row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FanCols {
+    /// The name's column, from the row's left (after the fan's icon).
+    pub name_w: f32,
+    pub chip_x: f32,
+    /// The most a chip may take.
+    pub chip_w: f32,
+    pub bar_x: f32,
+    pub bar_w: f32,
+    /// The right edge of the duty ("44 %").
+    pub pct_r: f32,
+    /// The right edge of the speed ("1110 rpm", "no tach" or a dash).
+    pub rpm_r: f32,
+}
 
-    // ---- the apply rule and the footer ---------------------------------------------------------
+/// A fan row's columns: the name, the chip of what drives it, the duty bar, the duty and the
+/// speed. A row under 640 wide is compact: shorter columns.
+pub fn fan_cols(row: Rect) -> FanCols {
+    let compact = row.w < 640.0;
+    let name_w = if compact { 120.0 } else { 168.0 };
+    let chip_x = row.x + 30.0 + name_w;
+    let chip_w = if compact { 128.0 } else { 168.0 };
+    let rpm_r = row.right() - 18.0;
+    let pct_r = rpm_r - 80.0;
+    let bar_x = chip_x + chip_w + 12.0;
+    FanCols { name_w, chip_x, chip_w, bar_x, bar_w: pct_r - 56.0 - bar_x, pct_r, rpm_r }
+}
 
-    #[test]
-    fn apply_fires_only_with_unsaved_changes() {
-        assert!(!apply_enabled(false));
-        assert!(apply_enabled(true));
-    }
+/// The fans page's columns.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FansCols {
+    pub name_x: f32,
+    pub name_w: f32,
+    pub prof_x: f32,
+    pub prof_w: f32,
+    pub min_x: f32,
+    pub min_w: f32,
+    /// The right edge of the live reading.
+    pub rpm_r: f32,
+    pub compact: bool,
+}
 
-    #[test]
-    fn the_load_error_stays_in_the_footer_until_a_save_clears_it() {
-        let error = Some("C:\\config.toml did not parse: expected `=`");
-        assert_eq!(
-            footer_state(false, false, error),
-            "C:\\config.toml did not parse: expected `=` \u{2014} saved"
-        );
-        // Even after edits (dirty), the error keeps its place in front.
-        assert_eq!(
-            footer_state(true, false, error),
-            "C:\\config.toml did not parse: expected `=` \u{2014} unsaved changes"
-        );
-        assert_eq!(footer_state(true, false, None), "unsaved changes");
-        assert_eq!(footer_state(false, true, None), "not saved yet");
-        assert_eq!(footer_state(false, false, None), "saved");
-    }
-
-    // ---- the wheel -----------------------------------------------------------------------------
-
-    #[test]
-    fn wheel_notches_split_whole_turns_from_touchpad_fractions() {
-        // One whole notch, nothing kept.
-        assert_eq!(wheel_notches(WHEEL_LINE, 0.0), (1.0, 0.0));
-        // A wheel notch the other way.
-        assert_eq!(wheel_notches(-WHEEL_LINE, 0.0), (-1.0, 0.0));
-        // Half a notch (a touchpad): nothing to step yet, the half is kept.
-        assert_eq!(wheel_notches(WHEEL_LINE / 2.0, 0.0), (0.0, 0.5));
-        // The kept half completes the next notch.
-        assert_eq!(wheel_notches(WHEEL_LINE / 2.0, 0.5), (1.0, 0.0));
-        // A fast wheel turn of several lines at once: one step, not forty-eight.
-        assert_eq!(wheel_notches(120.0, 0.0), (2.0, 0.5));
-        assert_eq!(wheel_notches(0.0, 0.0), (0.0, 0.0));
-    }
-
-    // ---- the curve editor ---------------------------------------------------------------------
-
-    const PLOT: Rect = Rect::new(50.0, 10.0, 200.0, 100.0);
-
-    #[test]
-    fn axes_map_both_ways() {
-        assert_eq!(x_of_temp(TEMP_MIN, PLOT), PLOT.x);
-        assert_eq!(x_of_temp(TEMP_MAX, PLOT), PLOT.right());
-        assert_eq!(y_of_duty(0, PLOT), PLOT.bottom());
-        assert_eq!(y_of_duty(100, PLOT), PLOT.y);
-        assert!((temp_of_x(x_of_temp(65.0, PLOT), PLOT) - 65.0).abs() < 1e-4);
-        assert!((duty_of_y(y_of_duty(40, PLOT), PLOT) - 40.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn snapping_is_half_a_degree_and_one_percent() {
-        assert_eq!(snap_temp(30.24), 30.0);
-        assert_eq!(snap_temp(30.26), 30.5);
-        assert_eq!(snap_temp(-3.0), -3.0);
-        assert_eq!(snap_duty(33.4), 33);
-        assert_eq!(snap_duty(33.5), 34);
-        assert_eq!(snap_duty(-5.0), 0);
-        assert_eq!(snap_duty(140.0), 100);
-    }
-
-    #[test]
-    fn drag_keeps_duty_in_range_and_snapped() {
-        let points = vec![(30.0, 30), (60.0, 40), (90.0, 60)];
-        let (t, d) = drag_point(&points, 1, 50.0, 250.0);
-        assert_eq!((t, d), (50.0, 100));
-        let (t, d) = drag_point(&points, 1, 50.0, -20.0);
-        assert_eq!((t, d), (50.0, 0));
-        let (t, d) = drag_point(&points, 1, 52.34, 47.6);
-        assert_eq!((t, d), (52.5, 48));
-    }
-
-    #[test]
-    fn drag_keeps_temperatures_strictly_increasing() {
-        let points = vec![(30.0, 30), (60.0, 40), (60.5, 60)];
-        // onto the left neighbour: clamped half a degree past it
-        assert_eq!(drag_point(&points, 1, 10.0, 40.0).0, 30.5);
-        // onto the right neighbour: clamped half a degree before it
-        assert_eq!(drag_point(&points, 1, 100.0, 40.0).0, 60.0);
-        // neighbours closer than the snap grid: no room, the point stays
-        let tight = vec![(60.0, 40), (60.5, 50), (61.0, 60)];
-        assert_eq!(drag_point(&tight, 1, 30.0, 10.0).0, 60.5);
-        // the first and last points may only move inward on one side
-        let ends = vec![(30.0, 20), (80.0, 50)];
-        assert_eq!(drag_point(&ends, 0, 10.0, 20.0).0, 20.0);
-        assert_eq!(drag_point(&ends, 0, 95.0, 20.0).0, 79.5);
-        assert_eq!(drag_point(&ends, 1, 120.0, 50.0).0, 110.0);
-        assert_eq!(drag_point(&ends, 1, 10.0, 50.0).0, 30.5);
-    }
-
-    #[test]
-    fn dragging_an_out_of_range_point_keeps_the_list() {
-        let points = vec![(30.0, 30), (60.0, 40)];
-        assert_eq!(drag_point(&points, 5, 40.0, 40.0), (TEMP_MIN, 0));
-    }
-
-    #[test]
-    fn points_are_hit_by_the_pointer() {
-        let points = vec![(30.0, 30), (60.0, 40), (90.0, 60)];
-        let x = x_of_temp(60.0, PLOT);
-        let y = y_of_duty(40, PLOT);
-        assert_eq!(point_at(&points, PLOT, x, y), Some(1));
-        assert_eq!(point_at(&points, PLOT, x + 10.0, y), None);
-        assert_eq!(point_at(&points, PLOT, x + 7.0, y), Some(1));
-    }
-
-    #[test]
-    fn adding_needs_room_between_the_neighbours() {
-        let points = vec![(30.0, 30), (90.0, 60)];
-        assert_eq!(insert_point(&points, 55.4, 44.6), Some((1, (55.5, 45))));
-        // on an existing point's temperature: refused
-        assert_eq!(insert_point(&points, 30.0, 30.0), None);
-        assert_eq!(insert_point(&points, 90.0, 60.0), None);
-        // between two points that are half a degree apart: no room
-        let tight = vec![(60.0, 40), (60.5, 60)];
-        assert_eq!(insert_point(&tight, 60.25, 50.0), None);
-        // outside the plot's range, snapped onto its edges
-        assert_eq!(insert_point(&points, 5.0, 10.0), Some((0, (TEMP_MIN, 10))));
-        assert_eq!(insert_point(&points, 150.0, 10.0), Some((2, (TEMP_MAX, 10))));
-    }
-
-    #[test]
-    fn removing_keeps_at_least_two_points() {
-        let points = vec![(30.0, 30), (60.0, 40), (90.0, 60)];
-        assert_eq!(remove_point(&points, 1), Some(vec![(30.0, 30), (90.0, 60)]));
-        let two = vec![(30.0, 30), (90.0, 60)];
-        assert_eq!(remove_point(&two, 0), None);
-        assert_eq!(remove_point(&points, 9), None);
-    }
-
-    #[test]
-    fn the_curve_holds_flat_past_its_ends() {
-        let points = vec![(30.0, 25), (60.0, 50), (90.0, 75)];
-        assert_eq!(duty_at(&points, 10.0), 25.0);
-        assert_eq!(duty_at(&points, 120.0), 75.0);
-        assert_eq!(duty_at(&points, 45.0), 37.5);
-        assert!(duty_at(&points, f32::NAN).is_nan());
-        assert!(duty_at(&[], 40.0).is_nan());
-    }
-
-    #[test]
-    fn every_header_gets_an_entry_to_edit() {
-        let expanded = expand_channels(Config::balanced().channels);
-        assert_eq!(expanded.len(), CHANNEL_COUNT);
-        for (i, c) in expanded.iter().enumerate() {
-            assert_eq!(c.index, i as u8);
-        }
-        // a config listing only two channels: the rest become BIOS rows
-        let spare = expand_channels(vec![Channel {
-            index: 5,
-            name: "Side Middle".into(),
-            profile: None,
-            min_duty: 0,
-        }]);
-        assert_eq!(spare.len(), CHANNEL_COUNT);
-        assert_eq!(spare[5].name, "Side Middle");
-        assert_eq!(spare[0].name, "Channel 0");
-        assert_eq!(spare[0].profile, None);
-    }
-
-    #[test]
-    fn the_pump_keeps_its_floor() {
-        assert_eq!(min_duty_floor(1), fanctl_core::config::PUMP_MIN_DUTY);
-        assert_eq!(min_duty_floor(0), 0);
+/// The fans page's columns for a page `width` wide whose left edge is `left`.
+pub fn fans_cols(left: f32, width: f32) -> FansCols {
+    let compact = width < 700.0;
+    let name_x = left + 22.0;
+    let name_w = if compact { 116.0 } else { 154.0 };
+    let prof_x = name_x + name_w + 14.0;
+    let prof_w = if compact { 120.0 } else { 158.0 };
+    FansCols {
+        name_x,
+        name_w,
+        prof_x,
+        prof_w,
+        min_x: prof_x + prof_w + 14.0,
+        min_w: 84.0,
+        rpm_r: left + width - 30.0,
+        compact,
     }
 }
+
+/// The Identify button of a fans row: as wide as its longest label, so the row does not shift
+/// while it counts down, and right of the room the reading needs. `None` when it would crowd
+/// the minimum field (and, on a wide page, the pump's note).
+pub fn identify_rect(cols: &FansCols, cy: f32, button_w: f32) -> Option<Rect> {
+    let reading_w = if cols.compact { 64.0 } else { 108.0 };
+    let x = cols.rpm_r - reading_w - button_w;
+    let clear = cols.min_x + cols.min_w + if cols.compact { 16.0 } else { 40.0 };
+    (x > clear).then(|| Rect::new(x, cy - 14.0, button_w, 28.0))
+}
+
+/// The live reading's column of a fans row: as wide as its widest text ("1327 rpm" over "tach
+/// ok", or "no tach" when the page is compact).
+pub fn reading_rect(cols: &FansCols, row: Rect) -> Rect {
+    let w = if cols.compact { 64.0 } else { 108.0 };
+    Rect::new(cols.rpm_r - w, row.y, w, row.h)
+}
+
+#[cfg(test)]
+mod tests;

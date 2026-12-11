@@ -1,0 +1,4 @@
+// The brand icon as the first resource (id 1), so Windows shows it on the engine's Task
+// Manager entry, the UAC prompt and the Alt-Tab list. The tray draws its own icon from the
+// same file (`assets/logo/mdfan.ico`), which the crate embeds with `include_bytes!`.
+1 ICON "..\\..\\assets\\logo\\mdfan.ico"

@@ -1,0 +1,3 @@
+// The brand icon as the first resource (id 1), so Windows shows it on the taskbar; the window
+// loads it from there for WM_SETICON (`app/icon.rs`).
+1 ICON "..\\..\\assets\\logo\\mdfan.ico"

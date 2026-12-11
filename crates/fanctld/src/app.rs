@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fanctl_core::board::BoardIdentity;
 use fanctl_core::control::{ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, WINDOW_EXE};
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -120,11 +121,17 @@ fn shutdown(reason: &str) {
     }
 }
 
-/// Opens the window, unelevated: `explorer.exe` (by its full path, never one from this folder)
-/// hands the start to the running shell, which is not elevated, so the window does not inherit
-/// this process's rights. A missing window is logged and shown in the status, not in a message
-/// box: this runs inside the window procedure.
+/// Opens the window, unelevated: an mdfan window that is open already is raised (restored when
+/// minimised and brought to the front) instead of a second one being started. Otherwise
+/// `explorer.exe` (by its full path, never one from this folder) hands the start to the running
+/// shell, which is not elevated, so the window does not inherit this process's rights. A
+/// missing window is logged and shown in the status, not in a message box: this runs inside the
+/// window procedure.
 fn open_window() {
+    if let Some(hwnd) = win::find_mdfan_window() {
+        win::raise_window(hwnd);
+        return;
+    }
     let Some(path) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(WINDOW_EXE))) else {
         return;
     };
@@ -288,6 +295,11 @@ pub fn run() -> ExitCode {
     win::set_dpi_awareness();
     win::raise_priority();
 
+    if let Err(error) = Section::check_previous_version() {
+        log::write(&error);
+        win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
+        return ExitCode::FAILURE;
+    }
     let Some(_instance) = win::single_instance(INSTANCE_MUTEX) else {
         log::write("another engine is already running; this one exits");
         return ExitCode::SUCCESS;
@@ -334,7 +346,8 @@ pub fn run() -> ExitCode {
 
 /// Opens the hardware and the config, then ticks once, which also arms the timer.
 fn start(hwnd: HWND) {
-    match RealBoard::open() {
+    let identity = BoardIdentity::read();
+    match identity.supported().and_then(|description| RealBoard::open(description).map(|board| (description, board))) {
         Err(error) => {
             log::write(&format!("hardware: {error}"));
             let short: String = error.split(". ").next().unwrap_or(&error).chars().take(100).collect();
@@ -346,21 +359,22 @@ fn start(hwnd: HWND) {
                 }
             });
             let mut block = StatusBlock { pid: std::process::id(), ..StatusBlock::default() };
+            block.set_board(&identity.name, 0);
             block.state = EngineState::Failed as u32;
             block.set_message(&error);
             FAILED.with_borrow_mut(|slot| *slot = Some(block));
         }
-        Ok(board) => {
+        Ok((description, board)) => {
             match HistorySection::create() {
                 Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
                 Err(error) => log::write(&error),
             }
-            let mut config_file = ConfigFile::new();
+            let mut config_file = ConfigFile::new(description);
             let (config, mtime, error) = config_file.initial();
             if let Some(error) = &error {
                 log::write(&format!("config refused at start, using the built-in default: {error}"));
             }
-            let daemon = Daemon::new(board, config, mtime, error, Instant::now(), log::write);
+            let daemon = Daemon::new(board, &identity, config, mtime, error, Instant::now(), log::write);
             DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
             CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
         }

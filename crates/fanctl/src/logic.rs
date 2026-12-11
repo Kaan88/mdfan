@@ -8,8 +8,9 @@
 
 use std::collections::VecDeque;
 
+use fanctl_core::board::{BoardDescription, Header};
 use fanctl_core::config::{
-    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, PUMP_CHANNEL,
+    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction,
     PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE,
 };
 use fanctl_core::control::IDENTIFY_SECONDS;
@@ -74,17 +75,18 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 
 // ---- the pages --------------------------------------------------------------------------------
 
-/// The four pages, in the rail's order.
+/// The pages, in the rail's order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
     Overview,
     Curves,
     Sensors,
     Fans,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans];
+    pub const ALL: [Page; 5] = [Page::Overview, Page::Curves, Page::Sensors, Page::Fans, Page::Settings];
 
     /// The page's place in the rail.
     pub const fn index(self) -> usize {
@@ -97,38 +99,13 @@ impl Page {
             Page::Curves => "Curves",
             Page::Sensors => "Sensors",
             Page::Fans => "Fans",
+            Page::Settings => "Settings",
         }
     }
 
     /// Whether the page edits the config, and so has the Apply/Revert footer.
     pub const fn edits(self) -> bool {
-        !matches!(self, Page::Overview)
-    }
-}
-
-/// The board mdfan reads, as the Overview's heading says it. The status block carries no board
-/// name, so this is the one board the hardware crate accepts; a fork for another board changes
-/// this line and [`HEADERS`].
-pub const BOARD: &str = "MSI MPG Z790 Carbon WiFi \u{b7} NCT6687D";
-
-/// The fan headers of the board, by channel index.
-pub const HEADERS: [&str; CHANNEL_COUNT] = [
-    "CPU_FAN",
-    "PUMP_FAN",
-    "SYS_FAN1",
-    "SYS_FAN2",
-    "SYS_FAN3",
-    "SYS_FAN4",
-    "SYS_FAN5",
-    "SYS_FAN6",
-];
-
-/// The header of channel `index` on the board.
-pub const fn header(index: usize) -> &'static str {
-    if index < HEADERS.len() {
-        HEADERS[index]
-    } else {
-        "Channel"
+        matches!(self, Page::Curves | Page::Sensors | Page::Fans)
     }
 }
 
@@ -580,7 +557,7 @@ pub struct Tile {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Speed {
     Rpm(u16),
-    /// The header's tach reads nothing while the engine reads the hardware.
+    /// The header or its connected fan has no speed signal.
     NoTach,
     /// Nothing to show: no engine that reads the hardware is publishing.
     None,
@@ -645,6 +622,14 @@ pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) 
     (format!("{profile} \u{b7} {temp:.1} \u{b0}C"), RowTone::Neutral)
 }
 
+pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -> Speed {
+    if !header.has_speed_signal(channel) {
+        Speed::NoTach
+    } else {
+        rpm.filter(|&rpm| rpm > 0).map_or(Speed::None, Speed::Rpm)
+    }
+}
+
 /// The fan headers as the Overview lists them: names and profiles from the config the engine
 /// runs, live cells from the status block. `missing` is [`missing_builtins`]. While an engine
 /// that reads the hardware is alive but a header is not on mdfan control (paused, or the config
@@ -655,12 +640,15 @@ pub fn fan_rows(
     status: Option<&StatusBlock>,
     view: &EngineView,
     missing: &[BuiltIn],
+    headers: &[Header],
 ) -> Vec<FanRow> {
     let driven = view.controlling();
     let reading = view.reading();
-    (0..CHANNEL_COUNT)
-        .map(|i| {
-            let profile = channel_of(config, i).and_then(|c| c.profile.as_deref());
+    let count = status.filter(|_| reading).map_or(headers.len(), |block| block.channel_count().min(headers.len()));
+    headers.iter().take(count).enumerate()
+        .map(|(i, header)| {
+            let channel = channel_of(config, i);
+            let profile = channel.and_then(|c| c.profile.as_deref());
             let live = || status.map(|s| &s.channels[i]);
             let taken = driven && live().is_some_and(|c| c.controlled == 1);
             let lost = profile
@@ -678,14 +666,10 @@ pub fn fan_rows(
             } else {
                 Duty::None
             };
-            let speed = match live().filter(|_| reading) {
-                Some(c) if c.rpm > 0 => Speed::Rpm(c.rpm),
-                Some(_) => Speed::NoTach,
-                None => Speed::None,
-            };
+            let speed = if reading { fan_speed(header, channel, live().map(|c| c.rpm)) } else { Speed::None };
             FanRow {
-                name: channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()),
-                header: header(i).to_string(),
+                name: channel.map_or_else(|| spare_name(i), |c| c.name.clone()),
+                header: header.name.to_owned(),
                 profile: profile.map(str::to_string),
                 chip,
                 tone,
@@ -746,7 +730,7 @@ pub struct Banner {
     pub action: Option<Action>,
 }
 
-/// `names` as a person lists them: "Back", "Back and Bottom", "Back, Bottom and Side".
+/// `names` as a person lists them: "Rear", "Rear and Top", "Rear, Front, and Top".
 pub fn join_names(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -761,6 +745,7 @@ pub fn join_names(names: &[&str]) -> String {
 pub struct Live<'a> {
     /// The config the engine runs (the one last applied).
     pub config: &'a Config,
+    pub headers: &'a [Header],
     pub status: Option<&'a StatusBlock>,
     pub view: &'a EngineView,
     /// The last good reading of each hardware source.
@@ -960,11 +945,11 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         .map(|(i, tile)| BuiltIn::BOTH.get(i).map_or(tile.label.as_str(), |b| b.source()))
         .collect();
     hist.retain(&keys);
-    let rows = fan_rows(config, status, view, &missing);
+    let rows = fan_rows(config, status, view, &missing, live.headers);
     Overview {
         badge: badge(view, &missing),
         banner: banner(live, &missing),
-        summary: fan_summary(&rows),
+        summary: if rows.is_empty() { String::new() } else { fan_summary(&rows) },
         poll: if alive { poll_text(config.poll_interval_ms) } else { String::new() },
         pause: view.can_pause(),
         pausing: live.pausing && view.can_pause(),
@@ -1073,43 +1058,16 @@ pub fn identify_label(seconds_left: u8, pending: bool) -> String {
     }
 }
 
-/// The driven headers whose tach reads nothing, once the engine has run a few ticks: their
-/// names, in header order.
-pub fn tachless(config: &Config, status: Option<&StatusBlock>, view: &EngineView) -> Vec<String> {
-    let Some(block) = status.filter(|_| view.controlling()) else {
-        return Vec::new();
-    };
-    if block.tick < 3 {
-        return Vec::new();
-    }
-    (0..CHANNEL_COUNT)
-        .filter(|&i| block.channels[i].controlled == 1 && block.channels[i].rpm == 0)
-        .map(|i| channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()))
-        .collect()
-}
-
 /// The note on the pump's row: the floor the config enforces for it.
 pub fn pump_note() -> String {
     format!("never below {PUMP_MIN_DUTY} %")
 }
 
-/// The note under the fans page: what Identify does, and which driven headers report no speed.
-pub fn fans_note(tachless: &[String]) -> String {
-    let mut note = format!(
-        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %."
-    );
-    if !tachless.is_empty() {
-        let names: Vec<&str> = tachless.iter().map(String::as_str).collect();
-        if tachless.len() == 1 {
-            note.push_str(&format!(" {} reports no speed on this board; it still follows its profile.", names[0]));
-        } else {
-            note.push_str(&format!(
-                " {} report no speed on this board; they still follow their profiles.",
-                join_names(&names)
-            ));
-        }
-    }
-    note
+/// The note under the Fans page explains Identify, the pump floor, and the tach setting.
+pub fn fans_note() -> String {
+    format!(
+        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %. Check No tach if the connected fan has no speed signal."
+    )
 }
 
 // ---- the footer and the rail's badges ---------------------------------------------------------
@@ -1197,6 +1155,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 response_delay: a_delay,
                 deviance_decreasing: a_deviance_down,
                 response_delay_decreasing: a_delay_down,
+                ignore_hysteresis_at_limits: a_limits,
             },
             FunctionKind::Standard {
                 deviance: b_deviance,
@@ -1204,6 +1163,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 response_delay: b_delay,
                 deviance_decreasing: b_deviance_down,
                 response_delay_decreasing: b_delay_down,
+                ignore_hysteresis_at_limits: b_limits,
             },
         ) => {
             u32::from(a_deviance != b_deviance)
@@ -1211,6 +1171,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
                 + u32::from(a_delay != b_delay)
                 + u32::from(a_deviance_down != b_deviance_down)
                 + u32::from(a_delay_down != b_delay_down)
+                + u32::from(a_limits != b_limits)
         }
         _ => 1,
     };
@@ -1306,15 +1267,16 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     for index in 0..CHANNEL_COUNT {
         let cell = |config: &Config| {
             channel_of(config, index).map_or(
-                (spare_name(index), None, 0),
-                |c| (c.name.clone(), c.profile.clone(), c.min_duty),
+                (spare_name(index), None, 0, true),
+                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach),
             )
         };
-        let (saved_name, saved_profile, saved_min) = cell(saved);
-        let (edit_name, edit_profile, edit_min) = cell(edit);
+        let (saved_name, saved_profile, saved_min, saved_tach) = cell(saved);
+        let (edit_name, edit_profile, edit_min, edit_tach) = cell(edit);
         let count = u32::from(saved_name != edit_name)
             + u32::from(saved_profile != edit_profile)
-            + u32::from(saved_min != edit_min);
+            + u32::from(saved_min != edit_min)
+            + u32::from(saved_tach != edit_tach);
         if count > 0 {
             let name = if edit_name.is_empty() { spare_name(index) } else { edit_name };
             edits.push(PendingEdit { page: Page::Fans, phrase: format!("to {name}"), changes: count, fans: None });
@@ -1359,6 +1321,9 @@ pub struct Response {
     pub skip_up: u8,
     /// The same going down, when it differs from the one going up.
     pub skip_down: Option<u8>,
+    /// Fan Control's "Ignore hysteresis at limits": at the curve's ends the hysteresis band
+    /// no longer holds the duty (the response delay still does).
+    pub at_limits: bool,
 }
 
 /// The engine's own step sizes: (least up, most up, least down, most down). A least-down of 0
@@ -1386,6 +1351,7 @@ pub fn response(f: &Function) -> Option<Response> {
         response_delay,
         deviance_decreasing,
         response_delay_decreasing,
+        ignore_hysteresis_at_limits,
         ..
     } = &f.kind
     else {
@@ -1403,6 +1369,7 @@ pub fn response(f: &Function) -> Option<Response> {
         step_down: down_max,
         skip_up: up_min,
         skip_down: (down_min != up_min).then_some(down_min),
+        at_limits: ignore_hysteresis_at_limits.unwrap_or(false),
     })
 }
 
@@ -1435,6 +1402,7 @@ fn make_standard(f: &mut Function) {
             response_delay: Some(DELAY_DEFAULT),
             deviance_decreasing: None,
             response_delay_decreasing: None,
+            ignore_hysteresis_at_limits: None,
         };
     }
     if let FunctionKind::Standard { deviance, only_downward, response_delay, .. } = &mut f.kind {
@@ -1509,6 +1477,16 @@ pub fn set_skip_up(f: &mut Function, value: u8) {
 pub fn set_skip_down(f: &mut Function, value: u8) {
     make_standard(f);
     f.step_size_min_decreasing = value.max(1);
+}
+
+/// Sets "skip the wait at the curve's ends".
+/// Off is stored as "left out" (`None`), the engine's reading of it, so a config that never
+/// used the flag does not grow the key when it is switched off again.
+pub fn set_at_limits(f: &mut Function, on: bool) {
+    make_standard(f);
+    if let FunctionKind::Standard { ignore_hysteresis_at_limits, .. } = &mut f.kind {
+        *ignore_hysteresis_at_limits = on.then_some(true);
+    }
 }
 
 /// The Standard responses the window switched to "Direct", one slot per profile, so switching
@@ -1803,29 +1781,18 @@ pub fn apply_enabled(pending: &Pending) -> bool {
     !pending.is_empty()
 }
 
-/// The channel entries the window edits, one per header 0..=7: a config without an entry for a
-/// header gets a BIOS one, so every row edits a real entry.
-pub fn expand_channels(channels: Vec<Channel>) -> Vec<Channel> {
-    (0..CHANNEL_COUNT)
-        .map(|i| {
+/// Keep saved entries and give each missing physical header a BIOS entry for the editor.
+pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescription>) -> Vec<Channel> {
+    if let Some(board) = board {
+        for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
-            channels.iter().find(|c| c.index == index).cloned().unwrap_or(Channel {
-                index,
-                name: spare_name(i),
-                profile: None,
-                min_duty: 0,
-            })
-        })
-        .collect()
-}
-
-/// The pump's floor the config enforces (shown beside the pump's min_duty field).
-pub fn min_duty_floor(index: u8) -> u8 {
-    if index == PUMP_CHANNEL {
-        PUMP_MIN_DUTY
-    } else {
-        0
+            if channels.iter().all(|channel| channel.index != index) {
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, tach: true });
+            }
+        }
     }
+    channels.sort_by_key(|channel| channel.index);
+    channels
 }
 
 // ---- the page grids ---------------------------------------------------------------------------
@@ -1843,17 +1810,19 @@ pub struct TilePlan {
 }
 
 /// The height the fan card needs: its caption row, eight one-line rows and a margin.
-pub const FAN_MIN: f32 = 24.0 + CHANNEL_COUNT as f32 * 22.0 + 6.0;
+pub fn fan_min(headers: usize) -> f32 {
+    if headers == 0 { 0.0 } else { 24.0 + headers as f32 * 22.0 + 6.0 }
+}
 
-/// Which tile sizes the Overview uses: the largest that leaves the fan card [`FAN_MIN`] of the
+/// Which tile sizes the Overview uses: the largest that leaves the fan card [`fan_min`] of the
 /// `avail` height below the banner. Roomy (100 and 88) wants a page 640 wide, compact (76 and
 /// 64) 560; tight (60 and 62) always fits what it can. Small tiles take four columns from 700
 /// wide, or as soon as more than four would otherwise need a second row.
-pub fn tile_plan(width: f32, avail: f32, sensors: usize) -> TilePlan {
+pub fn tile_plan(width: f32, avail: f32, sensors: usize, headers: usize) -> TilePlan {
     let need = |big: f32, small: f32, gap: f32, cols: usize| {
         big + gap + sensors.div_ceil(cols.max(1)) as f32 * (small + gap)
     };
-    let room = (avail - FAN_MIN).max(0.0);
+    let room = (avail - fan_min(headers)).max(0.0);
     let four = width >= 700.0 || sensors > 4;
     let cols = if four { 4 } else { 2 };
     for (least_width, big, small, gap) in [(640.0, 100.0, 88.0, 10.0), (560.0, 76.0, 64.0, 8.0)] {
@@ -1921,6 +1890,9 @@ pub struct FansCols {
     pub prof_w: f32,
     pub min_x: f32,
     pub min_w: f32,
+    pub tach_x: f32,
+    pub tach_w: f32,
+    pub reading_w: f32,
     /// The right edge of the live reading.
     pub rpm_r: f32,
     pub compact: bool,
@@ -1930,17 +1902,24 @@ pub struct FansCols {
 pub fn fans_cols(left: f32, width: f32) -> FansCols {
     let compact = width < 700.0;
     let name_x = left + 22.0;
-    let name_w = if compact { 116.0 } else { 154.0 };
-    let prof_x = name_x + name_w + 14.0;
-    let prof_w = if compact { 120.0 } else { 158.0 };
+    let gap = if compact { 8.0 } else { 12.0 };
+    let name_w = if compact { 105.0 } else { 146.0 };
+    let prof_x = name_x + name_w + gap;
+    let prof_w = if compact { 108.0 } else { 146.0 };
+    let rpm_r = left + width - 30.0;
+    let reading_w = if compact { 60.0 } else { 72.0 };
+    let tach_w = if compact { 56.0 } else { 72.0 };
     FansCols {
         name_x,
         name_w,
         prof_x,
         prof_w,
-        min_x: prof_x + prof_w + 14.0,
-        min_w: 84.0,
-        rpm_r: left + width - 30.0,
+        min_x: prof_x + prof_w + gap,
+        min_w: if compact { 72.0 } else { 84.0 },
+        tach_x: rpm_r - reading_w - tach_w - 8.0,
+        tach_w,
+        reading_w,
+        rpm_r,
         compact,
     }
 }
@@ -1949,17 +1928,14 @@ pub fn fans_cols(left: f32, width: f32) -> FansCols {
 /// while it counts down, and right of the room the reading needs. `None` when it would crowd
 /// the minimum field (and, on a wide page, the pump's note).
 pub fn identify_rect(cols: &FansCols, cy: f32, button_w: f32) -> Option<Rect> {
-    let reading_w = if cols.compact { 64.0 } else { 108.0 };
-    let x = cols.rpm_r - reading_w - button_w;
+    let x = cols.tach_x - 8.0 - button_w;
     let clear = cols.min_x + cols.min_w + if cols.compact { 16.0 } else { 40.0 };
     (x > clear).then(|| Rect::new(x, cy - 14.0, button_w, 28.0))
 }
 
-/// The live reading's column of a fans row: as wide as its widest text ("1327 rpm" over "tach
-/// ok", or "no tach" when the page is compact).
+/// The live speed column of a Fans row.
 pub fn reading_rect(cols: &FansCols, row: Rect) -> Rect {
-    let w = if cols.compact { 64.0 } else { 108.0 };
-    Rect::new(cols.rpm_r - w, row.y, w, row.h)
+    Rect::new(cols.rpm_r - cols.reading_w, row.y, cols.reading_w, row.h)
 }
 
 #[cfg(test)]

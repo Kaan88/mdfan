@@ -1,0 +1,292 @@
+//! The window checks releases and hands a verified installer to Windows for elevation.
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mdshared_app::settings;
+use mdshared_app::single_mutex::{self, Instance};
+use mdshared_app::update::{self, Download, Platform, UpdateManifest, Version};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::OpenMutexW;
+use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub const REPO: &str = "https://github.com/Kaan88/mdfan";
+const MANIFEST_URL: &str = "https://github.com/Kaan88/mdfan/releases/latest/download/mdfan-update.txt";
+const MAX_SETUP_BYTES: u64 = 128 * 1024 * 1024;
+const SETUP_MUTEX: &str = r"Global\mdfan-setup";
+const SETUP_ARGS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE";
+
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub version: Version,
+    pub notes: Option<String>,
+    setup: Download,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Checked(Result<Option<Offer>, String>),
+    Installed(Result<single_mutex::Guard, String>),
+    Managed,
+}
+
+pub fn managed_by_hub() -> bool {
+    settings::data_dir("Hub").is_some_and(|dir| hub_manages(&dir))
+}
+
+fn hub_manages(hub_dir: &Path) -> bool {
+    hub_dir.join("managed").join("mdfan").is_file()
+}
+
+pub fn check() -> Event {
+    if managed_by_hub() {
+        return Event::Managed;
+    }
+    let result = mdshared_fetch::fetch_file(
+        "mdfan",
+        MANIFEST_URL,
+        update::MAX_MANIFEST_BYTES,
+        Duration::from_secs(15),
+    )
+    .map_err(|err| format!("Could not check for updates. {err}"))
+    .and_then(|bytes| {
+        let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|err| err.to_string())?;
+        offer(&bytes, &current)
+    });
+    Event::Checked(result)
+}
+
+fn offer(bytes: &[u8], current: &Version) -> Result<Option<Offer>, String> {
+    let manifest = UpdateManifest::parse(bytes).map_err(|err| err.to_string())?;
+    let Some(asset) = update::newer(current, &manifest, Platform::WindowsX64) else {
+        return Ok(None);
+    };
+    let version = manifest.version;
+    let filename = setup_filename(&version);
+    let url = format!("{REPO}/releases/download/v{version}/{filename}");
+    if asset.name != filename || asset.url != url {
+        return Err("The release lists an unexpected setup file.".into());
+    }
+    let size = asset.size();
+    let setup = Download::new(asset.url, asset.sha256).with_size(size);
+    expected_size(&setup)?;
+    Ok(Some(Offer {
+        version,
+        notes: manifest.notes,
+        setup,
+    }))
+}
+
+fn setup_filename(version: &Version) -> String {
+    format!("mdfan-setup-{version}.exe")
+}
+
+fn expected_size(setup: &Download) -> Result<usize, String> {
+    setup
+        .size()
+        .filter(|&size| size <= MAX_SETUP_BYTES)
+        .map(|size| size as usize)
+        .ok_or_else(|| "The release lists an invalid setup file size.".into())
+}
+
+pub fn install(offer: &Offer) -> Event {
+    if managed_by_hub() {
+        return Event::Managed;
+    }
+    let filename = setup_filename(&offer.version);
+    let result = prepare_setup(&offer.setup, &filename);
+    if managed_by_hub() {
+        return Event::Managed;
+    }
+    Event::Installed(result.and_then(|(dir, guard)| {
+        let path = dir.path().join(filename);
+        // Hold the verified file read-only through ShellExecuteExW and its UAC prompt.
+        let _file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .map_err(|err| format!("Could not open the downloaded setup. {err}"))?;
+        verify_setup(&path, &offer.setup)?;
+        ensure_setup_idle()?;
+        launch_setup(&path)?;
+        // The elevated setup still needs its executable after the window closes.
+        let _ = dir.keep();
+        Ok(guard)
+    }))
+}
+
+fn prepare_setup(setup: &Download, filename: &str) -> Result<(tempfile::TempDir, single_mutex::Guard), String> {
+    let guard = match single_mutex::acquire("mdfan-update") {
+        Instance::First(guard) if guard.held() => guard,
+        _ => return Err("Another mdfan update is already running, or the update lock is unavailable.".into()),
+    };
+    ensure_setup_idle()?;
+    let expected = expected_size(setup)?;
+    let data = mdshared_fetch::fetch_file("mdfan", &setup.url, expected, Duration::from_secs(180))
+        .map_err(|err| format!("Could not download the setup. {err}"))?;
+    let dir = tempfile::Builder::new()
+        .prefix("mdfan-update-")
+        .tempdir()
+        .map_err(|err| format!("Could not create a temporary update folder. {err}"))?;
+    fs::write(dir.path().join(filename), data)
+        .map_err(|err| format!("Could not save the downloaded setup. {err}"))?;
+    Ok((dir, guard))
+}
+
+fn verify_setup(path: &Path, setup: &Download) -> Result<(), String> {
+    let read_error = |err| format!("Could not read the downloaded setup. {err}");
+    if path.metadata().map_err(read_error)?.len() != expected_size(setup)? as u64 {
+        return Err("The downloaded setup does not match the release size.".into());
+    }
+    if !update::verify_sha256_file(path, &setup.sha256).map_err(read_error)? {
+        return Err("The downloaded setup failed SHA-256 verification.".into());
+    }
+    Ok(())
+}
+
+fn ensure_setup_idle() -> Result<(), String> {
+    // Inno Setup holds this mutex while installing, including after the updating window exits.
+    let name = wide(SETUP_MUTEX);
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if !mutex.is_null() {
+        unsafe { CloseHandle(mutex) };
+    } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+        return Ok(());
+    }
+    Err("mdfan Setup is already running, or its lock is unavailable.".into())
+}
+
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn setup_command(path: &Path) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    (wide(path), wide("runas"), wide(SETUP_ARGS))
+}
+
+fn launch_setup(path: &Path) -> Result<(), String> {
+    let (file, verb, parameters) = setup_command(path);
+    let directory = wide(
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(ToOwned::to_owned))
+            .ok_or("Could not locate the current mdfan installation.")?,
+    );
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: file.as_ptr(),
+        lpVerb: verb.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|err| format!("Could not initialize the Windows shell. {err}"))?;
+        let error = (ShellExecuteExW(&mut launch) == 0).then(io::Error::last_os_error);
+        CoUninitialize();
+        if let Some(error) = error {
+            return Err(format!("Could not start mdfan Setup. {error}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn open_folder(path: Option<PathBuf>) -> Result<(), String> {
+    let path = path.ok_or("The folder path is unavailable.")?;
+    if !path.is_dir() {
+        return Err(format!("The folder does not exist yet. {}", path.display()));
+    }
+    let folder = wide(&path);
+    let verb = wide("open");
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpFile: folder.as_ptr(),
+        lpVerb: verb.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut launch) } == 0 {
+        return Err(format!("Could not open the folder. {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST: &[u8] = b"manifest: 1\n\
+version: 1.2.3\n\
+notes: mdfan 1.2.3 for Windows.\n\
+windows-x86_64.asset: mdfan-setup-1.2.3.exe\n\
+windows-x86_64.url: https://github.com/Kaan88/mdfan/releases/download/v1.2.3/mdfan-setup-1.2.3.exe\n\
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n\
+windows-x86_64.size: 3\n";
+
+    #[test]
+    fn release_manifest_parses_and_only_newer_versions_are_offered() {
+        let manifest = UpdateManifest::parse(MANIFEST).unwrap();
+        assert_eq!(manifest.asset(Platform::WindowsX64).unwrap().size(), Some(3));
+        for (current, offered) in [
+            ("1.2.2", true),
+            ("1.2.3-rc.1", true),
+            ("1.2.3", false),
+            ("1.10.0", false),
+        ] {
+            assert_eq!(
+                offer(MANIFEST, &Version::parse(current).unwrap()).unwrap().is_some(),
+                offered
+            );
+        }
+    }
+
+    #[test]
+    fn setup_must_match_both_size_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.exe");
+        let setup = offer(MANIFEST, &Version::parse("1.2.2").unwrap())
+            .unwrap()
+            .unwrap()
+            .setup;
+        fs::write(&path, b"abc").unwrap();
+        assert!(verify_setup(&path, &setup).is_ok());
+        fs::write(&path, b"abd").unwrap();
+        assert!(verify_setup(&path, &setup).unwrap_err().contains("SHA-256"));
+        fs::write(&path, b"ab").unwrap();
+        assert!(verify_setup(&path, &setup).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn setup_command_keeps_the_executable_separate_from_parameters() {
+        let path = Path::new(r"C:\A Folder\mdfan-setup-1.2.3.exe");
+        let (file, verb, args) = setup_command(path);
+        assert_eq!(file, wide(path));
+        assert_eq!(verb, wide("runas"));
+        assert_eq!(args, wide("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE"));
+    }
+
+    #[test]
+    fn only_mdfans_hub_marker_stands_down_its_updater() {
+        let local = tempfile::tempdir().unwrap();
+        let hub = local.path().join("Hub");
+        let managed = hub.join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(managed.join("mdcap"), "hub").unwrap();
+        fs::write(local.path().join("mdfan"), "hub").unwrap();
+        assert!(!hub_manages(&hub));
+        fs::write(managed.join("mdfan"), "hub").unwrap();
+        assert!(hub_manages(&hub));
+    }
+}

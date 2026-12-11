@@ -609,7 +609,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -729,8 +729,13 @@ dependencies = [
  "embed-resource",
  "fanctl-core",
  "mdshared-app",
+ "mdshared-fetch",
  "mdshared-text",
  "mdshared-ui",
+ "serde",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
+ "windows",
  "windows-sys 0.60.2",
 ]
 
@@ -739,7 +744,9 @@ name = "fanctl-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "toml 0.9.12+spec-1.1.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -753,7 +760,8 @@ dependencies = [
 name = "fanctl-hw"
 version = "0.1.0"
 dependencies = [
- "libloading",
+ "fanctl-core",
+ "libloading 0.8.9",
  "nvml-wrapper",
  "windows-sys 0.60.2",
 ]
@@ -763,6 +771,8 @@ name = "fanctl-poc"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "embed-resource",
+ "fanctl-core",
  "fanctl-hw",
  "windows-sys 0.60.2",
 ]
@@ -1231,6 +1241,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1346,6 +1362,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1409,6 +1435,16 @@ source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2ef854e1cec97acba
 dependencies = [
  "libc",
  "notify",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "mdshared-fetch"
+version = "0.1.0"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2ef854e1cec97acbab63d2937487d4c03226003d#2ef854e1cec97acbab63d2937487d4c03226003d"
+dependencies = [
+ "libc",
+ "libloading 0.9.1",
  "windows-sys 0.59.0",
 ]
 
@@ -1608,7 +1644,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d5c6c0ef9702176a570f06ad94f3198bc29c524c8b498f1b9346e1b1bdcbb3a"
 dependencies = [
  "bitflags 2.13.2",
- "libloading",
+ "libloading 0.8.9",
  "nvml-wrapper-sys",
  "static_assertions",
  "thiserror 1.0.69",
@@ -1621,7 +1657,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b4d594420fcda43b1c2c4bd44d48974aa3c7a9ab2cbf10dc18e35265767bf0b"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -2434,6 +2470,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -3642,7 +3691,7 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "once_cell",
  "rustix 1.1.6",
  "x11rb-protocol",
@@ -3882,6 +3931,12 @@ name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"

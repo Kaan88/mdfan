@@ -1,0 +1,126 @@
+//! Per-user window preferences, independent of the fan engine's config.
+
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use mdshared_app::{backdrop::Backdrop, settings};
+use serde::{Deserialize, Serialize};
+
+const DAY: u64 = 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    #[serde(with = "backdrop_key")]
+    pub backdrop: Backdrop,
+    pub automatic_updates: bool,
+    last_automatic_check: u64,
+    pub place: Option<String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            backdrop: Backdrop::Acrylic,
+            automatic_updates: true,
+            last_automatic_check: 0,
+            place: None,
+        }
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    Some(fanctl_core::config::config_path()?.with_file_name("window.toml"))
+}
+
+impl Preferences {
+    pub fn load(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self {
+                place: legacy_place(),
+                ..Self::default()
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn claim_automatic_check(&mut self, now: u64) -> bool {
+        if !self.automatic_updates || now.saturating_sub(self.last_automatic_check) < DAY {
+            return false;
+        }
+        self.last_automatic_check = now;
+        true
+    }
+}
+
+/// Merge changes from separate windows, including the claim for today's automatic check.
+pub fn edit<R>(path: &Path, change: impl FnOnce(&mut Preferences) -> R) -> io::Result<R> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut prefs = Preferences::load(path);
+    let before = toml::to_string(&prefs).map_err(io::Error::other)?;
+    let result = change(&mut prefs);
+    let after = toml::to_string(&prefs).map_err(io::Error::other)?;
+    if before != after {
+        settings::write_atomic(path, &after)?;
+    }
+    Ok(result)
+}
+
+fn legacy_place() -> Option<String> {
+    let path = settings::default_settings_path("mdfan")?;
+    let text = settings::read(&path).ok()??;
+    settings::pairs(&text).find_map(|(key, value)| (key == "place").then(|| value.to_owned()))
+}
+
+mod backdrop_key {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(value: &Backdrop, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value.key())
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Backdrop, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Backdrop::parse(&key).ok_or_else(|| serde::de::Error::custom("unknown window backdrop"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_broken_preferences_have_defaults_and_edits_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        assert_eq!(Preferences::load(&path).backdrop, Backdrop::Acrylic);
+        fs::write(&path, "automatic_updates = false\nbackdrop = [").unwrap();
+        assert!(Preferences::load(&path).automatic_updates);
+        edit(&path, |prefs| prefs.backdrop = Backdrop::Mica).unwrap();
+        edit(&path, |prefs| prefs.automatic_updates = false).unwrap();
+        let prefs = Preferences::load(&path);
+        assert_eq!(prefs.backdrop, Backdrop::Mica);
+        assert!(!prefs.automatic_updates);
+    }
+
+    #[test]
+    fn automatic_check_is_claimed_once_in_each_24_hour_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        let now = DAY * 1000;
+        assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + DAY - 1)).unwrap());
+        assert!(edit(&path, |prefs| prefs.claim_automatic_check(now + DAY)).unwrap());
+    }
+}

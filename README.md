@@ -24,8 +24,8 @@ ported from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/Libre
 | `fanctl-poc` CLI: read temperatures, RPM, PWM and mode | **Works**, verified on the board against HWiNFO |
 | `fanctl-poc set` / `release`: manual duty, then hand back to the BIOS | Built and reviewed against LHM; **not yet run on hardware** |
 | `fanctl-poc log`: record everything as CSV (for comparing with Fan Control) | Works |
-| `fanctl-engine`: sensors, curves, hysteresis, step limits (CoolerControl port) | **Done**, 109 tests; checked line by line against CoolerControl |
-| `mdfan` window (`crates/fanctl`, `mdfan.exe`): four pages, live values from the status block, edits apply when you click Apply | **Done**; still runs alone with `--demo` data |
+| `fanctl-engine`: sensors, curves, hysteresis, step limits (CoolerControl port) | **Done**, 121 tests; checked line by line against CoolerControl |
+| `mdfan` window (`crates/fanctl`, `mdfan.exe`): live values from the status block, engine config editing and window settings | **Done**; still runs alone with `--demo` data |
 | `fanctld`: the engine process (`mdfan-engine.exe`) that actually drives the fans | **Built and unit-tested**; not yet run against real fans |
 
 So today mdfan is a complete controller that has not yet driven a real fan: the engine and the window are written and
@@ -35,7 +35,7 @@ unit-tested, and the first hardware run is still the owner's.
 
 | Curves | Fans |
 |---|---|
-| ![The curve editor with the live temperature and duty markers](crates/fanctl/screenshots/curves-dark.png) | ![Per-header profile and floor](crates/fanctl/screenshots/channels.png) |
+| ![The curve editor with the live temperature and duty markers](crates/fanctl/screenshots/curves-dark.png) | ![Per-header profile and floor](crates/fanctl/screenshots/fans.png) |
 
 ## Why
 
@@ -57,9 +57,9 @@ exists while its window is open. See [APP-PLAN.md](APP-PLAN.md).
 | Crate | What it is |
 |---|---|
 | [`crates/fanctl-hw`](crates/fanctl-hw) | PawnIO, Super I/O detection, the NCT6687D register map (read, manual write, restore), the Intel package temperature (MSR) and the NVIDIA core temperature (NVML). **The board-specific part.** |
-| [`crates/fanctl-core`](crates/fanctl-core) | The config format (TOML, CoolerControl's field names), its validation, the default profile, and the shared-memory status block between engine and UI |
+| [`crates/fanctl-core`](crates/fanctl-core) | The config format (TOML, CoolerControl's field names), its validation, the built-in default a new install starts from and an example config, and the shared-memory status block between engine and UI |
 | [`crates/fanctl-engine`](crates/fanctl-engine) | The engine, ported from CoolerControl: time average, EMA and mix sensors, graph curves, hysteresis and response delay (with separate up and down values, and a change applied only once it held for the whole delay: mdfan changes, see [the findings](docs/FANCONTROL-FINDINGS.md)), step limits, the safety latch, "a missing temperature counts as 100 °C". Pure logic, no hardware |
-| [`crates/fanctl`](crates/fanctl) | The window, `mdfan.exe`, on the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit: Overview, Curves, Sensors, Fans. It maps the status block read-only and sends the engine a few window messages (see `crates/fanctl-core/src/control.rs`) |
+| [`crates/fanctl`](crates/fanctl) | The window, `mdfan.exe`, on the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit: Overview, Curves, Sensors, Fans, Settings. It maps the status block read-only and sends the engine a few window messages (see `crates/fanctl-core/src/control.rs`) |
 | [`crates/fanctld`](crates/fanctld) | The engine process, `mdfan-engine.exe`: reads the CPU/GPU temperatures and the chip, ticks the engine, writes a header only when needed, publishes the status block, reloads the config when it changes, owns the tray icon. `mdfan-engine install` / `uninstall` manage the elevated logon task |
 | [`crates/fanctl-poc`](crates/fanctl-poc) | The diagnostic CLI: status, `--once`, `set`, `release`, `log` |
 | [`tools/parity_load.py`](tools/parity_load.py), [`crates/fanctl-engine/examples/replay.rs`](crates/fanctl-engine/examples/replay.rs) | The parity check against Fan Control: scripted load, then a tick-by-tick replay |
@@ -88,6 +88,14 @@ mdfan. Uninstalling runs `mdfan-engine uninstall --quiet`: the fans go back to t
 Your config in `%APPDATA%\mdfan` is kept. The logon task is registered for the user who runs the setup: run it from
 your own account, not by entering a different administrator's password at the UAC prompt.
 
+**What a new install controls.** The engine and window start from the detected board's built-in
+default when there is no config file. The CPU and pump headers follow curves on a 20-second
+CPU average, and system headers stay on BIOS control. The default uses only CPU temperature,
+so it works without an NVIDIA GPU. Assign other headers on the Fans page and check **No tach**
+for any connected fan without a speed signal. Shape the curves on Curves, then click **Apply**
+to save `%APPDATA%\mdfan\config.toml`. The engine reloads the file on its next poll.
+`docs/config.example.toml` contains the Z790 Carbon default.
+
 Without the installer:
 
 1. `cargo build --release`.
@@ -99,8 +107,10 @@ Without the installer:
 4. To stop or remove: Exit in the tray's menu hands the fans back to the BIOS for this session; `mdfan-engine
    uninstall` (administrator) also removes the logon task.
 
-Where things live: the config at `%APPDATA%\mdfan\config.toml` (the built-in default is used while there is no file),
-and the engine log at `%LOCALAPPDATA%\mdfan\engine.log` (moved to `engine.old.log` once it passes 1 MB).
+Where things live: the config at `%APPDATA%\mdfan\config.toml` (while there is no file, the built-in default —
+`Config::generic()`, a safe CPU-only start — is used by the engine and the window alike),
+window preferences at `%APPDATA%\mdfan\window.toml`, and the engine log at `%LOCALAPPDATA%\mdfan\engine.log`
+(moved to `engine.old.log` once it passes 1 MB). The window's Settings page also checks for updates.
 
 **Fan Control:** mdfan checks for `FanControl.exe` every tick and pauses itself while it runs — every fan is left to
 Fan Control, and mdfan takes over again when it exits. So exit Fan Control and remove it from your startup; do not let
@@ -111,6 +121,22 @@ panic, the end of the Windows session) gives the fans back by itself.
 
 Honest status: the engine has not yet run against real fans. Taking and giving back headers is unit-tested against a
 fake board; the first hardware run is the owner's.
+
+## Moving from Fan Control
+
+Open **Settings → Configuration → Import from Fan Control…** and choose a configuration JSON from Fan Control's
+`Configurations` folder. Review the **Carried over** and **Not carried** lists, then click
+**Use this** to stage the imported settings. This replaces any pending edits. Review the
+profiles, sensors and header assignments, then click **Apply** to save or **Revert** to discard.
+**Cancel** closes the import review without changing your edits.
+
+The importer matches control hardware IDs to the selected board's chip and header order. It
+carries graph, linear and flat curves, sync assignments, compatible temperature sensors,
+hysteresis (including **Ignore hysteresis at limits**), ramp rates and per-header minimums.
+The review flags controls from a different chip, unavailable headers and pump assignments below
+the board's minimum. Those assignments are skipped and the affected headers stay on BIOS control.
+Mix curves, start/stop settings and optional missing-sensor behavior also appear in the review.
+mdfan uses its 100 °C failsafe for missing readings.
 
 ## Building and running
 

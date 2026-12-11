@@ -6,14 +6,14 @@
 //! namespace, so only processes of this logon session see it at all.
 
 use fanctl_core::history::{self, HistoryBlock};
-use fanctl_core::status::{SHM_NAME, StatusBlock, publish};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use fanctl_core::status::{PREVIOUS_SHM_NAME, SHM_NAME, StatusBlock, VERSION, publish};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
 
 /// SYSTEM and Administrators: all; interactive users: read.
@@ -29,6 +29,17 @@ pub struct Section {
 }
 
 impl Section {
+    pub fn check_previous_version() -> Result<(), String> {
+        let previous = wide(PREVIOUS_SHM_NAME);
+        // SAFETY: the section name is NUL-terminated.
+        let old_map = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, previous.as_ptr()) };
+        if !old_map.is_null() {
+            unsafe { CloseHandle(old_map) };
+            return Err(format!("Status version 2 is still mapped. Close the older window or engine before starting version {VERSION}."));
+        }
+        Ok(())
+    }
+
     pub fn create() -> Result<Self, String> {
         let section = Self::create_named(SHM_NAME, size_of::<StatusBlock>())?;
         section.publish(&StatusBlock { pid: std::process::id(), ..StatusBlock::default() });
@@ -60,6 +71,25 @@ impl Section {
         unsafe { LocalFree(descriptor) };
         if map.is_null() {
             return Err(format!("{name} could not be created: {create_error}"));
+        }
+        if name == SHM_NAME && create_error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            // An older writer or a window holding a stale view can leave a section behind.
+            // Reuse it only if its layout is ours and it has the full expected size.
+            let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, 2 * size_of::<u32>()) };
+            let compatible = if view.Value.is_null() {
+                false
+            } else {
+                unsafe {
+                    let words = view.Value.cast::<u32>();
+                    let compatible = words.read_volatile() == fanctl_core::status::MAGIC && words.add(1).read_volatile() == VERSION;
+                    UnmapViewOfFile(view);
+                    compatible
+                }
+            };
+            if !compatible {
+                unsafe { CloseHandle(map) };
+                return Err(format!("An incompatible status block is already mapped. Close the older window or engine before starting version {VERSION}."));
+            }
         }
         // SAFETY: `map` is the section just created; the view is unmapped in Drop.
         let view = unsafe { MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, size) };

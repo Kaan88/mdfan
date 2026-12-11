@@ -12,18 +12,29 @@ The board mdfan was written for. Use this page as the template for a new board's
 | Access | PawnIO `LpcIO` module; every access holds `Global\Access_ISABUS.HTP.Method` |
 | Status | Read verified against HWiNFO. `set` / `release` reviewed against LHM, not yet run on hardware; the engine (`mdfan-engine.exe`) also not yet run against real fans |
 
+Firmware identity, read with `reg query` from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`:
+
+| Registry value | Observed string |
+|---|---|
+| `BaseBoardManufacturer` | `Micro-Star International Co., Ltd.` |
+| `BaseBoardProduct` | `MPG Z790 CARBON WIFI (MS-7D89)` |
+
 ## Headers
 
-| Index | Header | Use on this machine | Tach |
+| Index | Header | Role | Tach pin |
 |---|---|---|---|
-| 0 | CPU_FAN | radiator fans | reports |
-| 1 | PUMP_FAN | AIO pump (never below 50 %) | reports |
-| 2 | SYS_FAN1 | back fan | reports |
-| 3 | SYS_FAN2 | bottom fan | **0 RPM** with the budget fans used (see FANCONTROL-FINDINGS, finding 2) |
-| 4 | SYS_FAN3 | empty | |
-| 5 | SYS_FAN4 | side middle fan | **0 RPM** with the budget fans used |
-| 6 | SYS_FAN5 | side fan | **0 RPM** with the budget fans used |
-| 7 | SYS_FAN6 | empty | |
+| 0 | CPU_FAN | CPU | Yes |
+| 1 | PUMP_FAN | Pump (50% minimum) | Yes |
+| 2 | SYS_FAN1 | System | Yes |
+| 3 | SYS_FAN2 | System | Yes |
+| 4 | SYS_FAN3 | System | Yes |
+| 5 | SYS_FAN4 | System | Yes |
+| 6 | SYS_FAN5 | System | Yes |
+| 7 | SYS_FAN6 | System | Yes |
+
+All eight headers have a tach pin. The RPM values below reflect the fans connected at the time.
+For a fan without a speed signal, check **No tach** on the Fans page or set `tach = false`
+in its `[[channel]]` entry.
 
 ## Registers (NCT6687D, EC space through the page/index/data ports at base + 4/5/6)
 
@@ -40,17 +51,17 @@ The sequences (save the default, set manual, restore) are in `crates/fanctl-hw/s
 
 ## Evidence
 
-`fanctl-poc --once` with Fan Control running its `balanced` profile:
+Fan readings from a historical `fanctl-poc --once` snapshot with Fan Control running its `balanced` profile.
 
 ```
 Detected NCT6687D (chip ID 0xD592, revision 0x92) at 0x4E/0x4F, HWM base 0x0A20
-idx  header    label         RPM    PWM %   mode
-0    CPU_FAN   Radiator         958   47.8  manual
-1    PUMP_FAN  Pump            2898  100.0  manual
-2    SYS_FAN1  Back             918   44.7  manual
-3    SYS_FAN2  Bottom             0   44.7  manual
-4    SYS_FAN3  (empty)            0    0.0  manual
-5    SYS_FAN4  Side Middle        0   44.7  manual
-6    SYS_FAN5  Side               0   44.7  manual
-7    SYS_FAN6  (empty)            0   50.2  auto
+idx  header       RPM  PWM %   mode
+0    CPU_FAN      958   47.8  manual
+1    PUMP_FAN    2898  100.0  manual
+2    SYS_FAN1     918   44.7  manual
+3    SYS_FAN2       0   44.7  manual
+4    SYS_FAN3       0    0.0  manual
+5    SYS_FAN4       0   44.7  manual
+6    SYS_FAN5       0   44.7  manual
+7    SYS_FAN6       0   50.2  auto
 ```

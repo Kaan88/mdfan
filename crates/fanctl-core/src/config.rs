@@ -10,8 +10,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Number of fan channels on the NCT6687D.
-pub const CHANNEL_COUNT: usize = 8;
+use crate::board::{BoardDescription, HeaderRole, MSI_MPG_Z790_CARBON_WIFI};
+
+/// Maximum number of fan channels in the config and status block.
+pub const CHANNEL_COUNT: usize = 16;
 
 /// Built-in temperature source: CPU package temperature (MSR).
 pub const SOURCE_CPU_PACKAGE: &str = "cpu_package";
@@ -185,6 +187,12 @@ pub enum FunctionKind {
         /// the highest reading in the window. mdfan addition.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response_delay_decreasing: Option<u8>,
+        /// Ignore hysteresis at limits: while the input temperature sits at or
+        /// beyond one of the curve's end temperatures, the hysteresis band no longer holds the
+        /// duty, so a sustained reading at an end applies within the response delay of its
+        /// direction. The response delay itself still applies. `None` = false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_hysteresis_at_limits: Option<bool>,
     },
 }
 
@@ -192,7 +200,7 @@ pub enum FunctionKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Channel {
-    /// NCT6687D channel index, 0..=7.
+    /// Board header index.
     pub index: u8,
     pub name: String,
     /// The profile driving it; `None` leaves it to the BIOS.
@@ -201,16 +209,48 @@ pub struct Channel {
     /// Floor for the duty written, in percent.
     #[serde(default)]
     pub min_duty: u8,
+    /// Whether the connected fan provides a speed signal. Omitted means true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub tach: bool,
 }
 
-/// Lowest duty the engine will ever write to the pump (channel 1).
-pub const PUMP_CHANNEL: u8 = 1;
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 pub const PUMP_MIN_DUTY: u8 = 50;
+
+/// The Standard function both built-in configs share: Fan Control's hysteresis up/down (°C)
+/// and response time up/down (s) map to `deviance` / `deviance_decreasing` and
+/// `response_delay` / `response_delay_decreasing`, the curve's "Ignore hysteresis at limits"
+/// is on (as in every Fan Control profile that keeps the default).
+fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8) -> Function {
+    Function {
+        step_size_min: 1,
+        step_size_max: step_up,
+        step_size_min_decreasing: 1,
+        step_size_max_decreasing: step_down,
+        threshold_hopping: true,
+        bypass_min_at_extremes: false,
+        kind: FunctionKind::Standard {
+            deviance: Some(2.0),
+            only_downward: Some(false),
+            response_delay: Some(3),
+            deviance_decreasing: Some(hysteresis_down),
+            response_delay_decreasing: Some(response_down),
+            ignore_hysteresis_at_limits: Some(true),
+        },
+    }
+}
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, String> {
+        Self::from_toml_for_board(text, None)
+    }
+
+    pub fn from_toml_for_board(text: &str, board: Option<&BoardDescription>) -> Result<Self, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-        config.validate().map_err(|errors| errors.join("\n"))?;
+        config.validate_for_board(board).map_err(|errors| errors.join("\n"))?;
         Ok(config)
     }
 
@@ -220,6 +260,10 @@ impl Config {
 
     /// Every problem found, or `Ok` when the engine can run this config.
     pub fn validate(&self) -> Result<(), Vec<String>> {
+        self.validate_for_board(None)
+    }
+
+    pub fn validate_for_board(&self, board: Option<&BoardDescription>) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         // CoolerControl clamps its poll rate to 0.5..=5 s; below that the stack, latch and window
         // caps (255 / 255 / 600 slots) would start shortening the configured delays.
@@ -309,7 +353,7 @@ impl Config {
             check_name(&mut errors, "channel", &channel.name);
             let index = usize::from(channel.index);
             if index >= CHANNEL_COUNT {
-                errors.push(format!("channel \"{}\": index {} is outside 0..=7", channel.name, channel.index));
+                errors.push(format!("channel \"{}\": index {} is outside 0..={}", channel.name, channel.index, CHANNEL_COUNT - 1));
                 continue;
             }
             if std::mem::replace(&mut seen[index], true) {
@@ -322,8 +366,9 @@ impl Config {
                 if !profiles.contains_key(profile.as_str()) {
                     errors.push(format!("channel \"{}\" uses unknown profile \"{profile}\"", channel.name));
                 }
-                if channel.index == PUMP_CHANNEL && channel.min_duty < PUMP_MIN_DUTY {
-                    errors.push(format!("the pump channel needs min_duty of at least {PUMP_MIN_DUTY}"));
+                let floor = board.and_then(|board| board.headers.get(index)).map_or(0, |header| header.min_duty());
+                if channel.min_duty < floor {
+                    errors.push(format!("the pump channel needs min_duty of at least {floor}"));
                 }
             }
         }
@@ -331,32 +376,24 @@ impl Config {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    /// The translation of the Fan Control profile `balanced.json` in use on this machine.
-    pub fn balanced() -> Self {
-        /// Fan Control's hysteresis up/down (°C) and response time up/down (s) map to
-        /// `deviance` / `deviance_decreasing` and `response_delay` / `response_delay_decreasing`.
-        fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8) -> Function {
-            Function {
-                step_size_min: 1,
-                step_size_max: step_up,
-                step_size_min_decreasing: 1,
-                step_size_max_decreasing: step_down,
-                threshold_hopping: true,
-                bypass_min_at_extremes: false,
-                kind: FunctionKind::Standard {
-                    deviance: Some(2.0),
-                    only_downward: Some(false),
-                    response_delay: Some(3),
-                    deviance_decreasing: Some(hysteresis_down),
-                    response_delay_decreasing: Some(response_down),
-                },
-            }
-        }
+    /// A fuller example for the demo, the screenshots and the tests; not a default. It shows
+    /// what a working config looks like: a CPU average and a GPU average, a case sensor that
+    /// takes the warmer of the two, three curves on them and five assigned headers (every
+    /// remaining system header stays with the BIOS). The curves and functions are
+    /// [`Config::generic()`]'s.
+    pub fn example() -> Self {
         let channel = |index: u8, name: &str, profile: Option<&str>, min_duty: u8| Channel {
             index,
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
+            tach: true,
+        };
+        let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
+            name: name.to_string(),
+            sensor: sensor.into(),
+            speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),
+            function: standard(4, 2, 4.0, 8),
         };
         Config {
             poll_interval_ms: 1000,
@@ -370,51 +407,82 @@ impl Config {
                     kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
                 },
                 CustomSensor {
-                    name: "CPU+GPU Avg".into(),
-                    kind: SensorKind::Mix {
-                        mix_function: MixFunction::Avg,
-                        sources: vec!["CPU Avg".into(), "GPU Avg".into()],
-                    },
-                },
-                CustomSensor {
                     name: "Case Temp".into(),
                     kind: SensorKind::Mix {
                         mix_function: MixFunction::Max,
-                        sources: vec!["CPU+GPU Avg".into(), "GPU Avg".into()],
+                        sources: vec!["CPU Avg".into(), "GPU Avg".into()],
                     },
                 },
             ],
             profiles: vec![
-                Profile {
-                    name: "Radiator".into(),
-                    sensor: "CPU Avg".into(),
-                    speed_profile: vec![(20.0, 25), (55.0, 25), (70.0, 35), (80.0, 45), (88.0, 55), (93.0, 70), (98.0, 100)],
-                    function: standard(4, 2, 4.0, 8),
-                },
-                Profile {
-                    name: "Pump".into(),
-                    sensor: "CPU Avg".into(),
-                    speed_profile: vec![(20.0, 60), (65.0, 60), (85.0, 75), (95.0, 100)],
-                    function: standard(5, 3, 5.0, 10),
-                },
-                Profile {
-                    name: "Case".into(),
-                    sensor: "Case Temp".into(),
-                    speed_profile: vec![(20.0, 30), (50.0, 30), (60.0, 35), (70.0, 45), (78.0, 58), (85.0, 75), (92.0, 100)],
-                    function: standard(4, 2, 4.0, 8),
-                },
+                profile("CPU", "CPU Avg", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
+                profile("Pump", "CPU Avg", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
+                profile("Case", "Case Temp", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
             ],
             channels: vec![
-                channel(0, "Radiator", Some("Radiator"), 25),
-                channel(1, "Pump", Some("Pump"), 58),
-                channel(2, "Back", Some("Case"), 30),
-                channel(3, "Bottom", Some("Case"), 30),
-                channel(4, "SYS_FAN3", None, 0),
-                channel(5, "Side Middle", Some("Case"), 30),
-                channel(6, "Side", Some("Case"), 30),
+                channel(0, "CPU fan", Some("CPU"), 30),
+                channel(1, "Pump", Some("Pump"), 60),
+                channel(2, "Rear", Some("Case"), 30),
+                Channel { tach: false, ..channel(3, "Front", Some("Case"), 30) },
+                channel(4, "Top", Some("Case"), 30),
+                channel(5, "SYS_FAN4", None, 0),
+                channel(6, "SYS_FAN5", None, 0),
                 channel(7, "SYS_FAN6", None, 0),
             ],
         }
+    }
+
+    /// The reference board's default, also used by the standalone config example.
+    pub fn generic() -> Self {
+        Self::generic_for(MSI_MPG_Z790_CARBON_WIFI)
+    }
+
+    /// The built-in default for a supported board. CPU and pump headers follow the CPU average.
+    /// System headers stay on BIOS control until assigned a profile.
+    pub fn generic_for(board: &BoardDescription) -> Self {
+        let profile = |name: &str, points: &[(f64, u8)]| Profile {
+            name: name.to_string(),
+            sensor: "CPU Avg".into(),
+            speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),
+            function: standard(4, 2, 4.0, 8),
+        };
+        Config {
+            poll_interval_ms: 1000,
+            sensors: vec![CustomSensor {
+                name: "CPU Avg".into(),
+                kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 20 },
+            }],
+            profiles: vec![
+                profile("CPU", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
+                profile("Pump", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
+                profile("Case", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
+            ],
+            channels: board.headers.iter().take(CHANNEL_COUNT).enumerate().map(|(index, header)| {
+                let (profile, min_duty) = match header.role {
+                    HeaderRole::Cpu => (Some("CPU"), 30),
+                    HeaderRole::Pump => (Some("Pump"), 60),
+                    HeaderRole::System => (None, 0),
+                };
+                Channel {
+                    index: index as u8,
+                    name: header.name.into(),
+                    profile: profile.map(str::to_owned),
+                    min_duty,
+                    tach: true,
+                }
+            }).collect(),
+        }
+    }
+
+    /// Whether anything in this config ends up reading the built-in `source`: a profile reading
+    /// it directly, or a custom sensor naming it (possibly through a mix that takes that
+    /// sensor). The daemon uses this to skip a wait for a reading nothing uses.
+    pub fn reads_source(&self, source: &str) -> bool {
+        // A custom sensor's sources reach a built-in only through some sensor that names the
+        // built-in directly (sensors read built-ins or earlier sensors), so one flat pass is
+        // enough.
+        self.profiles.iter().any(|profile| profile.sensor == source)
+            || self.sensors.iter().any(|sensor| sensor.kind.sources().contains(&source))
     }
 }
 
@@ -444,8 +512,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn balanced_is_valid_and_round_trips_through_toml() {
-        let config = Config::balanced();
+    fn example_is_valid_and_round_trips_through_toml() {
+        let config = Config::example();
         config.validate().unwrap();
         let text = config.to_toml();
         let back = Config::from_toml(&text).unwrap();
@@ -453,9 +521,102 @@ mod tests {
     }
 
     #[test]
-    fn the_example_config_is_the_balanced_profile() {
+    fn generic_is_valid_and_round_trips_through_toml() {
+        let config = Config::generic();
+        config.validate().unwrap();
+        let back = Config::from_toml(&config.to_toml()).unwrap();
+        assert_eq!(config, back);
+        // The whole point of the generic default: nothing reads the GPU, so a machine without
+        // an NVIDIA card never sees the 100 °C failsafe.
+        assert!(!config.reads_source(SOURCE_GPU_CORE));
+        assert!(config.reads_source(SOURCE_CPU_PACKAGE));
+    }
+
+    #[test]
+    fn the_example_config_is_the_generic_default() {
         let text = include_str!("../../../docs/config.example.toml");
-        assert_eq!(Config::from_toml(text).unwrap(), Config::balanced());
+        let expected = Config::from_toml(text).unwrap();
+        assert_eq!(Config::generic_for(MSI_MPG_Z790_CARBON_WIFI), expected);
+        assert_eq!(Config::generic(), expected);
+    }
+
+    #[test]
+    fn generic_uses_the_boards_pump_index() {
+        use crate::board::Header;
+
+        const HEADERS: &[Header] = &[MSI_MPG_Z790_CARBON_WIFI.headers[0],
+            MSI_MPG_Z790_CARBON_WIFI.headers[2], MSI_MPG_Z790_CARBON_WIFI.headers[1]];
+        let board = BoardDescription { headers: HEADERS, ..*MSI_MPG_Z790_CARBON_WIFI };
+        let config = Config::generic_for(&board);
+        assert_eq!(config.channels[1].profile, None);
+        assert_eq!(config.channels[2].index, 2);
+        assert_eq!(config.channels[2].profile.as_deref(), Some("Pump"));
+        assert_eq!(config.channels[2].min_duty, 60);
+        config.validate_for_board(Some(&board)).unwrap();
+    }
+
+    #[test]
+    fn generic_without_a_pump_assigns_only_the_cpu() {
+        use crate::board::Header;
+
+        const HEADERS: &[Header] = &[MSI_MPG_Z790_CARBON_WIFI.headers[2],
+            MSI_MPG_Z790_CARBON_WIFI.headers[0]];
+        let board = BoardDescription { headers: HEADERS, ..*MSI_MPG_Z790_CARBON_WIFI };
+        let config = Config::generic_for(&board);
+        let driven: Vec<_> = config.channels.iter().filter(|c| c.profile.is_some()).collect();
+        assert_eq!(driven.len(), 1);
+        assert_eq!(driven[0].index, 1);
+        assert_eq!(driven[0].profile.as_deref(), Some("CPU"));
+        assert_eq!(driven[0].min_duty, 30);
+    }
+
+    #[test]
+    fn channel_tach_defaults_to_true_and_false_round_trips() {
+        let legacy = "[[channel]]\nindex = 2\nname = \"System fan\"\n";
+        let config = Config::from_toml(legacy).unwrap();
+        assert!(config.channels[0].tach);
+        assert!(!config.to_toml().contains("tach ="));
+
+        let config = Config::from_toml(&format!("{legacy}tach = false\n")).unwrap();
+        assert!(!config.channels[0].tach);
+        let saved = config.to_toml();
+        assert!(saved.contains("tach = false"));
+        assert_eq!(Config::from_toml(&saved).unwrap(), config);
+    }
+
+    #[test]
+    fn reads_source_follows_profiles_and_sensors() {
+        let mut config = Config::generic();
+        assert!(!config.reads_source(SOURCE_GPU_CORE));
+        // A profile reading it directly.
+        config.profiles[0].sensor = SOURCE_GPU_CORE.into();
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A time-average sensor naming it.
+        let mut config = Config::generic();
+        config.sensors.push(CustomSensor {
+            name: "GPU Avg".into(),
+            kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
+        });
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A mix taking that sensor, without naming the built-in itself.
+        let mut config = Config::generic();
+        config.sensors.extend([
+            CustomSensor {
+                name: "GPU Avg".into(),
+                kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
+            },
+            CustomSensor {
+                name: "Max".into(),
+                kind: SensorKind::Mix { mix_function: MixFunction::Max, sources: vec!["GPU Avg".into()] },
+            },
+        ]);
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        // A sensor nothing reads still counts: it is in the config, so the engine evaluates it.
+        let mut config = Config::generic();
+        config.sensors[0].kind =
+            SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 20 };
+        assert!(config.reads_source(SOURCE_GPU_CORE));
+        assert!(!Config { sensors: vec![], ..Config::generic() }.reads_source(SOURCE_CPU_PACKAGE));
     }
 
     #[test]
@@ -475,7 +636,7 @@ mod tests {
 
     #[test]
     fn rejects_a_decreasing_deviance_out_of_range() {
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         if let FunctionKind::Standard { deviance_decreasing, .. } = &mut config.profiles[0].function.kind {
             *deviance_decreasing = Some(25.0);
         }
@@ -485,22 +646,22 @@ mod tests {
 
     #[test]
     fn rejects_unknown_and_forward_references() {
-        let mut config = Config::balanced();
-        config.sensors.swap(0, 2); // "CPU+GPU Avg" now reads sensors listed after it
+        let mut config = Config::example();
+        config.sensors.swap(0, 2); // the mix sensor now reads sensors listed after it
         assert!(config.validate().is_err());
 
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.channels[0].profile = Some("Nope".into());
         assert!(config.validate().is_err());
     }
 
     #[test]
     fn enforces_pump_floor_and_point_order() {
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.channels[1].min_duty = 40;
-        assert!(config.validate().is_err());
+        assert!(config.validate_for_board(Some(crate::board::MSI_MPG_Z790_CARBON_WIFI)).is_err());
 
-        let mut config = Config::balanced();
+        let mut config = Config::example();
         config.profiles[0].speed_profile = vec![(50.0, 30), (40.0, 40)];
         assert!(config.validate().is_err());
     }
@@ -515,7 +676,7 @@ mod tests {
 
             [[channel]]
             index = 2
-            name = "Back"
+            name = "Rear"
             profile = "P"
         "#;
         let config = Config::from_toml(text).unwrap();

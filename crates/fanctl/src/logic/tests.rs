@@ -1,7 +1,7 @@
 //! The tests of the window's pure logic. Every rule is stated by its test's name.
 
 use fanctl_core::config::{
-    CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, SensorKind,
+    Channel, Config, CustomSensor, Function, FunctionKind, MixFunction, SensorKind,
     SOURCE_GPU_CORE,
 };
 use fanctl_core::status::{
@@ -12,6 +12,7 @@ use mdshared_ui::controls::display::StatusTone;
 use mdshared_ui::infobar::{ActionKind, Severity};
 
 use super::*;
+use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
 
 const PLOT: Rect = Rect::new(50.0, 10.0, 200.0, 100.0);
 /// A wall clock far from the epoch, so "long ago" is never confused with "never".
@@ -44,23 +45,24 @@ fn with_sensor(block: &mut StatusBlock, i: usize, name: &str, value: f32) {
 
 /// A running engine's tick, now, reading both temperatures.
 fn running(now: u64) -> StatusBlock {
-    StatusBlock {
+    let mut block = StatusBlock {
         state: EngineState::Running as u32,
         unix_ms: now,
         cpu_package: 57.7,
         gpu_core: 70.3,
         ..StatusBlock::default()
-    }
+    };
+    block.set_board(TEST_BOARD.name, TEST_BOARD.headers.len());
+    block
 }
 
-/// A running engine on the balanced config: its four sensors and six driven headers.
-fn balanced_block(now: u64) -> StatusBlock {
+/// A running engine on the example config: its three sensors and five driven headers.
+fn example_block(now: u64) -> StatusBlock {
     let mut block = running(now);
     with_sensor(&mut block, 0, "CPU Avg", 56.2);
     with_sensor(&mut block, 1, "GPU Avg", 68.7);
-    with_sensor(&mut block, 2, "CPU+GPU Avg", 62.4);
-    with_sensor(&mut block, 3, "Case Temp", 68.7);
-    for (i, duty) in [26.0, 60.0, 44.0, 44.0, 0.0, 44.0, 44.0, 0.0].into_iter().enumerate() {
+    with_sensor(&mut block, 2, "Case Temp", 68.7);
+    for (i, duty) in [26.0, 60.0, 44.0, 44.0, 44.0, 0.0, 0.0, 0.0].into_iter().enumerate() {
         block.channels[i] = if duty > 0.0 {
             let rpm: u16 = [948, 1327, 1110, 0, 0, 0, 0, 0][i];
             chan(rpm, (duty * 2.55) as u8, 1, 1, duty, duty)
@@ -79,6 +81,7 @@ fn live<'a>(
 ) -> Live<'a> {
     Live {
         config,
+        headers: TEST_BOARD.headers,
         status,
         view,
         watch,
@@ -115,6 +118,7 @@ fn standard(deviance_down: Option<f32>, delay_down: Option<u8>) -> Function {
             response_delay: Some(3),
             deviance_decreasing: deviance_down,
             response_delay_decreasing: delay_down,
+            ignore_hysteresis_at_limits: None,
         },
     }
 }
@@ -140,11 +144,11 @@ fn a_duration_reads_as_a_person_says_it() {
 #[test]
 fn names_are_listed_with_an_and_before_the_last() {
     assert_eq!(join_names(&[]), "");
-    assert_eq!(join_names(&["Back"]), "Back");
-    assert_eq!(join_names(&["Back", "Bottom"]), "Back and Bottom");
+    assert_eq!(join_names(&["Rear"]), "Rear");
+    assert_eq!(join_names(&["Rear", "Top"]), "Rear and Top");
     assert_eq!(
-        join_names(&["Back", "Bottom", "Side Middle", "Side"]),
-        "Back, Bottom, Side Middle, and Side"
+        join_names(&["Rear", "Front", "Top", "Side"]),
+        "Rear, Front, Top, and Side"
     );
 }
 
@@ -269,7 +273,7 @@ fn the_badge_names_the_state_and_is_absent_without_an_engine() {
 
 #[test]
 fn a_dead_engine_is_offered_a_start() {
-    let config = Config::balanced();
+    let config = Config::example();
     let bar = banner(&live(&config, None, &EngineView::Off, &NO_WATCH), &[]).unwrap();
     assert_eq!(bar.severity, Severity::Warning);
     assert_eq!(bar.title, "The engine is not running");
@@ -282,7 +286,7 @@ fn a_dead_engine_is_offered_a_start() {
 
 #[test]
 fn the_banner_says_why_the_engine_last_stopped() {
-    let config = Config::balanced();
+    let config = Config::example();
     let mut block = running(NOW);
     block.state = EngineState::Stopped as u32;
     block.set_message("Windows is ending the session; every fan is on BIOS control");
@@ -293,7 +297,7 @@ fn the_banner_says_why_the_engine_last_stopped() {
 
 #[test]
 fn a_failed_start_shows_its_error_and_offers_to_try_again() {
-    let config = Config::balanced();
+    let config = Config::example();
     let mut input = live(&config, None, &EngineView::Off, &NO_WATCH);
     input.start_error = Some("schtasks could not be started: not found (os error 2)");
     let bar = banner(&input, &[]).unwrap();
@@ -305,7 +309,7 @@ fn a_failed_start_shows_its_error_and_offers_to_try_again() {
 
 #[test]
 fn a_start_under_way_is_said_and_keeps_its_button() {
-    let config = Config::balanced();
+    let config = Config::example();
     let mut input = live(&config, None, &EngineView::Off, &NO_WATCH);
     input.starting = true;
     let bar = banner(&input, &[]).unwrap();
@@ -315,7 +319,7 @@ fn a_start_under_way_is_said_and_keeps_its_button() {
 
 #[test]
 fn a_paused_engine_is_offered_a_resume() {
-    let config = Config::balanced();
+    let config = Config::example();
     let block = running(NOW);
     let status = Some(&block);
     let view = EngineView::Paused("Paused: every fan is on BIOS control until you resume".into());
@@ -332,7 +336,7 @@ fn a_paused_engine_is_offered_a_resume() {
 
 #[test]
 fn a_refused_config_is_an_error_that_does_not_stop_the_engine() {
-    let config = Config::balanced();
+    let config = Config::example();
     let block = running(NOW);
     let view = EngineView::ConfigError("line 3: expected a number.".into());
     let bar = banner(&live(&config, Some(&block), &view, &NO_WATCH), &[]).unwrap();
@@ -347,7 +351,7 @@ fn a_refused_config_is_an_error_that_does_not_stop_the_engine() {
 
 #[test]
 fn an_engine_that_cannot_read_the_hardware_offers_no_start() {
-    let config = Config::balanced();
+    let config = Config::example();
     let mut block = running(NOW);
     block.state = EngineState::Failed as u32;
     let view = EngineView::Failed("PawnIO is not installed.".into());
@@ -360,7 +364,7 @@ fn an_engine_that_cannot_read_the_hardware_offers_no_start() {
 
 #[test]
 fn a_starting_engine_is_news_not_trouble() {
-    let config = Config::balanced();
+    let config = Config::example();
     let block = running(NOW);
     let bar = banner(&live(&config, Some(&block), &EngineView::Starting, &NO_WATCH), &[]).unwrap();
     assert_eq!(bar.severity, Severity::Info);
@@ -370,7 +374,7 @@ fn a_starting_engine_is_news_not_trouble() {
 
 #[test]
 fn a_running_engine_shows_no_banner() {
-    let config = Config::balanced();
+    let config = Config::example();
     let block = running(NOW);
     assert!(banner(&live(&config, Some(&block), &EngineView::Running, &NO_WATCH), &[]).is_none());
 }
@@ -394,12 +398,12 @@ fn only_a_controlling_engine_can_lose_a_sensor() {
 
 #[test]
 fn the_sensors_that_read_a_source_are_followed_through_the_chain() {
-    let config = Config::balanced();
-    // 0 CPU Avg, 1 GPU Avg, 2 CPU+GPU Avg, 3 Case Temp.
-    assert_eq!(sensors_reading(&config, "gpu_core"), vec![1, 2, 3]);
-    assert_eq!(sensors_reading(&config, "cpu_package"), vec![0, 2, 3]);
+    let config = Config::example();
+    // 0 CPU Avg, 1 GPU Avg, 2 Case Temp.
+    assert_eq!(sensors_reading(&config, "gpu_core"), vec![1, 2]);
+    assert_eq!(sensors_reading(&config, "cpu_package"), vec![0, 2]);
     assert!(sensors_reading(&config, "no such source").is_empty());
-    assert!(sensor_reads(&config, 3, "gpu_core"));
+    assert!(sensor_reads(&config, 2, "gpu_core"));
     assert!(!sensor_reads(&config, 0, "gpu_core"));
     assert!(!sensor_reads(&config, 9, "gpu_core"));
 }
@@ -426,13 +430,13 @@ fn a_cycle_in_the_config_ends_the_search() {
 
 #[test]
 fn a_profile_is_on_the_failsafe_when_its_sensor_reads_a_lost_reading() {
-    let config = Config::balanced();
-    // 0 Radiator, 1 Pump, 2 Case.
+    let config = Config::example();
+    // 0 CPU, 1 Pump, 2 Case.
     let (cpu, gpu) = (&[BuiltIn::Cpu][..], &[BuiltIn::Gpu][..]);
     assert_eq!(profile_lost(&config, 2, gpu), Some(BuiltIn::Gpu));
     assert_eq!(profile_lost(&config, 0, gpu), None);
     assert_eq!(profile_lost(&config, 1, gpu), None);
-    // Through the mix: CPU+GPU Avg reads both, and Case Temp reads that.
+    // Through the mix: Case Temp reads both averages, and the Case profile reads it.
     assert_eq!(profile_lost(&config, 0, cpu), Some(BuiltIn::Cpu));
     assert_eq!(profile_lost(&config, 2, cpu), Some(BuiltIn::Cpu));
     assert_eq!(profile_lost(&config, 0, &[]), None);
@@ -441,11 +445,11 @@ fn a_profile_is_on_the_failsafe_when_its_sensor_reads_a_lost_reading() {
 
 #[test]
 fn the_profiles_in_use_come_in_header_order_once_each() {
-    let mut config = Config::balanced();
-    // 0 Radiator, 1 Pump, 2 Case.
+    let mut config = Config::example();
+    // 0 CPU, 1 Pump, 2 Case.
     assert_eq!(profiles_in_use(&config), vec![0, 1, 2]);
     // The same profiles listed out of order, and one of them twice.
-    config.channels[6].profile = Some("Radiator".into());
+    config.channels[6].profile = Some("CPU".into());
     config.channels.swap(0, 7);
     assert_eq!(profiles_in_use(&config), vec![0, 1, 2]);
     // A profile the config does not have is not in use.
@@ -474,8 +478,8 @@ fn the_watch_remembers_the_last_good_reading_and_how_long_ago_it_was() {
 
 #[test]
 fn the_lost_sensor_banner_names_it_says_when_and_offers_the_first_profile_it_drives() {
-    let config = Config::balanced();
-    let mut block = balanced_block(NOW);
+    let config = Config::example();
+    let mut block = example_block(NOW);
     block.gpu_core = f32::NAN;
     let view = EngineView::Running;
     let watch = watching(None, Some((70.3, NOW - 42_000)));
@@ -504,8 +508,8 @@ fn the_lost_sensor_banner_names_it_says_when_and_offers_the_first_profile_it_dri
 
 #[test]
 fn a_lost_sensor_outranks_a_refused_config() {
-    let config = Config::balanced();
-    let mut block = balanced_block(NOW);
+    let config = Config::example();
+    let mut block = example_block(NOW);
     block.gpu_core = f32::NAN;
     let view = EngineView::ConfigError("line 3: expected a number".into());
     let watch = watching(None, Some((70.3, NOW - 42_000)));
@@ -517,20 +521,20 @@ fn a_lost_sensor_outranks_a_refused_config() {
 
 #[test]
 fn the_tiles_come_from_the_status_block_and_get_a_history_each() {
-    let config = Config::balanced();
-    let block = balanced_block(NOW);
+    let config = Config::example();
+    let block = example_block(NOW);
     let mut hist = Histories::new();
     let model = overview(&live(&config, Some(&block), &EngineView::Running, &NO_WATCH), &mut hist);
     let labels: Vec<&str> = model.tiles.iter().map(|t| t.label.as_str()).collect();
-    assert_eq!(labels, ["CPU package", "GPU core", "CPU Avg", "GPU Avg", "CPU+GPU Avg", "Case Temp"]);
+    assert_eq!(labels, ["CPU package", "GPU core", "CPU Avg", "GPU Avg", "Case Temp"]);
     assert_eq!(model.tiles[0].value, Some(57.7));
     assert_eq!(model.tiles[2].value, Some(56.2));
     assert_eq!(model.tiles[2].kind, "Time average \u{b7} 20 s");
-    assert_eq!(model.tiles[4].kind, "Mix \u{b7} average");
+    assert_eq!(model.tiles[4].kind, "Mix \u{b7} maximum");
     assert_eq!(model.tiles[2].slot, 2);
-    assert_eq!(model.tiles.len(), model.tiles[5].slot + 1);
+    assert_eq!(model.tiles.len(), model.tiles[4].slot + 1);
     assert!(model.tiles.iter().all(|t| t.lost.is_none() && t.failsafe.is_none() && t.hint.is_empty()));
-    assert_eq!(model.summary, "6 of 8 on mdfan control");
+    assert_eq!(model.summary, "5 of 8 on mdfan control");
     assert_eq!(model.poll, "polling every 1 s");
     assert!(model.pause);
     assert_eq!(model.badge.unwrap().label, "Engine running");
@@ -539,8 +543,8 @@ fn the_tiles_come_from_the_status_block_and_get_a_history_each() {
 
 #[test]
 fn a_lost_reading_is_marked_with_its_last_value_and_what_it_touches() {
-    let config = Config::balanced();
-    let mut block = balanced_block(NOW);
+    let config = Config::example();
+    let mut block = example_block(NOW);
     block.gpu_core = f32::NAN;
     let watch = watching(None, Some((70.3, NOW - 42_000)));
     let mut hist = Histories::new();
@@ -550,17 +554,16 @@ fn a_lost_reading_is_marked_with_its_last_value_and_what_it_touches() {
     assert_eq!(gpu.lost.unwrap().ago_ms, Some(42_000));
     assert_eq!(gpu.lost.unwrap().last.unwrap().value, 70.3);
     assert_eq!(gpu.hint, "");
-    // CPU Avg reads only the CPU: untouched. The other three read the GPU.
+    // CPU Avg reads only the CPU: untouched. The other two read the GPU.
     assert_eq!(model.tiles[2].failsafe, None);
     assert_eq!(model.tiles[3].failsafe, Some(BuiltIn::Gpu));
     assert_eq!(model.tiles[4].failsafe, Some(BuiltIn::Gpu));
-    assert_eq!(model.tiles[5].failsafe, Some(BuiltIn::Gpu));
     assert_eq!(model.tiles[3].value, Some(68.7));
     // The fans whose profile reads one of them.
     let failsafe: Vec<bool> = model.rows.iter().map(|r| r.failsafe).collect();
-    assert_eq!(failsafe, [false, false, true, true, false, true, true, false]);
+    assert_eq!(failsafe, [false, false, true, true, true, false, false, false]);
     assert_eq!(model.rows[2].chip, "Case \u{b7} failsafe");
-    assert_eq!(model.rows[0].chip, "Radiator \u{b7} 56.2 \u{b0}C");
+    assert_eq!(model.rows[0].chip, "CPU \u{b7} 56.2 \u{b0}C");
     assert_eq!(model.badge.unwrap().label, "Running on failsafe");
     assert_eq!(model.banner.unwrap().title, "GPU core stopped reporting 42 s ago");
     // A loss this window never saw a reading of has no last value and no "when".
@@ -571,10 +574,10 @@ fn a_lost_reading_is_marked_with_its_last_value_and_what_it_touches() {
 
 #[test]
 fn without_an_engine_nothing_is_lost_and_nothing_drives() {
-    let config = Config::balanced();
+    let config = Config::example();
     let mut hist = Histories::new();
     let model = overview(&live(&config, None, &EngineView::Off, &NO_WATCH), &mut hist);
-    assert_eq!(model.tiles.len(), 6);
+    assert_eq!(model.tiles.len(), 5);
     assert!(model.tiles.iter().all(|t| t.value.is_none() && t.lost.is_none() && t.failsafe.is_none()));
     assert_eq!(model.tiles[0].hint, "waiting for the engine");
     assert_eq!(model.tiles[2].kind, "Time average \u{b7} 20 s");
@@ -594,8 +597,8 @@ fn without_an_engine_nothing_is_lost_and_nothing_drives() {
 
 #[test]
 fn the_histories_follow_the_names_the_engine_reports() {
-    let config = Config::balanced();
-    let mut block = balanced_block(NOW);
+    let config = Config::example();
+    let mut block = example_block(NOW);
     with_sensor(&mut block, 0, "Renamed", 56.2);
     let status = Some(&block);
     let view = EngineView::Running;
@@ -627,45 +630,46 @@ fn a_row_says_what_drives_its_fan() {
 
 #[test]
 fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
-    let mut config = Config::balanced();
-    config.channels[4].profile = None; // SYS_FAN3 stays with the BIOS
-    let block = balanced_block(NOW);
+    let mut config = Config::example();
+    config.channels[4].profile = None; // the Top header goes back to the BIOS
+    let mut block = example_block(NOW);
+    block.channels[4] = idle();
     let status = Some(&block);
-    let rows = fan_rows(&config, status, &EngineView::Running, &[]);
-    assert_eq!(rows.len(), CHANNEL_COUNT);
-    let radiator = &rows[0];
-    assert_eq!((radiator.name.as_str(), radiator.header.as_str()), ("Radiator", "CPU_FAN"));
-    assert_eq!(radiator.profile.as_deref(), Some("Radiator"));
-    assert_eq!(radiator.chip, "Radiator \u{b7} 56.2 \u{b0}C");
-    assert_eq!(radiator.duty, Duty::Engine(26.0));
-    assert_eq!(radiator.speed, Speed::Rpm(948));
-    assert!(radiator.clickable);
-    // Bottom is driven but its tach reads nothing.
+    let rows = fan_rows(&config, status, &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(rows.len(), TEST_BOARD.headers.len());
+    let cpu_fan = &rows[0];
+    assert_eq!((cpu_fan.name.as_str(), cpu_fan.header.as_str()), ("CPU fan", "CPU_FAN"));
+    assert_eq!(cpu_fan.profile.as_deref(), Some("CPU"));
+    assert_eq!(cpu_fan.chip, "CPU \u{b7} 56.2 \u{b0}C");
+    assert_eq!(cpu_fan.duty, Duty::Engine(26.0));
+    assert_eq!(cpu_fan.speed, Speed::Rpm(948));
+    assert!(cpu_fan.clickable);
+    // The connected front fan is configured without a speed signal.
     assert_eq!(rows[3].speed, Speed::NoTach);
     assert!(rows[3].clickable);
-    // SYS_FAN3 has no profile: the BIOS's, and the engine reads the hardware, so the BIOS's
-    // own register and tach show (zeros in this block).
+    // Top has no profile any more: the BIOS's, and the engine reads the hardware, so the
+    // BIOS's own register and tach show (zeros in this block).
     let spare = &rows[4];
     assert_eq!(spare.chip, "BIOS control");
     assert_eq!(spare.tone, RowTone::Outline);
-    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::NoTach, false));
-    assert_eq!(fan_summary(&rows), "6 of 8 on mdfan control");
+    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::None, false));
+    assert_eq!(fan_summary(&rows), "4 of 8 on mdfan control");
     // A header the config does not list at all.
     config.channels.retain(|c| c.index != 7);
-    let rows = fan_rows(&config, status, &EngineView::Running, &[]);
+    let rows = fan_rows(&config, status, &EngineView::Running, &[], TEST_BOARD.headers);
     assert_eq!(rows[7].name, "Channel 7");
     assert_eq!(rows[7].chip, "BIOS control");
 }
 
 #[test]
 fn with_no_engine_the_rows_say_their_profile_is_off() {
-    let config = Config::balanced();
-    let block = balanced_block(NOW);
+    let config = Config::example();
+    let block = example_block(NOW);
     // Off: no engine at all. Failed: one that cannot read the hardware. Both leave the cells
     // empty rather than show readings nobody took.
     for view in [EngineView::Off, EngineView::Failed(String::new())] {
-        let rows = fan_rows(&config, Some(&block), &view, &[]);
-        assert_eq!(rows[0].chip, "Radiator \u{b7} off");
+        let rows = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
+        assert_eq!(rows[0].chip, "CPU \u{b7} off");
         assert_eq!(rows[0].tone, RowTone::Outline);
         assert_eq!((rows[0].duty, rows[0].speed), (Duty::None, Speed::None));
         assert!(!rows[0].clickable);
@@ -678,29 +682,29 @@ fn with_no_engine_the_rows_say_their_profile_is_off() {
 /// em dash would read as a stopped fan. A stale or absent block stays empty.
 #[test]
 fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
-    let config = Config::balanced();
-    let mut block = balanced_block(NOW);
+    let config = Config::example();
+    let mut block = example_block(NOW);
     block.state = EngineState::Paused as u32;
     block.set_message("Paused: every fan is on BIOS control until you resume");
     let view = EngineView::Paused(block.message().to_string());
     let status = Some(&block);
-    let rows = fan_rows(&config, status, &view, &[]);
-    // The Radiator's profile is still on the channel, but the BIOS has the header: "off", not
+    let rows = fan_rows(&config, status, &view, &[], TEST_BOARD.headers);
+    // The CPU fan's profile is still on the channel, but the BIOS has the header: "off", not
     // clickable, and the BIOS's own register where the applied duty was.
-    assert_eq!(rows[0].chip, "Radiator \u{b7} off");
+    assert_eq!(rows[0].chip, "CPU \u{b7} off");
     assert!(!rows[0].clickable);
     let register = f32::from(block.channels[0].pwm_raw);
     assert_eq!(rows[0].duty, Duty::Bios(register * 100.0 / 255.0));
     assert_eq!(rows[0].speed, Speed::Rpm(948));
-    // A header the config gives no profile, its tach silent: BIOS 0 % and "no tach".
-    assert_eq!(rows[4].chip, "BIOS control");
-    assert_eq!(rows[4].duty, Duty::Bios(0.0));
-    assert_eq!(rows[4].speed, Speed::NoTach);
+    // A silent reading on a tach-capable BIOS header leaves its speed empty.
+    assert_eq!(rows[5].chip, "BIOS control");
+    assert_eq!(rows[5].duty, Duty::Bios(0.0));
+    assert_eq!(rows[5].speed, Speed::None);
     assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
     // A stale block is an engine off: the cells go empty again.
     let mut stale = block;
     stale.unix_ms = NOW - STALE_MS - 1;
-    let rows = fan_rows(&config, Some(&stale), &EngineView::Off, &[]);
+    let rows = fan_rows(&config, Some(&stale), &EngineView::Off, &[], TEST_BOARD.headers);
     assert_eq!((rows[0].duty, rows[0].speed), (Duty::None, Speed::None));
 }
 
@@ -778,31 +782,31 @@ fn a_kind_is_written_in_plain_words() {
 
 #[test]
 fn the_fans_of_a_profile_come_in_header_order() {
-    let config = Config::balanced();
-    assert_eq!(fans_of(&config, "Case"), vec!["Back", "Bottom", "Side Middle", "Side"]);
+    let config = Config::example();
+    assert_eq!(fans_of(&config, "Case"), vec!["Rear", "Front", "Top"]);
     assert_eq!(fans_of(&config, "Pump"), vec!["Pump"]);
     assert!(fans_of(&config, "Nope").is_empty());
 }
 
 #[test]
 fn a_sensor_note_says_what_the_sensor_is_for() {
-    let config = Config::balanced();
+    let config = Config::example();
     assert_eq!(sensor_note(&config, 9), None);
     let note = sensor_note(&config, 0).unwrap();
     assert!(
-        note.starts_with("CPU Avg drives the Radiator and Pump profiles, which runs Radiator and Pump."),
+        note.starts_with("CPU Avg drives the CPU and Pump profiles, which runs CPU fan and Pump."),
         "{note}"
     );
     assert!(note.contains("A time average trails its input"), "{note}");
-    let note = sensor_note(&config, 3).unwrap();
+    let note = sensor_note(&config, 2).unwrap();
     assert!(
-        note.starts_with("Case Temp drives the Case profile, which runs Back, Bottom, Side Middle, and Side."),
+        note.starts_with("Case Temp drives the Case profile, which runs Rear, Front, and Top."),
         "{note}"
     );
     assert!(note.ends_with("It follows the warmest of its inputs."), "{note}");
-    let mut config = Config::balanced();
+    let mut config = Config::example();
     config.profiles.clear();
-    let note = sensor_note(&config, 3).unwrap();
+    let note = sensor_note(&config, 2).unwrap();
     assert!(note.starts_with("Case Temp drives no profile yet. "), "{note}");
 }
 
@@ -811,9 +815,9 @@ fn a_sensor_note_says_what_the_sensor_is_for() {
 /// nothing.
 #[test]
 fn renaming_a_sensor_rewrites_the_profiles_and_mixes_that_read_it() {
-    let mut config = Config::balanced();
-    // 0 CPU Avg (reads cpu_package); 2 CPU+GPU Avg mixes CPU Avg and GPU Avg; the Radiator and
-    // Pump profiles read CPU Avg.
+    let mut config = Config::example();
+    // 0 CPU Avg (reads cpu_package); 2 Case Temp mixes CPU Avg and GPU Avg; the CPU and Pump
+    // profiles read CPU Avg.
     rename_sensor(&mut config, 0, "CPU Smoothed");
     assert_eq!(config.sensors[0].name, "CPU Smoothed");
     assert_eq!(config.profiles[0].sensor, "CPU Smoothed");
@@ -821,10 +825,10 @@ fn renaming_a_sensor_rewrites_the_profiles_and_mixes_that_read_it() {
     assert_eq!(config.profiles[2].sensor, "Case Temp");
     let sources = match &config.sensors[2].kind {
         SensorKind::Mix { sources, .. } => sources,
-        _ => panic!("CPU+GPU Avg is a mix"),
+        _ => panic!("Case Temp is a mix"),
     };
     assert_eq!(sources, &vec!["CPU Smoothed".to_string(), "GPU Avg".to_string()]);
-    assert_eq!(config.sensors[3].name, "Case Temp", "the others keep their names");
+    assert_eq!(config.sensors[2].name, "Case Temp", "the others keep their names");
     // Nothing to do, done.
     let before = config.clone();
     rename_sensor(&mut config, 0, "CPU Smoothed");
@@ -843,37 +847,41 @@ fn the_identify_button_counts_down_then_waits_then_rests() {
 }
 
 #[test]
-fn the_driven_headers_without_a_tach_are_named_once_the_engine_has_run() {
-    let config = Config::balanced();
-    let view = EngineView::Running;
-    let mut block = balanced_block(NOW);
-    assert!(tachless(&config, Some(&block), &view).is_empty(), "the first ticks say nothing");
-    block.tick = 3;
-    let status = Some(&block);
-    assert_eq!(tachless(&config, status, &view), vec!["Bottom", "Side Middle", "Side"]);
-    assert!(tachless(&config, status, &EngineView::Off).is_empty());
-    assert!(tachless(&config, None, &view).is_empty());
-    let note = fans_note(&tachless(&config, status, &view));
-    assert!(note.starts_with("Identify runs one header at full speed for 5 seconds"), "{note}");
-    assert!(
-        note.ends_with("Bottom, Side Middle, and Side report no speed on this board; they still follow their profiles."),
-        "{note}"
-    );
-    assert!(fans_note(&[]).ends_with("The pump never runs below 50 %."));
-    assert!(
-        fans_note(&["Back".into()]).ends_with("Back reports no speed on this board; it still follows its profile.")
-    );
+fn speed_signal_comes_from_the_header_and_fan_setting() {
+    let config = Config::example();
+    let mut block = example_block(NOW);
+    block.channels[3].rpm = 1200;
+    block.channels[4].rpm = 0;
+    let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(rows[3].speed, Speed::NoTach, "Front is configured without a speed signal");
+    assert_eq!(rows[4].speed, Speed::None, "zero alone does not mean the fan lacks a signal");
+    let header = Header { has_tach: false, ..TEST_BOARD.headers[0] };
+    assert_eq!(fan_speed(&header, Some(&config.channels[0]), Some(1200)), Speed::NoTach);
+    assert!(fans_note().contains("Check No tach if the connected fan has no speed signal."));
+}
+
+#[test]
+fn changing_only_tach_marks_the_fans_page_as_edited() {
+    let saved = Config::example();
+    let mut edit = saved.clone();
+    edit.channels[2].tach = false;
+    let changes = pending(&saved, &edit);
+    assert_eq!(changes.total(), 1);
+    assert_eq!(changes.footer(Page::Fans).as_deref(), Some("1 unsaved change to Rear"));
+    assert!(apply_enabled(&changes));
+    edit.channels[2].tach = true;
+    assert!(pending(&saved, &edit).is_empty());
 }
 
 // ---- the footer and the rail's badges ---------------------------------------------------------
 
 fn pending_of(edit: &Config) -> Pending {
-    pending(&Config::balanced(), edit)
+    pending(&Config::example(), edit)
 }
 
 #[test]
 fn nothing_pending_is_nothing() {
-    let changes = pending_of(&Config::balanced());
+    let changes = pending_of(&Config::example());
     assert!(changes.is_empty());
     assert_eq!(changes.total(), 0);
     assert_eq!(changes.footer(Page::Curves), None);
@@ -885,8 +893,8 @@ fn nothing_pending_is_nothing() {
 
 #[test]
 fn two_changes_to_a_profile_count_two_and_name_its_fans() {
-    let mut edit = Config::balanced();
-    edit.profiles[2].speed_profile[4] = (78.0, 60);
+    let mut edit = Config::example();
+    edit.profiles[2].speed_profile[3] = (78.0, 60);
     if let FunctionKind::Standard { deviance, .. } = &mut edit.profiles[2].function.kind {
         *deviance = Some(2.5);
     }
@@ -898,22 +906,21 @@ fn two_changes_to_a_profile_count_two_and_name_its_fans() {
     assert_eq!(changes.count_on(Page::Fans), None);
     assert_eq!(
         changes.footer(Page::Curves).as_deref(),
-        Some("2 unsaved changes to Case \u{b7} Apply changes all 4 of its fans")
+        Some("2 unsaved changes to Case \u{b7} Apply changes all 3 of its fans")
     );
     // Seen from another page, the footer says where the edits are.
     assert_eq!(
         changes.footer(Page::Sensors).as_deref(),
-        Some("2 unsaved changes to Case, on Curves \u{b7} Apply changes all 4 of its fans")
+        Some("2 unsaved changes to Case, on Curves \u{b7} Apply changes all 3 of its fans")
     );
     assert_eq!(
         changes.footer(Page::Overview).as_deref(),
-        Some("2 unsaved changes to Case, on Curves \u{b7} Apply changes all 4 of its fans")
+        Some("2 unsaved changes to Case, on Curves \u{b7} Apply changes all 3 of its fans")
     );
 }
-
 #[test]
 fn one_change_is_one_and_a_profile_with_a_single_fan_says_so() {
-    let mut edit = Config::balanced();
+    let mut edit = Config::example();
     edit.profiles[1].sensor = "cpu_package".into();
     let changes = pending_of(&edit);
     assert_eq!(
@@ -933,7 +940,7 @@ fn one_change_is_one_and_a_profile_with_a_single_fan_says_so() {
 
 #[test]
 fn every_setting_of_a_profile_counts() {
-    let mut edit = Config::balanced();
+    let mut edit = Config::example();
     let profile = &mut edit.profiles[0];
     profile.sensor = "gpu_core".into(); // 1
     profile.speed_profile[0].1 += 1; // 1
@@ -950,6 +957,7 @@ fn every_setting_of_a_profile_counts() {
         response_delay,
         deviance_decreasing,
         response_delay_decreasing,
+        ignore_hysteresis_at_limits: _,
     } = &mut function.kind
     {
         *deviance = Some(3.0); // 1
@@ -963,15 +971,15 @@ fn every_setting_of_a_profile_counts() {
 
 #[test]
 fn a_config_written_out_in_full_counts_its_extra_words_as_changes() {
-    // The balanced config with every down value spelled out is not the same file as one that
+    // The example config with every down value spelled out is not the same file as one that
     // leaves them out, so the window does not call it "nothing pending".
-    let text = Config::balanced().to_toml();
+    let text = Config::example().to_toml();
     let plain: Vec<&str> = text
         .lines()
         .filter(|line| !line.starts_with("deviance_decreasing") && !line.starts_with("response_delay_decreasing"))
         .collect();
     let sparse = Config::from_toml(&plain.join("\n")).unwrap();
-    let changes = pending(&Config::balanced(), &sparse);
+    let changes = pending(&Config::example(), &sparse);
     // Both down values of each of the three profiles.
     assert_eq!(changes.total(), 6);
     assert_eq!(changes.count_on(Page::Curves), Some(6));
@@ -979,7 +987,7 @@ fn a_config_written_out_in_full_counts_its_extra_words_as_changes() {
 
 #[test]
 fn a_sensor_and_a_fan_are_counted_on_their_own_pages() {
-    let mut edit = Config::balanced();
+    let mut edit = Config::example();
     // A rename plus a change to the renamed sensor: matched by name, the rename is a removal
     // and an addition of the new name.
     edit.sensors[0].name = "CPU Smoothed".into();
@@ -990,17 +998,17 @@ fn a_sensor_and_a_fan_are_counted_on_their_own_pages() {
     assert_eq!(changes.count_on(Page::Sensors), Some(2));
     assert!(changes.edits.iter().any(|e| e.phrase == "(the new sensor CPU Smoothed)"), "{:?}", changes.edits);
     assert!(changes.edits.iter().any(|e| e.phrase == "(sensor CPU Avg removed)"), "{:?}", changes.edits);
-    let mut edit = Config::balanced();
+    let mut edit = Config::example();
     edit.channels[2].min_duty = 35;
     let changes = pending_of(&edit);
-    assert_eq!(changes.footer(Page::Fans).as_deref(), Some("1 unsaved change to Back"));
+    assert_eq!(changes.footer(Page::Fans).as_deref(), Some("1 unsaved change to Rear"));
     assert_eq!(changes.count_on(Page::Fans), Some(1));
 }
 
 #[test]
 fn changes_on_several_pages_are_summed_per_page() {
-    let mut edit = Config::balanced();
-    edit.profiles[2].speed_profile[4] = (78.0, 60);
+    let mut edit = Config::example();
+    edit.profiles[2].speed_profile[3] = (78.0, 60);
     if let FunctionKind::Standard { deviance, .. } = &mut edit.profiles[2].function.kind {
         *deviance = Some(2.5);
     }
@@ -1019,7 +1027,7 @@ fn changes_on_several_pages_are_summed_per_page() {
 
 #[test]
 fn an_added_or_removed_sensor_counts_once() {
-    let mut edit = Config::balanced();
+    let mut edit = Config::example();
     edit.sensors.push(CustomSensor {
         name: "GPU EMA".into(),
         kind: SensorKind::ExponentialMovingAvg { source: SOURCE_GPU_CORE.into(), time_window_seconds: 8 },
@@ -1028,7 +1036,7 @@ fn an_added_or_removed_sensor_counts_once() {
     assert_eq!(changes.footer(Page::Sensors).as_deref(), Some("1 unsaved change (the new sensor GPU EMA)"));
     assert_eq!(changes.count_on(Page::Sensors), Some(1));
     // Removed: named as removed, in the list of what else that change touched.
-    let mut removed = Config::balanced();
+    let mut removed = Config::example();
     removed.sensors.pop();
     removed.profiles.retain(|p| p.sensor != "Case Temp");
     for channel in &mut removed.channels {
@@ -1036,21 +1044,21 @@ fn an_added_or_removed_sensor_counts_once() {
             channel.profile = None;
         }
     }
-    let changes = pending(&Config::balanced(), &removed);
+    let changes = pending(&Config::example(), &removed);
     assert!(changes.edits.iter().any(|e| e.phrase == "(sensor Case Temp removed)"));
     assert!(changes.edits.iter().any(|e| e.phrase == "(profile Case removed)"));
     assert_eq!(changes.count_on(Page::Sensors), Some(1));
     assert_eq!(changes.count_on(Page::Curves), Some(1));
-    assert_eq!(changes.count_on(Page::Fans), Some(4));
+    assert_eq!(changes.count_on(Page::Fans), Some(3));
 }
 
 /// Removing a sensor in the middle reports the removal only: the sensors after it keep their
 /// names, so matching by name does not turn them into phantom edits.
 #[test]
 fn removing_a_mid_list_sensor_reports_the_removal_only() {
-    let mut edit = Config::balanced();
-    edit.sensors.remove(1); // GPU Avg, in the middle of the four
-    let changes = pending(&Config::balanced(), &edit);
+    let mut edit = Config::example();
+    edit.sensors.remove(1); // GPU Avg, the middle of the three
+    let changes = pending(&Config::example(), &edit);
     assert_eq!(changes.count_on(Page::Sensors), Some(1), "{:?}", changes.edits);
     assert_eq!(
         changes.footer(Page::Sensors).as_deref(),
@@ -1103,6 +1111,7 @@ fn a_down_value_left_out_is_the_up_one() {
         response_delay: None,
         deviance_decreasing: None,
         response_delay_decreasing: None,
+        ignore_hysteresis_at_limits: None,
     };
     let resp = response(&function).unwrap();
     assert_eq!((resp.deviance_up, resp.delay_up), (DEVIANCE_DEFAULT, DELAY_DEFAULT));
@@ -1192,7 +1201,7 @@ fn every_field_keeps_the_smallest_change_within_the_steps() {
 #[test]
 fn setting_a_down_value_on_a_config_that_leaves_it_out_is_one_change() {
     // The same profile without its down values: the window shows the up ones in their place.
-    let mut saved = Config::balanced();
+    let mut saved = Config::example();
     for profile in &mut saved.profiles {
         if let FunctionKind::Standard { deviance_decreasing, response_delay_decreasing, .. } = &mut profile.function.kind {
             *deviance_decreasing = None;
@@ -1206,7 +1215,7 @@ fn setting_a_down_value_on_a_config_that_leaves_it_out_is_one_change() {
     assert_eq!(changes.total(), 1);
     assert_eq!(
         changes.footer(Page::Curves).as_deref(),
-        Some("1 unsaved change to Radiator \u{b7} Apply changes its fan")
+        Some("1 unsaved change to CPU \u{b7} Apply changes its fan")
     );
 }
 
@@ -1222,6 +1231,7 @@ fn a_profile_without_a_response_gets_one_when_a_value_is_set() {
         response_delay,
         deviance_decreasing,
         response_delay_decreasing,
+        ..
     } = function.kind
     else {
         panic!("the function is Standard now");
@@ -1238,6 +1248,7 @@ fn a_profile_without_a_response_gets_one_when_a_value_is_set() {
         response_delay: Some(4),
         deviance_decreasing: None,
         response_delay_decreasing: None,
+        ignore_hysteresis_at_limits: None,
     };
     set_step_down(&mut function, 2);
     let FunctionKind::Standard { deviance, only_downward, response_delay, .. } = function.kind else {
@@ -1274,6 +1285,41 @@ fn switching_to_direct_and_back_keeps_the_standard_values() {
         panic!("Standard once more");
     };
     assert_eq!(*deviance, Some(2.5));
+}
+
+#[test]
+fn skipping_the_wait_at_the_ends_round_trips_and_is_counted_once() {
+    let mut function = standard(None, None);
+    assert!(!response(&function).unwrap().at_limits);
+    set_at_limits(&mut function, true);
+    assert!(response(&function).unwrap().at_limits);
+    // Off again is stored as "left out", the engine's own reading of it: no key in the file.
+    set_at_limits(&mut function, false);
+    let FunctionKind::Standard { ignore_hysteresis_at_limits, .. } = &function.kind else {
+        panic!("still Standard");
+    };
+    assert_eq!(*ignore_hysteresis_at_limits, None);
+
+    // The example config has the switch on; switching it off is one unsaved change, and
+    // switching it back on is none.
+    let saved = Config::example();
+    let mut edit = saved.clone();
+    assert!(pending(&saved, &edit).is_empty());
+    set_at_limits(&mut edit.profiles[0].function, false);
+    let changes = pending(&saved, &edit);
+    assert_eq!(changes.total(), 1);
+    set_at_limits(&mut edit.profiles[0].function, true);
+    assert!(pending(&saved, &edit).is_empty());
+}
+#[test]
+fn the_ends_switch_survives_the_direct_smoothed_round_trip() {
+    let mut memory = ResponseMemory::default();
+    let mut function = standard(None, None);
+    set_at_limits(&mut function, true);
+    set_response_kind(&mut function, 0, false, &mut memory);
+    assert_eq!(function.kind, FunctionKind::Identity);
+    set_response_kind(&mut function, 0, true, &mut memory);
+    assert!(response(&function).unwrap().at_limits, "the round trip kept the switch");
 }
 
 // ---- the curve editor -------------------------------------------------------------------------
@@ -1471,28 +1517,29 @@ fn wheel_notches_split_whole_turns_from_touchpad_fractions() {
 
 #[test]
 fn every_header_gets_an_entry_to_edit() {
-    let expanded = expand_channels(Config::balanced().channels);
-    assert_eq!(expanded.len(), CHANNEL_COUNT);
+    let expanded = expand_channels(Config::example().channels, Some(TEST_BOARD));
+    assert_eq!(expanded.len(), TEST_BOARD.headers.len());
     for (i, c) in expanded.iter().enumerate() {
         assert_eq!(c.index, i as u8);
     }
     // a config listing only two channels: the rest become BIOS rows
     let spare = expand_channels(vec![Channel {
         index: 5,
-        name: "Side Middle".into(),
+        name: "Rear".into(),
         profile: None,
         min_duty: 0,
-    }]);
-    assert_eq!(spare.len(), CHANNEL_COUNT);
-    assert_eq!(spare[5].name, "Side Middle");
+        tach: true,
+    }], Some(TEST_BOARD));
+    assert_eq!(spare.len(), TEST_BOARD.headers.len());
+    assert_eq!(spare[5].name, "Rear");
     assert_eq!(spare[0].name, "Channel 0");
     assert_eq!(spare[0].profile, None);
 }
 
 #[test]
 fn the_pump_keeps_its_floor() {
-    assert_eq!(min_duty_floor(1), PUMP_MIN_DUTY);
-    assert_eq!(min_duty_floor(0), 0);
+    assert_eq!(TEST_BOARD.headers[1].min_duty(), PUMP_MIN_DUTY);
+    assert_eq!(TEST_BOARD.headers[0].min_duty(), 0);
 }
 
 // ---- the page grids ---------------------------------------------------------------------------
@@ -1523,33 +1570,33 @@ fn rectangles_overlap_and_unite() {
 #[test]
 fn the_tiles_are_roomy_in_the_default_window_and_compact_in_the_least() {
     // 1100 x 720: the room under the heading is 598 tall (720 - 48 - 24 - 50).
-    let plan = tile_plan(852.0, 598.0, 4);
+    let plan = tile_plan(852.0, 598.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.gap, plan.cols, plan.tight), (100.0, 88.0, 10.0, 4, false));
     // The same window with a banner: still roomy, as the mockup with a lost sensor is.
-    let plan = tile_plan(852.0, 598.0 - 94.0 - 10.0, 4);
+    let plan = tile_plan(852.0, 598.0 - 94.0 - 10.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols, plan.tight), (100.0, 88.0, 4, false));
     // 860 x 600: compact tiles in two columns.
-    let plan = tile_plan(612.0, 478.0, 4);
+    let plan = tile_plan(612.0, 478.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.gap, plan.cols, plan.tight), (76.0, 64.0, 8.0, 2, false));
     // With a banner there is no room for those: tight tiles in four columns.
-    let plan = tile_plan(612.0, 478.0 - 93.0 - 10.0, 4);
+    let plan = tile_plan(612.0, 478.0 - 93.0 - 10.0, 4, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols, plan.tight), (60.0, 62.0, 4, true));
     // More than four sensors take four columns as soon as they can.
-    assert_eq!(tile_plan(852.0, 598.0, 5).cols, 4);
-    assert_eq!(tile_plan(612.0, 478.0, 5).cols, 4);
+    assert_eq!(tile_plan(852.0, 598.0, 5, TEST_BOARD.headers.len()).cols, 4);
+    assert_eq!(tile_plan(612.0, 478.0, 5, TEST_BOARD.headers.len()).cols, 4);
     // Whatever happens, the tight tiles leave the fan card its rows at the least size.
-    let tight = tile_plan(612.0, 375.0, 4);
-    assert!(tight.big_h + tight.gap + tight.small_h + tight.gap <= 375.0 - FAN_MIN);
-    assert_eq!(FAN_MIN, 206.0);
+    let tight = tile_plan(612.0, 375.0, 4, TEST_BOARD.headers.len());
+    assert!(tight.big_h + tight.gap + tight.small_h + tight.gap <= 375.0 - fan_min(TEST_BOARD.headers.len()));
+    assert_eq!(fan_min(TEST_BOARD.headers.len()), 206.0);
 }
 
 #[test]
 fn the_tiles_need_no_second_row_without_sensors() {
-    let plan = tile_plan(852.0, 598.0, 0);
+    let plan = tile_plan(852.0, 598.0, 0, TEST_BOARD.headers.len());
     assert_eq!((plan.big_h, plan.small_h, plan.cols), (100.0, 88.0, 4));
-    assert!(plan.big_h + plan.gap <= 598.0 - FAN_MIN);
+    assert!(plan.big_h + plan.gap <= 598.0 - fan_min(TEST_BOARD.headers.len()));
     // A window too short for anything keeps the least tiles and lets the card clip.
-    assert!(tile_plan(612.0, 0.0, 16).tight);
+    assert!(tile_plan(612.0, 0.0, 16, TEST_BOARD.headers.len()).tight);
 }
 
 #[test]
@@ -1591,9 +1638,10 @@ fn the_fans_page_columns_leave_room_for_the_identify_button() {
         let cols = fans_cols(left, width);
         assert!(cols.rpm_r < left + width);
         let button = identify_rect(&cols, 300.0, 109.0).unwrap();
-        assert!(button.x > cols.min_x + cols.min_w + 26.0, "{button:?}");
+        assert!(button.x > cols.min_x + cols.min_w + 16.0, "{button:?}");
         let reading = reading_rect(&cols, Rect::new(0.0, 286.0, 10.0, 28.0));
-        assert!(button.right() <= reading.x, "{button:?} {reading:?}");
+        assert!(button.right() < cols.tach_x);
+        assert!(cols.tach_x + cols.tach_w <= reading.x, "{cols:?} {reading:?}");
         assert_eq!(reading.right(), cols.rpm_r);
         assert!(!overlaps(button, reading));
     }
@@ -1603,28 +1651,29 @@ fn the_fans_page_columns_leave_room_for_the_identify_button() {
 }
 
 #[test]
-fn the_page_grid_matches_the_mockups() {
+fn the_fans_page_grid_has_a_tach_column_at_both_sizes() {
     let cols = fans_cols(224.0, 852.0);
-    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 154.0, 414.0, 158.0, 586.0));
+    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 146.0, 404.0, 146.0, 562.0));
     assert_eq!(cols.rpm_r, 1046.0);
     assert!(!cols.compact);
     let cols = fans_cols(224.0, 612.0);
-    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 116.0, 376.0, 120.0, 510.0));
+    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 105.0, 359.0, 108.0, 475.0));
     assert_eq!(cols.rpm_r, 806.0);
     assert!(cols.compact);
 }
 
 #[test]
 fn the_board_has_eight_headers_and_the_pages_their_names() {
-    assert_eq!(HEADERS.len(), CHANNEL_COUNT);
-    assert_eq!(header(0), "CPU_FAN");
-    assert_eq!(header(7), "SYS_FAN6");
-    assert_eq!(header(8), "Channel");
+    assert_eq!(TEST_BOARD.headers.len(), 8);
+    assert_eq!(TEST_BOARD.headers[0].name, "CPU_FAN");
+    assert_eq!(TEST_BOARD.headers[7].name, "SYS_FAN6");
+    assert!(TEST_BOARD.headers.get(8).is_none());
     assert_eq!(spare_name(3), "Channel 3");
     let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
-    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans"]);
+    assert_eq!(labels, ["Overview", "Curves", "Sensors", "Fans", "Settings"]);
     assert_eq!(Page::Fans.index(), 3);
     assert!(!Page::Overview.edits());
+    assert!(!Page::Settings.edits());
     assert!(Page::Curves.edits() && Page::Sensors.edits() && Page::Fans.edits());
-    assert!(BOARD.contains("Z790"));
+    assert!(TEST_BOARD.name.contains("Z790"));
 }

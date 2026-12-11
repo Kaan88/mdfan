@@ -167,8 +167,9 @@ pub fn overview(p: &mut Painter, pal: &Palette, w: f32, h: f32, state: State, lo
             divider(p, pal, in_x, row.y, in_w);
         }
         let controlled = running && f.profile.is_some();
-        // The pointer rests on Back's row in the running picture: a row is a link to its fan.
-        let hovered = state == State::Running && f.name == "Back";
+        // The pointer rests on the Rear fan's row in the running picture: a row is a link to
+        // its fan.
+        let hovered = state == State::Running && f.name == "Rear";
         let failsafe = missing && f.profile == Some("Case");
         fan_row(p, pal, row, f, two_line, controlled, running, hovered, failsafe);
     }
@@ -570,8 +571,7 @@ fn settings_block(p: &mut Painter, pal: &Palette, r: Rect, compact: bool, profil
         (1, "GPU core"),
         (2, "CPU Avg"),
         (3, "GPU Avg"),
-        (4, "CPU+GPU Avg"),
-        (5, "Case Temp"),
+        (4, "Case Temp"),
     ];
     let selected = options.iter().position(|(_, n)| *n == pr.sensor).unwrap_or(0);
     let input = Dropdown::new(options, selected);
@@ -677,7 +677,7 @@ pub fn sensors(p: &mut Painter, pal: &Palette, w: f32, h: f32, mix: bool, logo: 
 
     let ex = left + list_w + 14.0;
     let editor = Rect::new(ex, y, right - ex, card_h);
-    sensor_editor(p, pal, editor, if mix { 3 } else { 0 });
+    sensor_editor(p, pal, editor, if mix { 2 } else { 0 });
 
     footer(p, pal, left, right, footer_top, h, Some("2 unsaved changes to Case, on Curves · Apply changes all 4 of its fans"));
 }
@@ -783,7 +783,7 @@ fn sensor_editor(p: &mut Painter, pal: &Palette, r: Rect, index: usize) {
         // Input and window.
         p.text(Face::Ui, 13.0, inner.x, y + 15.0, "Input", pal.muted, 120.0);
         let input = Dropdown::new(
-            vec![(0usize, "CPU package"), (1, "GPU core"), (2, "CPU Avg"), (3, "GPU Avg"), (4, "CPU+GPU Avg"), (5, "Case Temp")],
+            vec![(0usize, "CPU package"), (1, "GPU core"), (2, "CPU Avg"), (3, "GPU Avg"), (4, "Case Temp")],
             match s.source {
                 Some("CPU package") => 0,
                 Some("GPU core") => 1,
@@ -816,7 +816,7 @@ fn sensor_editor(p: &mut Painter, pal: &Palette, r: Rect, index: usize) {
     let use_note = if is_mix {
         "Case Temp drives the Case profile: whichever room-side average is hotter."
     } else {
-        "CPU Avg drives the Radiator and Pump profiles; it lags the package reading, so the fans stay quiet through spikes."
+        "CPU Avg drives the CPU and Pump profiles; it lags the package reading, so the fans stay quiet through spikes."
     };
     let nh = p.paragraph_height_wrapped(Face::Ui, 11.5, inner.w, use_note, mdshared_ui::gfx::Wrap::Words);
     p.paragraph(Face::Ui, 11.5, inner.x, y, inner.w, use_note, pal.muted);
@@ -865,7 +865,7 @@ pub fn channels(p: &mut Painter, pal: &Palette, w: f32, h: f32, logo: Option<&mu
 
     // The note under the card is measured first, so the rows take only what it leaves: in a
     // small window they get shorter rather than run under it.
-    let note = "Identify runs one header at full speed for 5 seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below 50 %. Bottom, Side Middle and Side report no speed on this board; they still follow their profile.";
+    let note = "Identify runs one header at full speed for 5 seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below 50 %. Front and Top report no speed on this board; they still follow their profile.";
     let note_h = p.paragraph_height(Face::Ui, 12.0, width, note) + 18.0;
     let row_h = (((max_h - 52.0 - note_h) / FANS.len() as f32).floor()).clamp(34.0, 52.0);
     let card_h = 44.0 + row_h * FANS.len() as f32 + 8.0;
@@ -927,16 +927,16 @@ pub fn channels(p: &mut Painter, pal: &Palette, w: f32, h: f32, logo: Option<&mu
             }
         }
 
-        // Identify: runs this header at full speed for 5 s, to see which fan it is. Back's is
+        // Identify: runs this header at full speed for 5 s, to see which fan it is. Rear's is
         // running, counting down.
         if used {
-            let label = if f.name == "Back" { "Identifying · 4 s" } else { "Identify" };
+            let label = if f.name == "Rear" { "Identifying · 4 s" } else { "Identify" };
             let iw = p.measure(Face::Ui, 12.5, label) + 22.0;
             // In a small window the reading column is narrower ("no tach"), which leaves room.
             let reading_w = if compact { 64.0 } else { 108.0 };
             let ir = Rect::new(rpm_r - reading_w - iw, row_cy - 14.0, iw, 28.0);
             if ir.x > min_r.right() + if compact { 16.0 } else { 40.0 } {
-                let kind = if f.name == "Back" { Kind::Primary } else { Kind::Subtle };
+                let kind = if f.name == "Rear" { Kind::Primary } else { Kind::Subtle };
                 button::draw(p, pal, ir, label, kind, button::Look::default());
             }
         }

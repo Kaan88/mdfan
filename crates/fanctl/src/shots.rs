@@ -10,7 +10,9 @@ mod render {
     use crate::engine::Command;
     use crate::logic::{self, BuiltIn, H, MIN_H, MIN_W, Page, W};
     use crate::shm::StatusSource;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD;
     use fanctl_core::config::{Config, FunctionKind};
+    use fanctl_core::fancontrol_import;
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
@@ -27,10 +29,10 @@ mod render {
 
     fn fresh_app() -> FanApp {
         FanApp::new(
-            Config::balanced(),
+            Config::example(),
             false,
             None,
-            Box::new(DemoStatus::new(Config::balanced())),
+            Box::new(DemoStatus::new(Config::example())),
             None,
         )
     }
@@ -46,7 +48,7 @@ mod render {
             let layout = Layout::compute(&mut p, app, w, h);
             app.hover_history_for_test(&layout, 0.77);
         }
-        app.draw_all(&mut p, w, h, false, true);
+        app.draw_all(&mut p, (w, h), false, true, |_, _| {});
         let path = dir.join(format!("{name}.png"));
         bmp.write_png(&path).unwrap();
         println!("{}", path.display());
@@ -62,18 +64,7 @@ mod render {
     }
 
     fn render_sensors(dark: bool, tag: &str, dir: &std::path::Path, size: (f32, f32)) {
-        let mut config = Config::balanced();
-        for (profile, name) in config.profiles.iter_mut().zip(["CPU", "Pump", "Case"]) {
-            for channel in &mut config.channels {
-                if channel.profile.as_ref() == Some(&profile.name) {
-                    channel.profile = Some(name.into());
-                }
-            }
-            profile.name = name.into();
-        }
-        for channel in &mut config.channels {
-            channel.name = logic::header(usize::from(channel.index)).into();
-        }
+        let config = Config::example();
         let demo = DemoStatus::new(config.clone()).with_history();
         let mut app = FanApp::new(config, false, None, Box::new(demo), None);
         let now = logic::unix_now_ms();
@@ -81,21 +72,35 @@ mod render {
             app.poll_for_test(now - age * 1000);
         }
         render(&mut app, Page::Sensors, &format!("sensors{tag}"), dark, dir, size);
-        app.select_sensor(3); // Case Temp (Mix)
+        app.select_sensor(2); // Case Temp (Mix)
         app.show_history_rpm_for_test();
         render(&mut app, Page::Sensors, &format!("sensors-mix{tag}"), dark, dir, size);
     }
 
-    #[test]
-    #[ignore = "writes the Sensors page PNGs for visual review"]
-    fn shots_sensors() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
-        std::fs::create_dir_all(&dir).unwrap();
-        for (dark, theme) in [(false, ""), (true, "-dark")] {
-            for (size_tag, size) in [("", (W, H)), ("-min", (MIN_W, MIN_H))] {
-                render_sensors(dark, &format!("{size_tag}{theme}"), &dir, size);
-            }
-        }
+    fn import_review() -> FanApp {
+        let json = br#"{"FanControl":{
+            "FanCurves":[
+                {"Name":"CPU curve","SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/22","NickName":"CPU Package"},
+                 "Points":["27,24","62,51","87,100"],
+                 "HysteresisConfig":{"HysteresisValueUp":2,"HysteresisValueDown":3,
+                  "ResponseTimeUp":3,"ResponseTimeDown":4,"IgnoreHysteresisAtLimits":true}},
+                {"Name":"Rear follows CPU","SelectedControl":{"Identifier":"/lpc/nct6687d/control/0"}},
+                {"Name":"Case mix","SelectedFanCurves":[{"Name":"CPU curve"},{"Name":"Rear follows CPU"}]}
+            ],
+            "Controls":[
+                {"NickName":"CPU fan","Enable":true,"Identifier":"/lpc/nct6687d/control/0",
+                 "SelectedFanCurve":{"Name":"CPU curve"},"MinimumPercent":26,"SelectedStart":41},
+                {"NickName":"Rear","Enable":true,"Identifier":"/lpc/nct6687d/control/2",
+                 "SelectedFanCurve":{"Name":"Rear follows CPU"},"MinimumPercent":33},
+                {"NickName":"Front","Enable":false,"Identifier":"/lpc/nct6687d/control/3"}
+            ]
+        }}"#;
+        let import = fancontrol_import::from_json(json, Some(DEMO_BOARD)).unwrap();
+        let config = import.config.clone();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.go_to_page(Page::Settings);
+        app.show_import(Ok(import));
+        app
     }
 
     #[test]
@@ -112,7 +117,7 @@ mod render {
                 // 1. Overview (running, with a full minute of history for the drift caption).
                 let now = logic::unix_now_ms();
                 let mut a = fresh_app();
-                let mut demo = DemoStatus::new(Config::balanced());
+                let mut demo = DemoStatus::new(Config::example());
                 prime(&mut a, &mut demo, 65, now);
                 render(&mut a, Page::Overview, &format!("overview{tag}"), dark, &dir, size);
 
@@ -125,7 +130,7 @@ mod render {
                 // 3. Overview (paused).
                 let now = logic::unix_now_ms();
                 let mut paused = fresh_app();
-                let mut demo_p = DemoStatus::new(Config::balanced());
+                let mut demo_p = DemoStatus::new(Config::example());
                 prime(&mut paused, &mut demo_p, 62, now - 2000);
                 demo_p.command(Command::Pause).unwrap();
                 prime(&mut paused, &mut demo_p, 2, now);
@@ -134,7 +139,7 @@ mod render {
                 // 4. Overview (sensor missing: GPU core stopped 42 s ago).
                 let now = logic::unix_now_ms();
                 let mut missing = fresh_app();
-                let mut demo_m = DemoStatus::losing(Config::balanced(), Some(BuiltIn::Gpu), 21);
+                let mut demo_m = DemoStatus::losing(Config::example(), Some(BuiltIn::Gpu), 21);
                 prime(&mut missing, &mut demo_m, 62, now);
                 render(
                     &mut missing,
@@ -148,23 +153,28 @@ mod render {
                 // 5. Curves (Case profile with 2 unsaved changes).
                 let now = logic::unix_now_ms();
                 let mut curves = fresh_app();
-                let mut demo_c = DemoStatus::new(Config::balanced());
+                let mut demo_c = DemoStatus::new(Config::example());
                 prime(&mut curves, &mut demo_c, 65, now);
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
+                if tag.is_empty() {
+                    render(&mut import_review(), Page::Settings, "import-summary", dark, &dir, size);
+                }
 
                 // 6. Sensors (history with duty and RPM, each with a different editor).
                 render_sensors(dark, &tag, &dir, size);
 
-                // 7. Fans (with an active Identify countdown on Back).
+                // 7. Fans (with an active Identify countdown on Rear).
                 let now = logic::unix_now_ms();
                 let mut fans = fresh_app();
-                let mut demo_f = DemoStatus::new(Config::balanced());
+                let mut demo_f = DemoStatus::new(Config::example());
                 prime(&mut fans, &mut demo_f, 12, now - 2000);
                 demo_f.command(Command::Identify(2)).unwrap();
                 prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s
                 render(&mut fans, Page::Fans, &format!("fans{tag}"), dark, &dir, size);
+
+                render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);
             }
         }
     }

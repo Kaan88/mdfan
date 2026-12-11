@@ -38,7 +38,7 @@ pub struct Config {
     #[serde(default, rename = "profile")]
     pub profiles: Vec<Profile>,
     /// Channels not listed are left to the BIOS.
-    #[serde(default, rename = "channel")]
+    #[serde(rename = "channel")]
     pub channels: Vec<Channel>,
 }
 
@@ -263,6 +263,9 @@ impl Config {
 
     pub fn validate_for_board(&self, board: Option<&BoardDescription>) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if self.sensors.len() > 128 || self.profiles.len() > 128 || self.channels.len() > CHANNEL_COUNT {
+            return Err(vec!["Configuration exceeds 128 sensors, 128 profiles or 16 channels".into()]);
+        }
         // CoolerControl clamps its poll rate to 0.5..=5 s; below that the stack, latch and window
         // caps (255 / 255 / 600 slots) would start shortening the configured delays.
         if !(500..=5_000).contains(&self.poll_interval_ms) {
@@ -276,6 +279,9 @@ impl Config {
                 errors.push(format!("sensor name \"{}\" is used twice or is a built-in source", sensor.name));
             }
             let sources = sensor.kind.sources();
+            if sources.len() > 128 {
+                errors.push(format!("sensor \"{}\": at most 128 inputs are supported", sensor.name));
+            }
             if sources.is_empty() {
                 errors.push(format!("sensor \"{}\" has no sources", sensor.name));
             }
@@ -307,6 +313,9 @@ impl Config {
             }
             if !known.contains(profile.sensor.as_str()) {
                 errors.push(format!("profile \"{}\" reads unknown sensor \"{}\"", profile.name, profile.sensor));
+            }
+            if profile.speed_profile.len() > 512 {
+                errors.push(format!("profile \"{}\": at most 512 curve points are supported", profile.name));
             }
             if profile.speed_profile.is_empty() {
                 errors.push(format!("profile \"{}\" has no points", profile.name));

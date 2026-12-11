@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::Config;
-use fanctl_core::configurations::{Configurations, Name, read_config};
-use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+use fanctl_core::configurations::{Configurations, Name, read_config, read_selector};
+use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_SHARE_READ, FILE_SHARE_DELETE, FileBasicInfo, GetFileInformationByHandleEx, GetFileInformationByHandle};
 
 use crate::daemon::ConfigLoad;
 
@@ -20,11 +21,16 @@ struct FileStamp {
     volume: u32,
     file_id: u64,
     modified: u64,
+    changed: i64,
     len: u64,
 }
 
 fn open_with_stamp(path: &std::path::Path) -> io::Result<(File, FileStamp)> {
-    let file = File::open(path)?;
+    let file = File::options().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)?;
+    let mut basic = FILE_BASIC_INFO::default();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, (&raw mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is owned by `file` and the output structure is valid and writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -33,6 +39,7 @@ fn open_with_stamp(path: &std::path::Path) -> io::Result<(File, FileStamp)> {
     let join = |high, low| (u64::from(high) << 32) | u64::from(low);
     let stamp = FileStamp {
         volume: info.dwVolumeSerialNumber,
+        changed: basic.ChangeTime,
         file_id: join(info.nFileIndexHigh, info.nFileIndexLow),
         modified: join(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
         len: join(info.nFileSizeHigh, info.nFileSizeLow),
@@ -139,14 +146,7 @@ impl ConfigFile {
         if self.selector.as_ref().is_none_or(|(stamp, _)| *stamp != selector_stamp) {
             #[cfg(test)]
             { self.content_reads += 1; }
-            let contents = match io::read_to_string(selector) {
-                Ok(contents) => contents,
-                Err(error) => {
-                    self.seen = None;
-                    return self.failed(format!("active.txt: {error}"), true);
-                }
-            };
-            self.selector = Some((selector_stamp, Name::parse(&contents).map_err(|e| e.to_string())));
+            self.selector = Some((selector_stamp, read_selector(selector).map_err(|e| e.to_string())));
         }
         let name = match &self.selector.as_ref().unwrap().1 {
             Ok(name) => name,
@@ -306,6 +306,22 @@ pub(crate) mod tests {
         assert_eq!(file.accepted.as_ref(), Some(&changed));
         store.select(&Name::default(), Some(BOARD)).unwrap();
         assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::generic_for(BOARD)));
+    }
+
+    #[test]
+    fn truncate_and_partial_rewrites_preserve_the_accepted_configuration() {
+        let temp = TempStore::new("partial");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        assert!(file.initial().2.is_none());
+        let path = store.path(&Name::default());
+        for partial in ["", "poll_interval_ms = 1000"] {
+            std::fs::write(&path, partial).unwrap();
+            assert!(matches!(file.poll(), Some(Err(_))));
+            assert!(file.poll().is_none());
+        }
+        std::fs::write(&path, "channel = []").unwrap();
+        assert!(matches!(file.poll(), Some(Ok((c, _))) if c.channels.is_empty()));
     }
 
     #[test]

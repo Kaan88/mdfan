@@ -9,6 +9,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::board::BoardDescription;
 use crate::config::Config;
 
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub const MAX_SELECTOR_BYTES: u64 = 256;
+
+pub fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("file exceeds {limit} bytes")));
+    }
+    Ok(bytes)
+}
+
+pub fn read_selector(file: File) -> io::Result<Name> {
+    let bytes = read_bounded(file, MAX_SELECTOR_BYTES)?;
+    Name::parse(std::str::from_utf8(&bytes).map_err(io::Error::other)?)
+}
+
 /// A single Windows filename stem, preserving the user's capitalization.
 #[derive(Clone, Debug)]
 pub struct Name(String);
@@ -102,7 +119,7 @@ impl Configurations {
                 if !self.list()?.is_empty() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "active.txt is missing from an existing configuration store"));
                 }
-                let bytes = match fs::read(self.root.join("config.toml")) {
+                let bytes = match File::open(self.root.join("config.toml")).and_then(|file| read_bounded(file, MAX_CONFIG_BYTES)) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => default.to_toml().into_bytes(),
                     Err(e) => return Err(e),
@@ -115,7 +132,7 @@ impl Configurations {
     }
 
     pub fn active(&self) -> io::Result<Name> {
-        Name::parse(&fs::read_to_string(self.selector())?)
+        read_selector(File::open(self.selector())?)
     }
 
     pub fn list(&self) -> io::Result<Vec<Name>> {
@@ -129,6 +146,7 @@ impl Configurations {
                 && let Ok(name) = Name::parse(stem)
                 && name.as_str() == stem
             {
+                if names.len() == 512 { return Err(io::Error::other("more than 512 named configurations")); }
                 names.push(name);
             }
         }
@@ -242,10 +260,10 @@ impl Configurations {
 }
 
 /// Parse and validate an open file. The engine uses the same handle to check for changes.
-pub fn read_config(mut file: File, board: Option<&BoardDescription>) -> io::Result<Config> {
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Config::from_toml_for_board(&text, board).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+pub fn read_config(file: File, board: Option<&BoardDescription>) -> io::Result<Config> {
+    let bytes = read_bounded(file, MAX_CONFIG_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Config::from_toml_for_board(text, board).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
@@ -288,6 +306,12 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0.root).unwrap();
         }
+    }
+
+    #[test]
+    fn bounded_reads_check_the_actual_stream_length() {
+        assert_eq!(read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
+        assert_eq!(read_bounded(&b"12345"[..], 4).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

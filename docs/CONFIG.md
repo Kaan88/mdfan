@@ -23,7 +23,7 @@ Each table requires `name` and `kind`. Enter the fields for the chosen kind.
 | `exponential_moving_avg` | `source`, `time_window_seconds` | Same inputs, with exponential weighting |
 | `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg` or `sum` |
 
-A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. There is no configured sensor-count validation limit. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
+A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. Files are limited to 1 MiB, 128 sensors, 128 profiles, 128 inputs per mix and 512 points per curve. Selectors are limited to 256 bytes. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
 
 ## Profiles and functions
 
@@ -80,6 +80,8 @@ ignore_hysteresis_at_limits = true
 | `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
 | `min_duty` | 0 | Minimum commanded duty in percent, integer 0–100. A pump with an assigned profile requires at least 50 |
 | `tach` | true | The connected fan supplies a speed signal. Use false for **No tach**. Speed display and stall monitoring also depend on the physical header’s tach capability |
+
+Include at least one `[[channel]]` table or specify `channel = []` at the top level to leave all fans on BIOS control. Empty files and prefixes missing the channel list are refused.
 
 The supported board’s generated Default lists every header. CPU headers start on CPU with a 30% floor, pump headers on Pump with a 60% floor and system headers on BIOS with a zero floor. CPU, Pump and Case all use the 20-second CPU average, asymmetric Smoothed settings shown above, and 4-point rises / 2-point falls per tick with a one-point minimum in both directions.
 

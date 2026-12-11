@@ -44,3 +44,5 @@ On the first poll beyond three seconds, every controlled profile depending on th
 The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.
 
 Response windows start with the first valid temperature, including zero. At a 500 ms poll, a 255-second delay spans 510 polls. Changing a sensor source resets every dependent average and profile response.
+
+The same rule applies at logon. A source with no good sample has no grace period, including when the GPU driver is still starting.

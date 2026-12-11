@@ -9,11 +9,8 @@
 //! - A taken header is written only when its duty changed, after a resume from sleep, or when
 //!   the chip says the BIOS has it again (its manual bit cleared). A write costs about 100 ms of
 //!   handshake on this chip, so writing every header every tick is not an option.
-//! - At start the engine waits up to [`STARTUP_GPU_WAIT`] for a first GPU reading before it takes
-//!   any fan: a missing reading counts as 100 °C, and at logon the GPU driver may not be ready.
-//!   The wait applies only when the config actually reads the GPU temperature
-//!   (`Config::reads_source`); on the built-in default nothing does, so the fans are taken on
-//!   the first tick.
+//! - The first eligible control tick runs every assigned profile. An input never seen valid
+//!   immediately sends only dependent profiles to full duty.
 //! - While Fan Control runs, every fan stays with it: two controllers on one chip fight. It is
 //!   looked for every tick, but a race remains: if Fan Control's first write lands within that
 //!   tick, its library saves mdfan's manual state as the "BIOS default" and may leave that header
@@ -33,8 +30,6 @@ use fanctl_core::status::{EngineState, StatusBlock};
 use fanctl_engine::{ChannelCommand, Engine, Inputs, TickOutput, fill_status};
 use fanctl_hw::chip::{Snapshot, pwm_percent};
 
-/// How long the engine waits at start for the GPU temperature before it takes the fans anyway.
-pub const STARTUP_GPU_WAIT: Duration = Duration::from_secs(30);
 /// How often a header that could not be given back is tried again while not controlling. Each
 /// try may wait up to a second for the bus, so not every tick.
 pub const RELEASE_RETRY: Duration = Duration::from_secs(5);
@@ -126,7 +121,7 @@ pub enum Pause {
 pub enum Mode {
     Unsupported,
     AwaitingConfig,
-    /// Waiting for the first GPU reading when the config reads it; no fan taken yet.
+    /// Waiting for the first eligible control tick.
     Starting,
     Controlling,
     /// No fan taken; the engine still computes, so its values stay live.
@@ -432,24 +427,11 @@ impl<B: Board> Daemon<B> {
 
         let inputs = Inputs { cpu_package: self.board.cpu_temp(), gpu_core: self.board.gpu_temp(now) };
         if self.mode == Mode::Starting {
-            let waited = now.duration_since(self.started);
-            // The wait exists for configs that read the GPU: a missing reading counts as
-            // 100 °C, and at logon the GPU driver may not be ready yet. Nothing on the
-            // built-in default reads the GPU, so there the fans are taken on the first tick.
-            let gpu_wanted = self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE);
-            if !gpu_wanted || inputs.gpu_core.is_some() || waited >= STARTUP_GPU_WAIT {
-                if gpu_wanted && inputs.gpu_core.is_none() {
-                    (self.log)("no GPU temperature after 30 s; taking the fans anyway (a missing reading counts as 100 °C)");
-                } else if !gpu_wanted {
-                    (self.log)("the config reads no GPU temperature; taking the fans at once");
-                }
-                // A fresh engine: while it waited, the missing GPU counted as 100 °C, and its
-                // functions would carry that (fans near 100 %, then a slow step-limited fall)
-                // into the first writes. The new one starts from this tick's readings.
-                self.engine = Engine::with_headers(&self.config, Some(description.headers));
-                self.take_control();
-                (self.log)("controlling");
+            if !self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE) {
+                (self.log)("the config reads no GPU temperature; taking the fans at once");
             }
+            self.take_control();
+            (self.log)("controlling");
         }
         let elapsed = now.duration_since(self.started);
         let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
@@ -687,10 +669,7 @@ impl<B: Board> Daemon<B> {
             Mode::Unsupported => return,
             Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. Fans remain on BIOS control. {}",
                 self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
-            Mode::Starting => {
-                let left = STARTUP_GPU_WAIT.saturating_sub(now.duration_since(self.started)).as_secs();
-                (EngineState::Starting, format!("Waiting for the GPU temperature ({left} s)"))
-            }
+            Mode::Starting => (EngineState::Starting, "Waiting for the first control tick".into()),
             Mode::Controlling => match (&self.config_error, recent_error) {
                 (Some(error), _) => (EngineState::ConfigError, error.clone()),
                 (None, Some(error)) => (EngineState::Running, error.to_string()),
@@ -1193,25 +1172,22 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_the_gpu_before_taking_any_fan() {
+    fn a_never_seen_gpu_writes_full_duty_on_the_first_eligible_tick() {
         let mut run = Run::new(Fake { cpu: Some(50.0), gpu: None, ..Fake::default() });
         let status = run.tick();
-        assert_eq!(status.state(), EngineState::Starting);
-        assert!(status.message().contains("GPU"));
+        assert_eq!(status.state(), EngineState::Running);
+        assert!(run.ops().contains(&Op::Write(2, 255)));
+        assert!(status.channels[0].applied_duty < 100.0);
+        assert_eq!(status.channels[2].applied_duty, 100.0);
         run.ticks(5);
-        assert_eq!(run.ops(), vec![], "nothing taken while waiting");
         run.board().gpu = Some(45.0);
-        run.tick();
-        assert_eq!(run.daemon.mode(), Mode::Controlling);
-        assert!(!run.ops().is_empty());
+        assert_eq!(run.tick().state(), EngineState::Running);
     }
 
     #[test]
-    fn takes_the_fans_after_the_wait_even_without_a_gpu() {
+    fn sustained_startup_gpu_loss_keeps_affected_fans_at_full_duty() {
         let mut run = Run::new(Fake { cpu: Some(50.0), gpu: None, ..Fake::default() });
-        run.ticks(29);
-        assert_eq!(run.daemon.mode(), Mode::Starting);
-        run.ticks(1);
+        for _ in 0..30 { assert_eq!(run.tick().channels[2].applied_duty, 100.0); }
         assert_eq!(run.daemon.mode(), Mode::Controlling);
     }
 
@@ -1577,18 +1553,15 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_for_the_gpu_does_not_leave_the_fans_at_the_failsafe() {
+    fn a_gpu_that_first_appears_after_startup_recovers_through_the_normal_profile() {
         let mut run = Run::new(Fake { cpu: Some(50.0), gpu: None, ..Fake::default() });
-        run.ticks(10); // the engine sees GPU Avg and Case Temp at the 100 °C failsafe
+        run.ticks(10);
+        assert_eq!(run.tick().channels[2].applied_duty, 100.0);
         run.board().gpu = Some(45.0);
-        run.tick();
-        let ops = run.ops();
-        let case_write = ops.iter().find_map(|op| match op {
-            Op::Write(2, raw) => Some(*raw),
-            _ => None,
-        });
-        let raw = case_write.expect("SYS_FAN1 written at the switch");
-        assert!(raw < percent_to_raw(60), "case fans start from the real temperatures, not 100 °C: raw {raw}");
+        let first = run.tick().channels[2].applied_duty;
+        assert!(first >= 98.0);
+        run.ticks(180);
+        assert!(run.tick().channels[2].applied_duty < 60.0);
     }
 
     #[test]

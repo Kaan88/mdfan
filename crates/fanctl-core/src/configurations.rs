@@ -99,6 +99,9 @@ impl Configurations {
             let name = Name::default();
             let path = self.path(&name);
             if !path.try_exists()? {
+                if !self.list()?.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "active.txt is missing from an existing configuration store"));
+                }
                 let bytes = match fs::read(self.root.join("config.toml")) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => default.to_toml().into_bytes(),

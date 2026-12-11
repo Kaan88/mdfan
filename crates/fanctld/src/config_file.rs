@@ -98,7 +98,7 @@ impl ConfigFile {
 
     fn failed(&mut self, error: String, immediately: bool) -> Option<ConfigLoad> {
         self.io_failures = self.io_failures.saturating_add(1);
-        if (immediately || self.io_failures >= REPORT_IO_ERROR_AFTER) && self.reported.as_ref() != Some(&error) {
+        if (self.accepted.is_none() || immediately || self.io_failures >= REPORT_IO_ERROR_AFTER) && self.reported.as_ref() != Some(&error) {
             self.reported = Some(error.clone());
             return Some(Err(error));
         }
@@ -108,8 +108,12 @@ impl ConfigFile {
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
             Some(Ok((config, mtime))) => (config, mtime, None),
-            Some(Err(error)) => (self.defaults(), 0, Some(error)),
-            None => (self.defaults(), 0, None),
+            other => {
+                let mut bios = self.defaults();
+                bios.channels.clear();
+                let error = other.and_then(Result::err).unwrap_or_else(|| "No configuration was accepted".into());
+                (bios, 0, Some(error))
+            }
         }
     }
 
@@ -302,6 +306,20 @@ pub(crate) mod tests {
         assert_eq!(file.accepted.as_ref(), Some(&changed));
         store.select(&Name::default(), Some(BOARD)).unwrap();
         assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::generic_for(BOARD)));
+    }
+
+    #[test]
+    fn a_broken_startup_selection_drives_no_headers_and_recovers_after_repair() {
+        let temp = TempStore::new("bad-start");
+        let store = Configurations::new(temp.0.clone());
+        store.initialize(&Config::generic()).unwrap();
+        std::fs::write(store.selector(), "Missing").unwrap();
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        let (bios, _, error) = file.initial();
+        assert!(bios.channels.is_empty());
+        assert!(error.unwrap().contains("Missing"));
+        store.select(&Name::default(), Some(BOARD)).unwrap();
+        assert!(matches!(file.poll(), Some(Ok(_))));
     }
 
     #[test]

@@ -125,6 +125,7 @@ pub enum Pause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Unsupported,
+    AwaitingConfig,
     /// Waiting for the first GPU reading when the config reads it; no fan taken yet.
     Starting,
     Controlling,
@@ -223,6 +224,7 @@ impl<B: Board> Daemon<B> {
         let headers = description.map_or(&[][..], |board| board.headers);
         block.set_board(&identity.name, headers.len());
         let mode = match identity.supported() {
+            Ok(_) if config_error.is_some() => Mode::AwaitingConfig,
             Ok(_) => Mode::Starting,
             Err(error) => {
                 block.state = EngineState::Failed as u32;
@@ -286,6 +288,8 @@ impl<B: Board> Daemon<B> {
     pub fn apply_config(&mut self, load: ConfigLoad) {
         match load {
             Ok((config, mtime)) => {
+                self.identify = None;
+                if self.mode == Mode::AwaitingConfig { self.mode = Mode::Starting; }
                 self.history_custom_changed |= self.config.sensors != config.sensors;
                 self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
@@ -305,7 +309,7 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn request(&mut self, request: Request, now: Instant) {
-        if self.mode == Mode::Unsupported {
+        if matches!(self.mode, Mode::Unsupported | Mode::AwaitingConfig) {
             return;
         }
         match request {
@@ -648,6 +652,8 @@ impl<B: Board> Daemon<B> {
         let description = self.description;
         let (state, message): (EngineState, String) = match self.mode {
             Mode::Unsupported => return,
+            Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. Fans remain on BIOS control. {}",
+                self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
             Mode::Starting => {
                 let left = STARTUP_GPU_WAIT.saturating_sub(now.duration_since(self.started)).as_secs();
                 (EngineState::Starting, format!("Waiting for the GPU temperature ({left} s)"))
@@ -701,6 +707,7 @@ impl<B: Board> Daemon<B> {
     pub fn tray_text(&self) -> String {
         let temp = |value: f32| if value.is_finite() { format!("{value:.0} °C") } else { "—".into() };
         match (self.mode, &self.config_error) {
+            (Mode::AwaitingConfig, _) => "mdfan · configuration unavailable, BIOS control".into(),
             (Mode::Unsupported, _) => "mdfan · unsupported board".into(),
             (Mode::Starting, _) => "mdfan · starting".into(),
             (Mode::Paused(Pause::User), _) => "mdfan · paused, fans on BIOS control".into(),
@@ -1375,6 +1382,26 @@ mod tests {
         assert_eq!(run.ops(), vec![Op::Restore(4, 132)]);
         assert_eq!(status.config_mtime, 7);
         assert!(!run.daemon.is_taken(4));
+    }
+
+    #[test]
+    fn startup_refusal_blocks_identify_and_resume_until_valid_config_arrives() {
+        let now = Instant::now();
+        let board = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let mut daemon = Daemon::new(warm(), &board, Config::example(), 0, Some("broken file".into()), now, quiet);
+        daemon.request(Request::Resume, now);
+        daemon.request(Request::Identify(2), now);
+        let block = daemon.tick(now, 0, None);
+        assert_eq!(block.state(), EngineState::Failed);
+        assert!(block.message().contains("broken file"));
+        assert!(daemon.board.ops.is_empty());
+        daemon.apply_config(Ok((Config::example(), 7)));
+        daemon.tick(now, 0, None);
+        assert!(daemon.is_taken(0));
+        daemon.request(Request::Identify(6), now);
+        daemon.apply_config(Ok((Config::example(), 8)));
+        daemon.tick(now, 0, None);
+        assert!(!daemon.is_taken(6));
     }
 
     #[test]

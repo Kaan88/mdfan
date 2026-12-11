@@ -484,7 +484,7 @@ fn start(hwnd: HWND) {
     let mut config_file = ConfigFile::new(identity.description);
     let (config, mtime, error) = config_file.initial();
     if let Some(error) = &error {
-        log::write(&format!("config refused at start, using the built-in default: {error}"));
+        log::write(&format!("config refused at start, leaving the fans on BIOS control: {error}"));
     }
     CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
     if let Err(error) = win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS) {

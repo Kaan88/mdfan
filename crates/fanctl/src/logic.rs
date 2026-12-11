@@ -794,7 +794,11 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
         ),
         EngineView::Failed(message) => Banner {
             severity: Severity::Error,
-            title: "The engine could not read the hardware".into(),
+            title: if message.starts_with("Configuration unavailable.") {
+                "The configuration could not be loaded"
+            } else {
+                "The engine could not read the hardware"
+            }.into(),
             message: if message.is_empty() {
                 "Nothing is controlled; the fans are on the motherboard's automatic control.".into()
             } else {

@@ -316,14 +316,12 @@ impl<'a> Registers<'a> {
         if !self.is_nuvoton_vendor() {
             return Err(WriteError::NotNuvotonVendor); // :683-686
         }
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_START)?; // :724 2561 = 128
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :725 50 ms
+        self.request_pwm(|| {
         let mode = self.ec_read_byte(FAN_CONTROL_MODE_REGISTER)?; // :726
         self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_set(mode, index))?; // :727-729
         self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, value)?; // :730 2600+idx
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_COMPLETE)?; // :731 2561 = 64
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :732 50 ms
         Ok(())
+        })
     }
 
     /// `RestoreDefaultFanControl` for NCT6687D (`Nct677X.cs:1331-1375`, final
@@ -341,12 +339,19 @@ impl<'a> Registers<'a> {
         // DEVIATION from `:1366`: always clear the channel bit (BIOS auto)
         // instead of `| _initialFanControlMode[index]`.
         self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_clear(mode, index))?; // :1367
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_START)?; // :1368 2561 = 128
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :1369 50 ms
-        self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, saved_pwm_command)?; // :1370
-        self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_COMPLETE)?; // :1371 2561 = 64
-        thread::sleep(REQUEST_HANDSHAKE_DELAY); // :1372 50 ms
-        Ok(())
+        self.request_pwm(|| Ok(self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, saved_pwm_command)?))
+    }
+
+    fn request_pwm(&self, write: impl FnOnce() -> Result<(), WriteError>) -> Result<(), WriteError> {
+        finish_transaction(|| {
+            self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_START)?;
+            thread::sleep(REQUEST_HANDSHAKE_DELAY);
+            write()
+        }, || {
+            self.ec_write_byte(FAN_PWM_REQUEST_REGISTER, FAN_PWM_REQUEST_COMPLETE)?;
+            thread::sleep(REQUEST_HANDSHAKE_DELAY);
+            Ok(())
+        })
     }
 
     /// Hand a channel back to the BIOS: if its mode bit is set, clear it and
@@ -478,8 +483,19 @@ fn detect_nct6687d(dll: &PawnDll) -> Result<(DetectedChip, PawnModule<'_>), Dete
     }
 }
 
+/// Finish an entered transaction even if one of its intermediate operations failed.
+fn finish_transaction<T, E>(body: impl FnOnce() -> Result<T, E>, finish: impl FnOnce() -> Result<(), E>) -> Result<T, E> {
+    let result = body();
+    let finished = finish();
+    result.and_then(|value| finished.map(|()| value))
+}
+
 fn probe_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {
     port.enter_config().map_err(DetectError::Io)?;
+    finish_transaction(|| probe_entered_port(port), || port.exit_config().map_err(DetectError::Io))
+}
+
+fn probe_entered_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {
     let id_high = port.read_byte(CHIP_ID_REGISTER).map_err(DetectError::Io)?;
     let id_low = port
         .read_byte(CHIP_REVISION_REGISTER)
@@ -492,10 +508,8 @@ fn probe_port(port: &LpcPort) -> Result<ProbeResult, DetectError> {
         return select_and_read_base(port, id_low).map(ProbeResult::Chip);
     }
 
-    // `Lpc_LpcIO_detection.cs:380-388`: leave config mode only when an actual
-    // chip answered (and report it); a silent port is left untouched.
+    // Only report an unknown ID if an actual chip answered.
     if id_high != 0 && id_high != 0xFF {
-        port.exit_config().map_err(DetectError::Io)?;
         return Ok(ProbeResult::Unknown((u16::from(id_high) << 8) | u16::from(id_low)));
     }
     Ok(ProbeResult::Nothing)
@@ -516,7 +530,7 @@ fn select_and_read_base(port: &LpcPort, revision: u8) -> Result<DetectedChip, De
         .map_err(DetectError::Io)?; // :397
     // The Nuvoton IO-space lock disable (`:409-430`) does not apply to the
     // NCT6687D; its chip list stops at NCT6796DS.
-    port.exit_config().map_err(DetectError::Io)?; // :435
+    // The caller exits configuration mode after this read, including error returns.
 
     if base_first != base_second {
         return Err(DetectError::AddressVerification {
@@ -661,4 +675,14 @@ mod register_tests {
         assert_eq!(EC_SPACE_DATA_REGISTER_OFFSET, 6);
         assert_eq!(EC_SPACE_PAGE_SELECT, 0xFF);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_register_read_still_finishes_the_transaction() {
+    let mut exited = false;
+    let result = finish_transaction(|| Err::<(), _>("read failed"), || { exited = true; Ok(()) });
+    assert_eq!(result, Err("read failed"));
+    assert!(exited);
+    assert_eq!(finish_transaction(|| Ok(42), || Err("exit failed")), Err("exit failed"));
 }

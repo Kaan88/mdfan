@@ -178,13 +178,29 @@ fn bios_value(name: &str) -> String {
     if status != 0 {
         return String::new();
     }
-    let len = data.iter().position(|&unit| unit == 0).unwrap_or(data.len());
-    String::from_utf16_lossy(&data[..len])
+    decode_identity(&data, bytes as usize).unwrap_or_default()
+}
+
+#[cfg(any(windows, test))]
+fn decode_identity(data: &[u16], bytes: usize) -> Option<String> {
+    if !bytes.is_multiple_of(2) { return None; }
+    let stored = data.get(..bytes / 2)?;
+    let end = stored.iter().position(|&unit| unit == 0)?;
+    if stored[end..].iter().any(|&unit| unit != 0) { return None; }
+    String::from_utf16(&stored[..end]).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_registry_identities_never_match_a_supported_prefix() {
+        assert_eq!(decode_identity(&[65, 0, 0, 66], 6).as_deref(), Some("A"));
+        for (units, bytes) in [(&[65, 0, 66][..], 6), (&[65, 0], 3), (&[65], 2), (&[0xd800, 0], 4), (&[65], 8)] {
+            assert!(decode_identity(units, bytes).is_none());
+        }
+    }
 
     #[test]
     fn finds_the_registered_board_and_its_roles() {

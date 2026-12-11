@@ -42,9 +42,9 @@ pub(crate) const CLOSE_EVENT_WAIT: Duration = Duration::from_secs(4);
 // Pure validation + parsing (unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Percent to raw PWM duty: `round(percent * 2.55)`, clamped to 0..=255.
+/// Percent to raw PWM duty: `round(percent * 255.0 / 100.0)`, clamped to 0..=255.
 pub fn percent_to_raw(percent: f64) -> u8 {
-    (percent * 2.55).round().clamp(0.0, 255.0) as u8
+    (percent * 255.0 / 100.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Safety limits for `set`: board header index, percent 20..=100 (pump 50..=100),
@@ -63,7 +63,8 @@ pub fn validate_set_request(board: &BoardDescription, index: usize, percent: f64
             "duration {seconds} s out of range: must be 1..={MAX_DURATION_SECS}"
         ));
     }
-    Ok(percent_to_raw(percent))
+    let floor = (u16::from(header.min_duty()) * 255).div_ceil(100) as u8;
+    Ok(percent_to_raw(percent).max(floor))
 }
 
 /// Which channels `release` targets.
@@ -532,8 +533,8 @@ mod tests {
         assert_eq!(percent_to_raw(0.0), 0);
         assert_eq!(percent_to_raw(20.0), 51); // 51.0
         assert_eq!(percent_to_raw(40.0), 102); // 102.0
-        // 50.0 * 2.55 is 127.49999999999999 in f64, so it rounds down to 127.
-        assert_eq!(percent_to_raw(50.0), 127);
+        // A half-scale command rounds up, keeping the pump at or above its floor.
+        assert_eq!(percent_to_raw(50.0), 128);
         assert_eq!(percent_to_raw(100.0), 255); // 255.0
         assert_eq!(percent_to_raw(33.3), 85); // 84.915 → 85
         assert_eq!(percent_to_raw(75.5), 193); // 192.525 → 193
@@ -556,7 +557,7 @@ mod tests {
         assert!(validate_set_request(TEST_BOARD, 2, 100.1, 15).is_err());
         // Pump rule: idx 1 needs 50..=100.
         assert!(validate_set_request(TEST_BOARD, 1, 49.9, 15).is_err());
-        assert!(validate_set_request(TEST_BOARD, 1, 50.0, 15).is_ok());
+        assert_eq!(validate_set_request(TEST_BOARD, 1, 50.0, 15).unwrap(), 128);
         assert!(validate_set_request(TEST_BOARD, 1, 100.0, 15).is_ok());
         assert!(validate_set_request(TEST_BOARD, 1, 20.0, 15).is_err());
         // Non-pump channels may go below 50.

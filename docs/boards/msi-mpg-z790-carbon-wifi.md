@@ -65,3 +65,5 @@ idx  header       RPM  PWM %   mode
 6    SYS_FAN5       0   44.7  manual
 7    SYS_FAN6       0   50.2  auto
 ```
+
+The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to leave configuration mode before releasing the ISA lock. Failed PWM transactions attempt to complete the request handshake before the caller restores the header. These write and recovery paths require owner verification.

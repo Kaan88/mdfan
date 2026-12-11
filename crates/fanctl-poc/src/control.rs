@@ -393,6 +393,11 @@ pub fn run_release(
             .lock(UPDATE_MUTEX_TIMEOUT_MS)
             .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
         refuse_if_fan_control_running()?;
+        // Recovery can discover manual mode left by a previous version with no record.
+        // Keep every requested header outstanding until its own readback succeeds.
+        for &index in &channels {
+            fanctl_core::ownership::mark_header(index, true).map_err(|e| e.to_string())?;
+        }
         for &index in &channels {
             let header = board.headers[index].name;
             match chip.release_to_auto(index) {

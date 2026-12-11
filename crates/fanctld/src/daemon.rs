@@ -333,9 +333,9 @@ impl<B: Board> Daemon<B> {
             }
             Request::Pause => {
                 if self.mode != Mode::Paused(Pause::User) {
-                    self.release_all(now);
+                    let failures = self.release_all(now);
                     self.mode = Mode::Paused(Pause::User);
-                    (self.log)("paused: every fan is back on BIOS control");
+                    (self.log)(&format!("paused: {failures} unconfirmed hand-backs"));
                 }
             }
             Request::Resume => {
@@ -359,7 +359,7 @@ impl<B: Board> Daemon<B> {
                 self.engine = Engine::with_headers(&self.config, self.description.map(|b| b.headers));
                 self.force_write = true;
                 self.stalls = [StallWatch::default(); CHANNEL_COUNT];
-                (self.log)("resumed from sleep: writing every fan again");
+                (self.log)("resumed from sleep: checking ownership before the next write");
             }
         }
     }
@@ -721,6 +721,7 @@ impl<B: Board> Daemon<B> {
             (Mode::AwaitingConfig, _) => "mdfan · configuration unavailable, BIOS control".into(),
             (Mode::Unsupported, _) => "mdfan · unsupported board".into(),
             (Mode::Starting, _) => "mdfan · starting".into(),
+            (Mode::Paused(_), _) if self.saved.iter().any(Option::is_some) => "mdfan · paused, hand-back unconfirmed".into(),
             (Mode::Paused(Pause::User), _) => "mdfan · paused, fans on BIOS control".into(),
             (Mode::Paused(Pause::ScanFailed), _) => "mdfan · process scan failed".into(),
             (Mode::Paused(Pause::FanControl), _) => "mdfan · Fan Control is running".into(),
@@ -1555,6 +1556,8 @@ mod tests {
         assert_eq!(status.state(), EngineState::Paused);
         assert!(status.message().contains("could not be given back"), "{}", status.message());
         assert!(status.message().contains("CPU_FAN"));
+        assert!(run.daemon.tray_text().contains("hand-back unconfirmed"));
+        assert_eq!(logged("paused: every fan is back"), 0);
         assert!(run.daemon.is_taken(0));
         run.board().fail_restores = false;
         run.ticks(5); // the next retry

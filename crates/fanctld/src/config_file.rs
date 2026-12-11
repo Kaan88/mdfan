@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::time::{Duration, Instant};
 
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::Config;
@@ -13,6 +14,12 @@ use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_B
 use crate::daemon::ConfigLoad;
 
 const REPORT_IO_ERROR_AFTER: u32 = 10;
+/// A selector or file refused with unchanged metadata is read again after this long: a failed
+/// read may be transient, and an in-place repair can keep every stamp.
+const REVALIDATE_FAILED: Duration = Duration::from_secs(5);
+/// An accepted file with unchanged metadata is compared again after this long, for stores whose
+/// stamps cannot tell revisions apart. An identical configuration is not applied again.
+const REVALIDATE_ACCEPTED: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -55,9 +62,11 @@ pub struct ConfigFile {
     store: Result<Configurations, String>,
     board: Option<&'static BoardDescription>,
     initialized: bool,
-    selector: Option<(FileStamp, Result<Name, String>)>,
-    seen: Option<(Name, FileStamp)>,
+    selector: Option<(FileStamp, Result<Name, String>, Instant)>,
+    /// The last file read: name, stamp, when, and whether it was accepted.
+    seen: Option<(Name, FileStamp, Instant, bool)>,
     accepted: Option<Name>,
+    accepted_revision: Option<u32>,
     io_failures: u32,
     reported: Option<String>,
     #[cfg(test)]
@@ -77,6 +86,7 @@ impl ConfigFile {
             selector: None,
             seen: None,
             accepted: None,
+            accepted_revision: None,
             io_failures: 0,
             reported: None,
             #[cfg(test)]
@@ -130,6 +140,10 @@ impl ConfigFile {
     }
 
     pub fn poll(&mut self) -> Option<ConfigLoad> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> Option<ConfigLoad> {
         let store = match &self.store {
             Ok(store) => store,
             Err(error) => return self.failed(error.clone(), true),
@@ -148,10 +162,12 @@ impl ConfigFile {
                 return self.failed(format!("active.txt: {error}"), true);
             }
         };
-        if self.selector.as_ref().is_none_or(|(stamp, _)| *stamp != selector_stamp) {
+        if self.selector.as_ref().is_none_or(|(stamp, name, at)| {
+            *stamp != selector_stamp || (name.is_err() && now.duration_since(*at) >= REVALIDATE_FAILED)
+        }) {
             #[cfg(test)]
             { self.content_reads += 1; }
-            self.selector = Some((selector_stamp, read_selector(selector).map_err(|e| e.to_string())));
+            self.selector = Some((selector_stamp, read_selector(selector).map_err(|e| e.to_string()), now));
         }
         let name = match &self.selector.as_ref().unwrap().1 {
             Ok(name) => name,
@@ -168,14 +184,14 @@ impl ConfigFile {
             }
         };
         // Preserve the display spelling on case-only renames too.
-        if self
-            .seen
-            .as_ref()
-            .is_some_and(|(last, previous)| last.as_str() == name.as_str() && *previous == stamp)
-        {
+        let same = self.seen.as_ref().filter(|(last, previous, _, _)| last.as_str() == name.as_str() && *previous == stamp);
+        if same.is_some_and(|&(_, _, at, accepted)| {
+            now.duration_since(at) < if accepted { REVALIDATE_ACCEPTED } else { REVALIDATE_FAILED }
+        }) {
             self.io_failures = 0;
             return None;
         }
+        let revalidating = same.is_some_and(|&(_, _, _, accepted)| accepted);
         #[cfg(test)]
         { self.content_reads += 1; }
         let candidate = read_config(file, self.board);
@@ -185,9 +201,16 @@ impl ConfigFile {
             return None; // retry the latest pair on the next poll
         }
         match candidate {
+            Ok(config) if revalidating && self.accepted_revision == Some(config.revision()) => {
+                // The same bytes in effect: nothing to apply.
+                self.seen = Some((name.clone(), stamp, now, true));
+                self.io_failures = 0;
+                None
+            }
             Ok(config) => {
-                self.seen = Some((name.clone(), stamp));
+                self.seen = Some((name.clone(), stamp, now, true));
                 self.accepted = Some(name.clone());
+                self.accepted_revision = Some(config.revision());
                 self.io_failures = 0;
                 self.reported = None;
                 Some(Ok((config, stamp.modified)))
@@ -195,7 +218,7 @@ impl ConfigFile {
             Err(error) => {
                 let invalid = error.kind() == io::ErrorKind::InvalidData;
                 if invalid {
-                    self.seen = Some((name.clone(), stamp));
+                    self.seen = Some((name.clone(), stamp, now, false));
                 }
                 self.failed(
                     format!("{name}.toml: {error}"),
@@ -382,5 +405,46 @@ pub(crate) mod tests {
         std::fs::remove_dir(&path).unwrap();
         store.create(&name, &Config::example()).unwrap();
         assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::example()));
+    }
+
+    #[test]
+    fn cached_failures_and_unchanged_stamps_are_read_again_later() {
+        let temp = TempStore::new("revalidate");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        assert!(file.initial().2.is_none());
+        let t0 = Instant::now();
+        // A refused selector is read again once REVALIDATE_FAILED has passed, stamp unchanged.
+        std::fs::write(store.selector(), "???").unwrap();
+        assert!(matches!(file.poll_at(t0), Some(Err(_))));
+        let reads = file.content_reads;
+        assert!(file.poll_at(t0 + Duration::from_secs(1)).is_none());
+        assert_eq!(file.content_reads, reads);
+        assert!(file.poll_at(t0 + REVALIDATE_FAILED).is_none(), "the same error is not reported twice");
+        assert_eq!(file.content_reads, reads + 1);
+        store.select(&Name::default(), Some(BOARD)).unwrap();
+        assert!(matches!(file.poll_at(t0 + REVALIDATE_FAILED), Some(Ok(_))));
+
+        // A rejected file whose stamp stays the same is read again too.
+        let t1 = t0 + Duration::from_secs(60);
+        let path = store.path(&Name::default());
+        std::fs::write(&path, "[").unwrap();
+        assert!(matches!(file.poll_at(t1), Some(Err(_))));
+        let reads = file.content_reads;
+        assert!(file.poll_at(t1 + Duration::from_secs(1)).is_none());
+        assert_eq!(file.content_reads, reads);
+        file.poll_at(t1 + REVALIDATE_FAILED);
+        assert_eq!(file.content_reads, reads + 1);
+
+        // An accepted file is compared again after REVALIDATE_ACCEPTED; identical content is
+        // not applied a second time.
+        let t2 = t1 + Duration::from_secs(60);
+        store.save(&Name::default(), &Config::example(), false).unwrap();
+        assert!(matches!(file.poll_at(t2), Some(Ok(_))));
+        let reads = file.content_reads;
+        assert!(file.poll_at(t2 + Duration::from_secs(29)).is_none());
+        assert_eq!(file.content_reads, reads);
+        assert!(file.poll_at(t2 + REVALIDATE_ACCEPTED).is_none());
+        assert_eq!(file.content_reads, reads + 1);
     }
 }

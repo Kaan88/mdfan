@@ -263,6 +263,20 @@ fn history_sample(
     sample
 }
 
+/// What the latest mode read says about the headers mdfan does not control: BIOS control is
+/// claimed only for headers read in automatic mode.
+fn bios_text(headers: &[Header], snapshot: Option<&Snapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return "header modes are unconfirmed (no reading).".into();
+    };
+    let manual: Vec<&str> = headers.iter().zip(&snapshot.channels).filter(|(_, reading)| reading.manual != Some(false)).map(|(header, _)| header.name).collect();
+    if manual.is_empty() {
+        "every header reads BIOS control.".into()
+    } else {
+        format!("{} read manual or unknown mode.", manual.join(", "))
+    }
+}
+
 /// A fresh mode read settles a header whose last transaction left its state unknown.
 fn observe_modes(unverified: &mut [bool; CHANNEL_COUNT], snapshot: Option<&Snapshot>) {
     let Some(snapshot) = snapshot else { return };
@@ -854,15 +868,18 @@ impl<B: Board> Daemon<B> {
         let description = self.description;
         let unresolved = match &self.recovery { Recovery::Needed { headers, .. } => *headers, _ => 0 };
         let recovery = self.recovery_text(&self.recovery);
+        let bios = bios_text(description.map_or(&[][..], |board| board.headers), snapshot);
         let block = &mut self.block;
         let (state, message): (EngineState, String) = match self.mode {
             Mode::Unsupported => return,
             _ if unresolved != 0 => (EngineState::Failed, recovery),
-            Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. Fans remain on BIOS control. {}",
-                self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
+            Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. mdfan controls no fan; {} {}",
+                bios, self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
             Mode::Starting => (EngineState::Starting, "Waiting for the first control tick".into()),
             Mode::Controlling => match (&self.config_error, recent_error) {
-                (Some(error), _) => (EngineState::ConfigError, error.clone()),
+                // A write or hand-back failure is more urgent than a refused file: show both.
+                (Some(config), Some(error)) => (EngineState::Running, format!("{error}. The configuration was also refused: {config}")),
+                (Some(error), None) => (EngineState::ConfigError, error.clone()),
                 (None, Some(error)) => (EngineState::Running, error.to_string()),
                 (None, None) => (EngineState::Running, String::new()),
             },
@@ -872,7 +889,7 @@ impl<B: Board> Daemon<B> {
                 let why = (0..CHANNEL_COUNT).find_map(|channel| self.failing[channel].as_deref()).unwrap_or("unknown error");
                 (EngineState::Paused, format!("{} could not be given back to the BIOS yet ({why}); retrying", stuck.join(", ")))
             }
-            Mode::Paused(Pause::User) => (EngineState::Paused, "Paused: every fan is on BIOS control until you resume".into()),
+            Mode::Paused(Pause::User) => (EngineState::Paused, format!("Paused: mdfan controls no fan until you resume; {bios}")),
             Mode::Paused(Pause::ScanFailed) => (EngineState::Paused, "Process enumeration failed. Waiting to verify Fan Control has exited.".into()),
             Mode::Paused(Pause::FanControl) => {
                 (EngineState::Paused, "Fan Control is running: mdfan leaves the fans to it until it exits".into())
@@ -1833,7 +1850,8 @@ mod tests {
         let restored = run.ops().iter().filter(|op| matches!(op, Op::Restore(..))).count();
         assert_eq!(restored, CONTROLLED.len());
         let status = run.tick();
-        assert!(status.message().starts_with("Paused: every fan"), "{}", status.message());
+        assert!(status.message().starts_with("Paused: mdfan controls no fan"), "{}", status.message());
+        assert!(status.message().contains("every header reads BIOS control"), "{}", status.message());
         assert!(CONTROLLED.iter().all(|&c| !run.daemon.is_taken(c)));
     }
 
@@ -2007,5 +2025,41 @@ mod tests {
         run.daemon.request(Request::Suspending, run.now());
         assert_eq!(logged("suspend hand-back: 0 unconfirmed headers"), 1);
         assert_eq!(run.board().manual, 0);
+    }
+
+    #[test]
+    fn bios_control_is_claimed_only_for_headers_read_in_automatic_mode() {
+        let identity = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let t0 = Instant::now();
+        // Another tool left SYS_FAN5 manual; the selection cannot be read.
+        let fake = Fake { manual: 1 << 6, ..warm() };
+        let mut daemon = Daemon::new(fake, &identity, Config::example(), 0, Some("Waiting for the selected configuration.".into()), t0, quiet);
+        let status = *daemon.tick(t0, 0, None);
+        assert!(status.message().starts_with("Configuration unavailable. mdfan controls no fan; SYS_FAN5 read manual"), "{}", status.message());
+        assert!(!status.message().contains("Fans remain on BIOS control"));
+        daemon.board.busy = true;
+        let status = *daemon.tick(t0 + Duration::from_secs(1), 0, None);
+        assert!(status.message().contains("unconfirmed"), "{}", status.message());
+
+        let mut run = Run::new(Fake { manual: 1 << 6, ..warm() });
+        run.tick();
+        let now = run.now();
+        run.daemon.request(Request::Pause, now);
+        let status = run.tick();
+        assert!(status.message().contains("SYS_FAN5 read manual"), "{}", status.message());
+        assert!(!status.message().contains("every header reads BIOS control"));
+    }
+
+    #[test]
+    fn a_write_failure_is_not_hidden_behind_a_refused_configuration() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.daemon.apply_config(Err("Default.toml: line 3".into()));
+        run.board().fail_writes = true;
+        run.board().manual = 0; // the firmware took everything back: rewrite, which fails
+        let status = run.tick();
+        assert_eq!(status.state(), EngineState::Running);
+        assert!(status.message().contains("writing CPU_FAN failed"), "{}", status.message());
+        assert!(status.message().contains("line 3"), "{}", status.message());
     }
 }

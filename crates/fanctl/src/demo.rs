@@ -24,7 +24,7 @@ use crate::shm::StatusSource;
 /// What a lost reading counts as, as in the engine.
 const FAILSAFE: f32 = 100.0;
 /// The daemon's own words when it is paused from the window.
-const PAUSED: &str = "Paused: every fan is on BIOS control until you resume";
+const PAUSED: &str = "Paused: mdfan controls no fan until you resume; every header reads BIOS control.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {

@@ -70,7 +70,9 @@ pub struct ChannelStatus {
     pub controlled: u8,
     /// Seconds left of an Identify run (the header at full speed), 0 when none.
     pub identify: u8,
-    pub _pad: [u8; 2],
+    /// 1 when the engine detected a stall. This uses a zeroed reserved byte of v3.
+    pub stalled: u8,
+    pub _pad: u8,
     /// The profile's duty before step limits and the floor, %; NaN when not controlled.
     pub target_duty: f32,
     /// The duty written this tick, %; NaN when not controlled.
@@ -133,7 +135,8 @@ impl Default for StatusBlock {
                 manual: 0,
                 controlled: 0,
                 identify: 0,
-                _pad: [0; 2],
+                stalled: 0,
+                _pad: 0,
                 target_duty: f32::NAN,
                 applied_duty: f32::NAN,
             }; CHANNEL_COUNT],
@@ -244,6 +247,7 @@ mod tests {
         let mut value = StatusBlock { tick: 42, cpu_package: 55.5, ..StatusBlock::default() };
         value.set_board("Test board", 16);
         value.channels[15].rpm = 1800;
+        value.channels[15].stalled = 1;
         value.set_message("ok");
         unsafe { publish(&mut *shared, &value) };
         let read = unsafe { read_consistent(&*shared) }.unwrap();
@@ -251,6 +255,7 @@ mod tests {
         assert_eq!(read.board_name(), "Test board");
         assert_eq!(read.channel_count(), 16);
         assert_eq!(read.channels[15].rpm, 1800);
+        assert_eq!(read.channels[15].stalled, 1);
         assert_eq!(read.message(), "ok");
         assert_eq!(read.seq % 2, 0);
     }
@@ -274,6 +279,9 @@ mod tests {
         assert_eq!(offset_of!(StatusBlock, channels), 768);
         assert_eq!(offset_of!(StatusBlock, message), 1024);
         assert_eq!(size_of::<StatusBlock>(), 1280);
+        assert_eq!(offset_of!(ChannelStatus, stalled), 6);
+        assert_eq!(offset_of!(ChannelStatus, target_duty), 8);
+        assert_eq!(size_of::<ChannelStatus>(), 16);
 
         let old = StatusBlock { version: 2, ..StatusBlock::default() };
         assert!(unsafe { read_consistent(&old) }.is_none());

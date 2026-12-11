@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use fanctl_core::board::{BoardDescription, Header};
+use fanctl_core::board::{BoardDescription, Header, HeaderRole};
 use fanctl_core::config::{
     CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction,
     PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE,
@@ -703,6 +703,8 @@ pub enum BannerAction {
     Resume,
     /// Open Curves on this profile.
     ShowProfile(usize),
+    /// Open Fans at the first affected header.
+    ShowStalled(usize),
 }
 
 /// The id the InfoBar reports a hit on its one action with.
@@ -712,7 +714,7 @@ impl BannerAction {
     pub fn kind(&self) -> ActionKind {
         match self {
             BannerAction::StartEngine | BannerAction::Resume => ActionKind::Accent,
-            BannerAction::ShowProfile(_) => ActionKind::Secondary,
+            BannerAction::ShowProfile(_) | BannerAction::ShowStalled(_) => ActionKind::Secondary,
         }
     }
 }
@@ -950,7 +952,7 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
     let rows = fan_rows(config, status, view, &missing, live.headers);
     Overview {
         badge: badge(view, &missing),
-        banner: banner(live, &missing),
+        banner: stall_banner(live, &rows).or_else(|| banner(live, &missing)),
         summary: if rows.is_empty() { String::new() } else { fan_summary(&rows) },
         poll: if alive { poll_text(config.poll_interval_ms) } else { String::new() },
         pause: view.can_pause(),
@@ -959,6 +961,27 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         rows,
         tiles,
     }
+}
+
+fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
+    let status = live.status.filter(|_| live.view.controlling())?;
+    let mut first = None;
+    let mut pump = false;
+    let mut names = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if status.channels[index].stalled == 1 {
+            first.get_or_insert(index);
+            pump |= live.headers[index].role == HeaderRole::Pump;
+            names.push(row.name.as_str());
+        }
+    }
+    let first = first?;
+    Some(Banner {
+        severity: Severity::Error,
+        title: if pump { "The pump has stopped" } else { "Fan stall detected" }.into(),
+        message: format!("Stalled: {}", join_names(&names)),
+        action: Some(Action { what: BannerAction::ShowStalled(first), label: "Show on the Fans page".into() }),
+    })
 }
 
 // ---- what the sensors page says ---------------------------------------------------------------

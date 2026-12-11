@@ -25,7 +25,7 @@
 
 use std::time::{Duration, Instant};
 
-use fanctl_core::board::{BoardDescription, BoardIdentity, Header};
+use fanctl_core::board::{BoardDescription, BoardIdentity, Header, HeaderRole};
 use fanctl_core::config::{CHANNEL_COUNT, Config};
 use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::status::{EngineState, StatusBlock};
@@ -39,6 +39,51 @@ pub const STARTUP_GPU_WAIT: Duration = Duration::from_secs(30);
 pub const RELEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long a write or restore error stays in the status message.
 const ERROR_SHOWN_FOR: Duration = Duration::from_secs(30);
+const STALL_GRACE: Duration = Duration::from_secs(15);
+const STALL_FOR: Duration = Duration::from_secs(10);
+const RECOVERY_FOR: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Default)]
+struct StallWatch {
+    taken_at: Option<Instant>,
+    since: Option<Instant>,
+    stalled: bool,
+}
+
+impl StallWatch {
+    /// Returns true on the transition into a stall.
+    fn observe(&mut self, now: Instant, rpm: Option<u16>, duty: u8, identifying: bool) -> bool {
+        let eligible = !identifying
+            && self.taken_at.is_some_and(|at| now.duration_since(at) >= STALL_GRACE);
+        let qualifying = eligible && if self.stalled {
+            rpm.is_some_and(|rpm| rpm > 0)
+        } else {
+            rpm == Some(0) && duty >= percent_to_raw(30)
+        };
+        if !qualifying {
+            self.since = None;
+            return false;
+        }
+        let duration = if self.stalled { RECOVERY_FOR } else { STALL_FOR };
+        if now.duration_since(*self.since.get_or_insert(now)) >= duration {
+            self.since = None;
+            self.stalled = !self.stalled;
+            return self.stalled;
+        }
+        false
+    }
+}
+
+pub struct StallAlert {
+    pub pump: bool,
+    pub fan: String,
+}
+
+impl StallAlert {
+    pub fn title(&self) -> &'static str {
+        if self.pump { "The pump has stopped" } else { "A fan has stalled" }
+    }
+}
 
 /// What the engine needs from the machine. Every call is short: the real board takes the ISA
 /// bus mutex inside each one, as LibreHardwareMonitor does per batch.
@@ -106,6 +151,8 @@ pub struct Daemon<B: Board> {
     /// The last raw value written to each taken header.
     last_raw: [Option<u8>; CHANNEL_COUNT],
     identify_until: [Option<Instant>; CHANNEL_COUNT],
+    stalls: [StallWatch; CHANNEL_COUNT],
+    alerts: [Option<StallAlert>; CHANNEL_COUNT],
     force_write: bool,
     last_release_retry: Option<Instant>,
     /// Per header, the error it is failing with now (write or restore); `None` when fine.
@@ -161,6 +208,8 @@ impl<B: Board> Daemon<B> {
             saved: [const { None }; CHANNEL_COUNT],
             last_raw: [None; CHANNEL_COUNT],
             identify_until: [None; CHANNEL_COUNT],
+            stalls: [StallWatch::default(); CHANNEL_COUNT],
+            alerts: [const { None }; CHANNEL_COUNT],
             force_write: false,
             last_release_retry: None,
             failing: [const { None }; CHANNEL_COUNT],
@@ -242,6 +291,7 @@ impl<B: Board> Daemon<B> {
             }
             Request::ResumedFromSleep => {
                 self.force_write = true;
+                self.stalls = [StallWatch::default(); CHANNEL_COUNT];
                 (self.log)("resumed from sleep: writing every fan again");
             }
         }
@@ -312,6 +362,9 @@ impl<B: Board> Daemon<B> {
         let snapshot = self.board.snapshot();
         if self.mode == Mode::Controlling {
             self.write_fans(now, description.headers, snapshot.as_ref());
+            self.check_stalls(now, description.headers, snapshot.as_ref());
+        } else {
+            self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
         self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
         &self.block
@@ -336,6 +389,10 @@ impl<B: Board> Daemon<B> {
             let raw = duty_to_raw(header, duty);
             let manual = snapshot.and_then(|s| s.channels[channel].manual);
             let taken = self.is_taken(channel);
+            if !taken || manual == Some(false) {
+                self.stalls[channel].taken_at = None;
+                self.stalls[channel].since = None;
+            }
             if !needs_write(force, self.last_raw[channel], raw, taken, manual) {
                 continue;
             }
@@ -343,10 +400,43 @@ impl<B: Board> Daemon<B> {
                 (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
             }
             match self.write(channel, raw) {
-                Ok(()) => self.recovered(channel),
+                Ok(()) => {
+                    self.stalls[channel].taken_at.get_or_insert(now);
+                    self.recovered(channel);
+                }
                 Err(error) => self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel))),
             }
         }
+    }
+
+    fn check_stalls(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
+        for (channel, header) in headers.iter().enumerate() {
+            let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
+            let watch = &mut self.stalls[channel];
+            if !self.commands[channel].controlled || !header.has_tach || !configured.is_some_and(|c| c.tach) {
+                *watch = StallWatch::default();
+                continue;
+            }
+            let rpm = snapshot.and_then(|s| s.channels[channel].rpm);
+            let Some(duty) = self.last_raw[channel] else {
+                watch.since = None;
+                continue;
+            };
+            // A header may gain tach monitoring while already under control.
+            watch.taken_at.get_or_insert(now);
+            if watch.observe(now, rpm, duty, self.identify_until[channel].is_some()) {
+                let alert = StallAlert {
+                    pump: header.role == HeaderRole::Pump,
+                    fan: configured.unwrap().name.clone(),
+                };
+                (self.log)(&format!("{}: {} ({})", alert.title(), alert.fan, header.name));
+                self.alerts[channel] = Some(alert);
+            }
+        }
+    }
+
+    pub fn take_stall_alerts(&mut self) -> [Option<StallAlert>; CHANNEL_COUNT] {
+        std::mem::take(&mut self.alerts)
     }
 
     fn write(&mut self, channel: usize, raw: u8) -> Result<(), String> {
@@ -375,6 +465,7 @@ impl<B: Board> Daemon<B> {
                 self.saved[channel] = None;
                 self.last_raw[channel] = None;
                 self.identify_until[channel] = None;
+                self.stalls[channel] = StallWatch::default();
                 self.recovered(channel);
                 true
             }
@@ -433,6 +524,7 @@ impl<B: Board> Daemon<B> {
         for (channel, status) in self.block.channels.iter_mut().enumerate() {
             status.applied_duty = f32::NAN;
             status.identify = 0;
+            status.stalled = 0;
             status.manual = u8::from(self.saved[channel].is_some());
         }
         &self.block
@@ -475,6 +567,7 @@ impl<B: Board> Daemon<B> {
         block.set_message(&message);
         let controlling = self.mode == Mode::Controlling;
         for (channel, status) in block.channels.iter_mut().enumerate() {
+            status.stalled = u8::from(controlling && self.stalls[channel].stalled);
             if let Some(snapshot) = snapshot {
                 let reading = snapshot.channels[channel];
                 status.rpm = reading.rpm.unwrap_or(0);
@@ -534,6 +627,7 @@ mod tests {
         fail_writes: bool,
         fail_restores: bool,
         manual: u16,
+        stopped: u16,
         ops: Vec<Op>,
     }
 
@@ -548,7 +642,8 @@ mod tests {
         fn snapshot(&mut self) -> Option<Snapshot> {
             (!self.busy).then(|| Snapshot {
                 channels: std::array::from_fn(|index| fanctl_hw::chip::ChannelReading {
-                    rpm: Some(900), pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
+                    rpm: Some(if self.stopped & (1 << index) == 0 { 900 } else { 0 }),
+                    pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
                 }),
                 error: None,
             })
@@ -637,6 +732,61 @@ mod tests {
 
     /// The example config controls 0, 1, 2, 3 and 4; 5, 6 and 7 stay with the BIOS.
     const CONTROLLED: [usize; 5] = [0, 1, 2, 3, 4];
+
+    #[test]
+    fn a_pump_stall_alerts_once_and_rearms_after_recovery() {
+        let mut run = Run::new(warm());
+        run.board().stopped = 1 << 1;
+        for _ in 0..25 {
+            assert_eq!(run.tick().channels[1].stalled, 0);
+        }
+        assert_eq!(run.tick().channels[1].stalled, 1);
+        let alerts = run.daemon.take_stall_alerts();
+        assert_eq!(alerts.iter().flatten().count(), 1);
+        assert_eq!(alerts[1].as_ref().unwrap().title(), "The pump has stopped");
+        run.ticks(10);
+        assert!(run.daemon.take_stall_alerts().iter().all(Option::is_none));
+        assert_eq!(logged("The pump has stopped"), 1);
+        run.board().stopped = 0;
+        for _ in 0..5 {
+            assert_eq!(run.tick().channels[1].stalled, 1);
+        }
+        assert_eq!(run.tick().channels[1].stalled, 0);
+        run.board().stopped = 1 << 1;
+        run.ticks(11);
+        assert!(run.daemon.take_stall_alerts()[1].is_some());
+    }
+
+    #[test]
+    fn disabled_tach_low_duty_and_bios_control_do_not_stall() {
+        let mut config = Config::example();
+        config.channels[0].tach = false;
+        config.channels[4].profile = Some("CPU".into());
+        config.channels[4].min_duty = 0;
+        config.profiles[0].speed_profile.iter_mut().for_each(|point| point.1 = 29);
+        let mut run = Run::with_config(config, warm());
+        run.board().stopped = (1 << 0) | (1 << 4) | (1 << 5);
+        run.ticks(40);
+        assert_eq!(run.daemon.last_raw[4], Some(percent_to_raw(29)));
+        assert!(run.tick().channels.iter().all(|channel| channel.stalled == 0));
+        assert!(run.daemon.take_stall_alerts().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn identify_and_missing_readings_break_the_stall_timer() {
+        let mut run = Run::new(warm());
+        run.board().stopped = 1;
+        run.ticks(25);
+        run.daemon.request(Request::Identify(0), run.now());
+        run.ticks(12);
+        run.board().busy = true;
+        assert_eq!(run.tick().channels[0].stalled, 0);
+        run.board().busy = false;
+        run.ticks(10);
+        assert_eq!(run.tick().channels[0].stalled, 1);
+        run.daemon.request(Request::Pause, run.now());
+        assert_eq!(run.tick().channels[0].stalled, 0);
+    }
 
     #[test]
     fn percent_and_pump_floor() {

@@ -96,6 +96,12 @@ for any connected fan without a speed signal. Shape the curves on Curves, then c
 to save `%APPDATA%\mdfan\config.toml`. The engine reloads the file on its next poll.
 `docs/config.example.toml` contains the Z790 Carbon default.
 
+**Stall alerts.** After a header has been under mdfan control for 15 seconds, a tach-enabled
+fan at 30% duty or higher that reports zero RPM for 10 seconds raises a tray alert and a log
+entry. Overview names the stalled fans and links to Fans, where each affected row says
+**stalled**. A stopped pump gets its own warning. The alert clears after five seconds of
+reported speed. Monitoring is suspended during Identify and while control is paused.
+
 Without the installer:
 
 1. `cargo build --release`.

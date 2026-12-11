@@ -26,7 +26,8 @@ fn chan(rpm: u16, pwm: u8, manual: u8, controlled: u8, target: f32, applied: f32
         manual,
         controlled,
         identify: 0,
-        _pad: [0; 2],
+        stalled: 0,
+        _pad: 0,
         target_duty: target,
         applied_duty: applied,
     }

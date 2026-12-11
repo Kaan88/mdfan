@@ -2,7 +2,8 @@
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
@@ -10,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 
-use crate::win::wide;
+use crate::{daemon::StallAlert, win::wide};
 
 /// The tray icon's callback message.
 pub const WM_TRAY: u32 = WM_APP + 10;
@@ -78,10 +79,17 @@ pub struct Tray {
     shown: bool,
 }
 
-fn copy_tip(dst: &mut [u16; 128], text: &str) {
+fn copy_tip(dst: &mut [u16], text: &str) {
     dst.fill(0);
-    for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
-        *slot = unit;
+    let limit = dst.len() - 1;
+    let mut remaining = &mut dst[..limit];
+    for ch in text.chars() {
+        if ch.len_utf16() > remaining.len() {
+            break;
+        }
+        let (units, rest) = remaining.split_at_mut(ch.len_utf16());
+        ch.encode_utf16(units);
+        remaining = rest;
     }
 }
 
@@ -121,6 +129,16 @@ impl Tray {
         } else {
             self.shown = ok;
         }
+    }
+
+    pub fn stall_alert(&self, alert: &StallAlert) {
+        let mut data = self.data("");
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = if alert.pump { NIIF_ERROR } else { NIIF_WARNING };
+        copy_tip(&mut data.szInfoTitle, alert.title());
+        copy_tip(&mut data.szInfo, &alert.fan);
+        // SAFETY: the structure is fully initialized for our tray icon.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     pub fn remove(&mut self) {

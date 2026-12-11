@@ -1181,6 +1181,11 @@ impl FanApp {
                 self.show_profile(k);
                 Effect::None
             }
+            BannerAction::ShowStalled(index) => {
+                self.go_to_page(Page::Fans);
+                self.fan_scroll = index;
+                Effect::None
+            }
         }
     }
 
@@ -2872,6 +2877,7 @@ fn channel_changed(old: Option<&StatusBlock>, new: Option<&StatusBlock>, i: usiz
                 || a.manual != b.manual
                 || a.controlled != b.controlled
                 || a.identify != b.identify
+                || a.stalled != b.stalled
                 || a.applied_duty.to_bits() != b.applied_duty.to_bits()
         }
         _ => true,

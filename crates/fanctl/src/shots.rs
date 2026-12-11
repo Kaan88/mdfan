@@ -126,6 +126,16 @@ mod render {
                 demo_f.command(Command::Identify(2)).unwrap();
                 prime(&mut fans, &mut demo_f, 2, now); // countdown at 4 s
                 render(&mut fans, Page::Fans, &format!("fans{tag}"), dark, &dir, size);
+
+                let mut stalled = demo_f.poll().unwrap();
+                stalled.unix_ms = now;
+                stalled.channels[1].rpm = 0;
+                stalled.channels[1].stalled = 1;
+                stalled.channels[4].rpm = 0;
+                stalled.channels[4].stalled = 1;
+                fans.step_for_test(Some(stalled), now);
+                render(&mut fans, Page::Overview, &format!("overview-stalled{tag}"), dark, &dir, size);
+                render(&mut fans, Page::Fans, &format!("fans-stalled{tag}"), dark, &dir, size);
             }
         }
     }

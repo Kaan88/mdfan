@@ -18,6 +18,8 @@ Record the Super I/O model and revision from HWiNFO or LibreHardwareMonitor. Use
 and a sensor snapshot to map the chip's channels to physical header names. Record each header's
 CPU, pump, or system role. Use the header pinout to record whether it accepts a tach signal.
 An empty header or a fan without a speed wire can read 0 RPM on a tach-capable header.
+Stall monitoring requires both the board's tach capability and the connected fan's `tach`
+setting. A failed read does not qualify as a zero-RPM sample.
 Record the CPU vendor and family separately from the board and chip.
 
 ## 2. Choose the port

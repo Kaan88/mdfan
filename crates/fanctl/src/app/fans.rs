@@ -98,7 +98,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         let look = app.checkbox_look(T::NoTach(index), l, window_focused);
         checkbox::draw(p, &pal, l.c_tach[i], "", state, look);
 
+        let stalled = app.view.controlling()
+            && app.status.as_ref().is_some_and(|block| block.channels[i].stalled == 1);
         let (text, ink) = match speed {
+            _ if stalled => ("stalled".into(), pal.danger),
             logic::Speed::Rpm(rpm) => (format!("{rpm} rpm"), pal.text),
             logic::Speed::NoTach => ("no tach".into(), pal.faint),
             logic::Speed::None => ("—".into(), pal.faint),

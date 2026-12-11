@@ -232,6 +232,7 @@ fn on_tick(hwnd: HWND) {
     let config_load = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigFile::poll));
     let mut published = None;
     let mut text = None;
+    let mut alerts = None;
     let mut interval_ms = 1000;
     DAEMON.with_borrow_mut(|daemon| {
         let Some(daemon) = daemon.as_mut() else { return };
@@ -240,6 +241,7 @@ fn on_tick(hwnd: HWND) {
             daemon.apply_config(load);
         }
         published = Some(*daemon.tick(now, unix_ms()));
+        alerts = Some(daemon.take_stall_alerts());
         text = Some(daemon.tray_text());
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         interval_ms = daemon.poll_interval().as_millis().clamp(10, u128::from(u32::MAX)) as u32;
@@ -278,6 +280,15 @@ fn on_tick(hwnd: HWND) {
         TRAY.with_borrow_mut(|tray| {
             if let Some(tray) = tray {
                 tray.set_tip(&text);
+            }
+        });
+    }
+    if let Some(alerts) = alerts {
+        TRAY.with_borrow(|tray| {
+            if let Some(tray) = tray.as_ref() {
+                for alert in alerts.into_iter().flatten() {
+                    tray.stall_alert(&alert);
+                }
             }
         });
     }

@@ -195,6 +195,9 @@ pub struct Daemon<B: Board> {
     saved: [Option<B::Saved>; CHANNEL_COUNT],
     /// The last raw value written to each taken header.
     last_raw: [Option<u8>; CHANNEL_COUNT],
+    /// A write, rollback or restore failed after the last mode read: the sampled mode and PWM
+    /// may be stale, so ownership is published as unconfirmed until a fresh read.
+    unverified: [bool; CHANNEL_COUNT],
     identify: Option<Identify>,
     stalls: [StallWatch; CHANNEL_COUNT],
     alerts: [Option<StallAlert>; CHANNEL_COUNT],
@@ -254,6 +257,16 @@ fn history_sample(
     sample
 }
 
+/// A fresh mode read settles a header whose last transaction left its state unknown.
+fn observe_modes(unverified: &mut [bool; CHANNEL_COUNT], snapshot: Option<&Snapshot>) {
+    let Some(snapshot) = snapshot else { return };
+    for (unverified, reading) in unverified.iter_mut().zip(&snapshot.channels) {
+        if reading.manual.is_some() {
+            *unverified = false;
+        }
+    }
+}
+
 impl<B: Board> Daemon<B> {
     /// `config_error` is set when the file on disk was refused and `config` is the fallback.
     pub fn new(board: B, identity: &BoardIdentity, config: Config, config_mtime: u64, config_error: Option<String>, now: Instant, log: fn(&str)) -> Self {
@@ -284,6 +297,7 @@ impl<B: Board> Daemon<B> {
             started: now,
             saved: [const { None }; CHANNEL_COUNT],
             last_raw: [None; CHANNEL_COUNT],
+            unverified: [false; CHANNEL_COUNT],
             identify: None,
             stalls: [StallWatch::default(); CHANNEL_COUNT],
             alerts: [const { None }; CHANNEL_COUNT],
@@ -323,6 +337,7 @@ impl<B: Board> Daemon<B> {
             return None;
         }
         let snapshot = self.board.snapshot();
+        observe_modes(&mut self.unverified, snapshot.as_ref());
         self.write_fans(now, headers, snapshot.as_ref(), Some(channel));
         self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
         Some(self.block)
@@ -548,6 +563,7 @@ impl<B: Board> Daemon<B> {
         self.commands = output.channels;
 
         let snapshot = self.board.snapshot();
+        observe_modes(&mut self.unverified, snapshot.as_ref());
         // Round to the nearest second to absorb ordinary WM_TIMER jitter. Faster polls share
         // a bucket, and slower polls leave gaps. Neither path needs extra hardware reads.
         let second = ((elapsed + Duration::from_millis(500)).as_secs()) as u32;
@@ -679,6 +695,7 @@ impl<B: Board> Daemon<B> {
                 self.last_raw[channel] = None;
                 if let Some(saved) = self.saved[channel].as_ref() {
                     if let Err(rollback) = self.board.restore(channel, saved) {
+                        self.unverified[channel] = true;
                         return Err(WriteFailure::Hardware(format!("{error}; rollback failed: {rollback}")));
                     }
                     self.saved[channel] = None;
@@ -705,6 +722,7 @@ impl<B: Board> Daemon<B> {
                 true
             }
             Err(error) => {
+                self.unverified[channel] = true;
                 self.channel_failed(now, channel, format!("giving {} back to the BIOS failed: {error}", self.header_name(channel)));
                 false
             }
@@ -824,6 +842,11 @@ impl<B: Board> Daemon<B> {
                 if let Some(manual) = reading.manual {
                     status.manual = u8::from(manual);
                 }
+            }
+            if self.unverified[channel] {
+                // The sample predates a failed transaction: neither its mode nor its PWM holds.
+                status.manual = 2;
+                status.pwm_raw = 0;
             }
             if unresolved & (1 << channel) != 0 && status.manual == 0 {
                 // Never BIOS control for a header whose hand-back is unconfirmed.
@@ -1865,5 +1888,19 @@ mod tests {
         assert!(run.ops().is_empty(), "nothing saved or written");
         assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
         assert_eq!(status.state(), EngineState::Paused);
+    }
+
+    #[test]
+    fn a_failed_write_and_rollback_publish_unconfirmed_ownership_until_a_fresh_read() {
+        let mut run = Run::new(Fake { fail_writes: true, fail_restores: true, ..warm() });
+        // Sampled automatic before the write; the write set manual, then failed, and so did rollback.
+        let status = run.tick();
+        assert_eq!(status.channels[0].manual, 2, "the pre-write automatic sample is not published");
+        assert!(status.channels[0].applied_duty.is_nan());
+        assert!(status.message().contains("rollback failed"));
+        run.board().fail_writes = false;
+        run.board().fail_restores = false;
+        let status = run.tick();
+        assert_eq!(status.channels[0].manual, 1, "a fresh read settles it");
     }
 }

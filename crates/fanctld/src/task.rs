@@ -129,11 +129,33 @@ pub fn install() -> Result<String, String> {
     let created = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&file);
     created?;
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
+    let old_pid = crate::shm::Section::latest().map(|block| block.pid);
     schtasks(&["/Run", "/TN", TASK_NAME])?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        if let Some(result) = crate::shm::Section::latest().and_then(|block| startup_result(&block, old_pid, since)) {
+            result?;
+            break;
+        }
+        if std::time::Instant::now() >= deadline { return Err("Task started but the engine did not confirm startup.".into()); }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     Ok(format!(
         "mdfan now starts at every logon, and it is running now.\n\nTask: \"{TASK_NAME}\"\nProgram: {}\n\nKeep the programs in this folder: the task starts them from here. The task runs elevated, so the safest place is a folder only administrators can change, such as one under Program Files.",
         exe.display()
     ))
+}
+
+fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32>, since: u64) -> Option<Result<(), String>> {
+    use fanctl_core::status::EngineState;
+    if block.tick == 0 || block.pid == 0 || Some(block.pid) == previous || block.unix_ms < since { return None; }
+    match block.state() {
+        EngineState::Running | EngineState::Paused => Some(Ok(())),
+        EngineState::Starting => None,
+        EngineState::Failed if block.message().contains("Waiting for the selected configuration.") => None,
+        _ => Some(Err(format!("Engine refused startup: {}", block.message()))),
+    }
 }
 
 /// Removes the task. The running engine is stopped first by the caller.
@@ -145,6 +167,18 @@ pub fn uninstall() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_requires_fresh_telemetry_from_a_new_instance() {
+        use fanctl_core::status::{EngineState, StatusBlock};
+        let mut b = StatusBlock { pid: 42, tick: 1, unix_ms: 50, state: EngineState::Running as u32, ..Default::default() };
+        assert!(startup_result(&b, Some(42), 1).is_none());
+        assert!(startup_result(&b, None, 51).is_none());
+        assert_eq!(startup_result(&b, Some(41), 50), Some(Ok(())));
+        b.state = EngineState::Failed as u32;
+        b.set_message("Unsupported board");
+        assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));
+    }
 
     #[test]
     fn the_task_has_no_time_limit_and_runs_elevated_at_logon() {

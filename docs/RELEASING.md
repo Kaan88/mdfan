@@ -15,7 +15,7 @@ The repository owner publishes a Windows x64 installer, a standalone updater man
 
    Substitute the actual workspace version. The generated assets are in `installer/dist`. The script accepts `-Iscc` for an alternate compiler path. A resource-less binary or the optional window stand-in used for script compile checks is unsuitable evidence for a release package.
 
-4. Review packaging with the owner. For an upgrade the installer asks the old engine to stop, replaces the binaries and requests installation/start of the new logon task. On uninstall it invokes the helper before removing files and retains user configurations. Verify the physical header modes and task state separately. The compile step and successful installer launch establish neither outcome.
+4. Review packaging with the owner. For an upgrade the installer asks the old engine to stop, replaces the binaries, starts the new logon task and waits for fresh running or paused telemetry. A hardware refusal, timeout or task failure produces a nonzero installer exit code. Unattended setup suppresses prerequisite and startup prompts. On uninstall it invokes the helper before removing files and retains user configurations. Verify the physical header modes and task state separately. The compile step and successful installer launch establish neither outcome.
 
 ## Tag and assets
 

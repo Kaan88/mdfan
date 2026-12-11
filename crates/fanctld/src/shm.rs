@@ -40,6 +40,22 @@ impl Section {
         Ok(())
     }
 
+    pub fn latest() -> Option<StatusBlock> {
+        let name = wide(SHM_NAME);
+        let map = unsafe { OpenFileMappingW(FILE_MAP_READ | fanctl_core::section_security::READ_CONTROL_ACCESS, 0, name.as_ptr()) };
+        if map.is_null() { return None; }
+        let status = if unsafe { fanctl_core::section_security::trusted(map) } {
+            let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, size_of::<StatusBlock>()) };
+            if view.Value.is_null() { None } else {
+                let block = unsafe { fanctl_core::status::read_consistent(view.Value.cast()) };
+                unsafe { UnmapViewOfFile(view) };
+                block
+            }
+        } else { None };
+        unsafe { CloseHandle(map) };
+        status
+    }
+
     pub fn create() -> Result<Self, String> {
         let section = Self::create_named(SHM_NAME, size_of::<StatusBlock>())?;
         section.publish(&StatusBlock { pid: std::process::id(), ..StatusBlock::default() });

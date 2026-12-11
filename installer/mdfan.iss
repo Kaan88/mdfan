@@ -77,7 +77,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{a
 
 [Run]
 ; The Finished-page checkbox, launching as the original (normally unelevated) user.
-Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not IsUpdate
+Filename: "{app}\mdfan.exe"; Description: "Open mdfan"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: OfferWindow
 
 [Messages]
 ; The extra line: mdfan refuses to fight Fan Control, so the old controller has to go first.
@@ -85,6 +85,14 @@ FinishedLabel=Setup has finished installing [name] on your computer.%n%nmdfan st
 FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nmdfan stays paused while Fan Control is running, so exit Fan Control and remove it from your startup programs before using mdfan.
 
 [Code]
+var
+  StartupFailed: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if StartupFailed then Result := 1 else Result := 0;
+end;
+
 // The engine and its log, for the messages below.
 function EngineExe: String;
 begin
@@ -107,6 +115,11 @@ begin
   Result := False;
 end;
 
+function OfferWindow: Boolean;
+begin
+  Result := not IsUpdate and not StartupFailed;
+end;
+
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
@@ -115,7 +128,7 @@ begin
   // mdfan cannot reach the hardware without the PawnIO driver. HKLM64: the PawnIO installer is
   // 64-bit, so its uninstall entry lives in the 64-bit registry view.
   if not RegKeyExists(HKLM64, '{#PawnIoKey}') then begin
-    if not IsUpdate and (MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
+    if not WizardSilent and not IsUpdate and (MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
               + 'Install PawnIO first, then run this setup again.' + #13#10 + #13#10
               + 'Open the PawnIO website (https://pawnio.eu) now?',
               mbError, MB_YESNO) = IDYES) then
@@ -174,8 +187,9 @@ begin
     // prompts (Setup is elevated already). --quiet reports through the exit code.
     if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,
                 ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then begin
+      StartupFailed := True;
       Log('Failed to start the updated engine. See ' + EngineLog);
-      if not IsUpdate then
+      if not WizardSilent and not IsUpdate then
         MsgBox('mdfan was installed, but the engine could not be set up to start at logon, so the '
              + 'fans are not under mdfan''s control yet. Run "' + EngineExe + ' install" in an '
              + 'administrator command prompt to try again. What went wrong is in the engine log: '
@@ -183,7 +197,7 @@ begin
              mbError, MB_OK);
     end;
   end;
-  if (CurStep = ssDone) and IsUpdate then begin
+  if (CurStep = ssDone) and IsUpdate and not StartupFailed then begin
     // ShellExecuteEx("runas") starts Setup elevated, so runasoriginaluser cannot recover
     // the original token. The helper asks the interactive Explorer desktop to open mdfan.
     if (not Exec(ExpandConstant('{app}\mdfan.exe'), '--relaunch-unelevated',

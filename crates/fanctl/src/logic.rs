@@ -555,7 +555,7 @@ pub struct Tile {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Speed {
     Rpm(u16),
-    /// The header's tach reads nothing while the engine reads the hardware.
+    /// The header or its connected fan has no speed signal.
     NoTach,
     /// Nothing to show: no engine that reads the hardware is publishing.
     None,
@@ -620,6 +620,18 @@ pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) 
     (format!("{profile} \u{b7} {temp:.1} \u{b0}C"), RowTone::Neutral)
 }
 
+pub fn has_speed_signal(header: &Header, channel: Option<&Channel>) -> bool {
+    header.has_tach && channel.is_none_or(|channel| channel.tach)
+}
+
+pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -> Speed {
+    if !has_speed_signal(header, channel) {
+        Speed::NoTach
+    } else {
+        rpm.filter(|&rpm| rpm > 0).map_or(Speed::None, Speed::Rpm)
+    }
+}
+
 /// The fan headers as the Overview lists them: names and profiles from the config the engine
 /// runs, live cells from the status block. `missing` is [`missing_builtins`]. While an engine
 /// that reads the hardware is alive but a header is not on mdfan control (paused, or the config
@@ -637,7 +649,8 @@ pub fn fan_rows(
     let count = status.filter(|_| reading).map_or(headers.len(), |block| block.channel_count().min(headers.len()));
     headers.iter().take(count).enumerate()
         .map(|(i, header)| {
-            let profile = channel_of(config, i).and_then(|c| c.profile.as_deref());
+            let channel = channel_of(config, i);
+            let profile = channel.and_then(|c| c.profile.as_deref());
             let live = || status.map(|s| &s.channels[i]);
             let taken = driven && live().is_some_and(|c| c.controlled == 1);
             let lost = profile
@@ -655,13 +668,9 @@ pub fn fan_rows(
             } else {
                 Duty::None
             };
-            let speed = match live().filter(|_| reading) {
-                Some(c) if c.rpm > 0 => Speed::Rpm(c.rpm),
-                Some(_) => Speed::NoTach,
-                None => Speed::None,
-            };
+            let speed = if reading { fan_speed(header, channel, live().map(|c| c.rpm)) } else { Speed::None };
             FanRow {
-                name: channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()),
+                name: channel.map_or_else(|| spare_name(i), |c| c.name.clone()),
                 header: header.name.to_owned(),
                 profile: profile.map(str::to_string),
                 chip,
@@ -1051,43 +1060,16 @@ pub fn identify_label(seconds_left: u8, pending: bool) -> String {
     }
 }
 
-/// The driven headers whose tach reads nothing, once the engine has run a few ticks: their
-/// names, in header order.
-pub fn tachless(config: &Config, status: Option<&StatusBlock>, view: &EngineView) -> Vec<String> {
-    let Some(block) = status.filter(|_| view.controlling()) else {
-        return Vec::new();
-    };
-    if block.tick < 3 {
-        return Vec::new();
-    }
-    (0..block.channel_count())
-        .filter(|&i| block.channels[i].controlled == 1 && block.channels[i].rpm == 0)
-        .map(|i| channel_of(config, i).map_or_else(|| spare_name(i), |c| c.name.clone()))
-        .collect()
-}
-
 /// The note on the pump's row: the floor the config enforces for it.
 pub fn pump_note() -> String {
     format!("never below {PUMP_MIN_DUTY} %")
 }
 
-/// The note under the fans page: what Identify does, and which driven headers report no speed.
-pub fn fans_note(tachless: &[String]) -> String {
-    let mut note = format!(
-        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %."
-    );
-    if !tachless.is_empty() {
-        let names: Vec<&str> = tachless.iter().map(String::as_str).collect();
-        if tachless.len() == 1 {
-            note.push_str(&format!(" {} reports no speed on this board; it still follows its profile.", names[0]));
-        } else {
-            note.push_str(&format!(
-                " {} report no speed on this board; they still follow their profiles.",
-                join_names(&names)
-            ));
-        }
-    }
-    note
+/// The note under the Fans page explains Identify, the pump floor, and the tach setting.
+pub fn fans_note() -> String {
+    format!(
+        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %. Check No tach if the connected fan has no speed signal."
+    )
 }
 
 // ---- the footer and the rail's badges ---------------------------------------------------------
@@ -1287,15 +1269,16 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     for index in 0..CHANNEL_COUNT {
         let cell = |config: &Config| {
             channel_of(config, index).map_or(
-                (spare_name(index), None, 0),
-                |c| (c.name.clone(), c.profile.clone(), c.min_duty),
+                (spare_name(index), None, 0, true),
+                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach),
             )
         };
-        let (saved_name, saved_profile, saved_min) = cell(saved);
-        let (edit_name, edit_profile, edit_min) = cell(edit);
+        let (saved_name, saved_profile, saved_min, saved_tach) = cell(saved);
+        let (edit_name, edit_profile, edit_min, edit_tach) = cell(edit);
         let count = u32::from(saved_name != edit_name)
             + u32::from(saved_profile != edit_profile)
-            + u32::from(saved_min != edit_min);
+            + u32::from(saved_min != edit_min)
+            + u32::from(saved_tach != edit_tach);
         if count > 0 {
             let name = if edit_name.is_empty() { spare_name(index) } else { edit_name };
             edits.push(PendingEdit { page: Page::Fans, phrase: format!("to {name}"), changes: count, fans: None });
@@ -1806,7 +1789,7 @@ pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescripti
         for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
             if channels.iter().all(|channel| channel.index != index) {
-                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0 });
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, tach: true });
             }
         }
     }
@@ -1909,6 +1892,9 @@ pub struct FansCols {
     pub prof_w: f32,
     pub min_x: f32,
     pub min_w: f32,
+    pub tach_x: f32,
+    pub tach_w: f32,
+    pub reading_w: f32,
     /// The right edge of the live reading.
     pub rpm_r: f32,
     pub compact: bool,
@@ -1918,17 +1904,24 @@ pub struct FansCols {
 pub fn fans_cols(left: f32, width: f32) -> FansCols {
     let compact = width < 700.0;
     let name_x = left + 22.0;
-    let name_w = if compact { 116.0 } else { 154.0 };
-    let prof_x = name_x + name_w + 14.0;
-    let prof_w = if compact { 120.0 } else { 158.0 };
+    let gap = if compact { 8.0 } else { 12.0 };
+    let name_w = if compact { 105.0 } else { 146.0 };
+    let prof_x = name_x + name_w + gap;
+    let prof_w = if compact { 108.0 } else { 146.0 };
+    let rpm_r = left + width - 30.0;
+    let reading_w = if compact { 60.0 } else { 72.0 };
+    let tach_w = if compact { 56.0 } else { 72.0 };
     FansCols {
         name_x,
         name_w,
         prof_x,
         prof_w,
-        min_x: prof_x + prof_w + 14.0,
-        min_w: 84.0,
-        rpm_r: left + width - 30.0,
+        min_x: prof_x + prof_w + gap,
+        min_w: if compact { 72.0 } else { 84.0 },
+        tach_x: rpm_r - reading_w - tach_w - 8.0,
+        tach_w,
+        reading_w,
+        rpm_r,
         compact,
     }
 }
@@ -1937,17 +1930,14 @@ pub fn fans_cols(left: f32, width: f32) -> FansCols {
 /// while it counts down, and right of the room the reading needs. `None` when it would crowd
 /// the minimum field (and, on a wide page, the pump's note).
 pub fn identify_rect(cols: &FansCols, cy: f32, button_w: f32) -> Option<Rect> {
-    let reading_w = if cols.compact { 64.0 } else { 108.0 };
-    let x = cols.rpm_r - reading_w - button_w;
+    let x = cols.tach_x - 8.0 - button_w;
     let clear = cols.min_x + cols.min_w + if cols.compact { 16.0 } else { 40.0 };
     (x > clear).then(|| Rect::new(x, cy - 14.0, button_w, 28.0))
 }
 
-/// The live reading's column of a fans row: as wide as its widest text ("1327 rpm" over "tach
-/// ok", or "no tach" when the page is compact).
+/// The live speed column of a Fans row.
 pub fn reading_rect(cols: &FansCols, row: Rect) -> Rect {
-    let w = if cols.compact { 64.0 } else { 108.0 };
-    Rect::new(cols.rpm_r - w, row.y, w, row.h)
+    Rect::new(cols.rpm_r - cols.reading_w, row.y, cols.reading_w, row.h)
 }
 
 #[cfg(test)]

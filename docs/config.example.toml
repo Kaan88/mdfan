@@ -6,7 +6,7 @@
 #
 # Copy this file to %APPDATA%\mdfan\config.toml and edit it (the window's Apply writes the same
 # format). A fuller example config lives in the code as Config::example(); the demo and the
-# screenshots run on it.
+# screenshots run on it. Set tach = false in a [[channel]] entry for a fan with no speed signal.
 
 poll_interval_ms = 1000
 

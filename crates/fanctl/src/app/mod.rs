@@ -130,6 +130,7 @@ pub enum T {
     ChanName(u8),
     ChanProfile(u8),
     ChanMin(u8),
+    NoTach(u8),
     Identify(u8),
     // The footer
     Apply,
@@ -289,7 +290,7 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::Identify(_) => Page::Fans,
+            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::Caption(_) | T::Rail | T::Apply | T::Revert => return None,
         })
     }
@@ -356,6 +357,7 @@ impl T {
                 | T::SensorRow(_)
                 | T::AddSensor
                 | T::RemoveSensor
+                | T::NoTach(_)
                 | T::Identify(_)
                 | T::Apply
                 | T::Revert
@@ -1310,11 +1312,6 @@ impl FanApp {
         self.view.controlling()
     }
 
-    /// The Fans page's note.
-    pub fn fans_note(&self) -> String {
-        logic::fans_note(&logic::tachless(&self.saved, self.status.as_ref(), &self.view))
-    }
-
     /// The selected sensor's note: what it is for.
     pub fn sensor_note(&self) -> String {
         self.cur_sensor.and_then(|i| logic::sensor_note(&self.edit, i)).unwrap_or_default()
@@ -1456,6 +1453,7 @@ impl FanApp {
             T::ChanName(i) | T::ChanMin(i) => {
                 logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| c.profile.is_some())
             }
+            T::NoTach(i) => self.headers().get(usize::from(i)).is_some_and(|header| header.has_tach),
             T::Identify(i) => {
                 self.identify_enabled()
                     && self.identify_sent[usize::from(i)].is_none()
@@ -1884,7 +1882,7 @@ impl FanApp {
             }
             Page::Fans => {
                 for i in layout.f_visible.clone() {
-                    if let Some(hit) = check(T::Identify(i as u8)) {
+                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
                         return Some(hit);
                     }
                 }
@@ -1980,6 +1978,13 @@ impl FanApp {
             T::RemoveSensor => {
                 self.remove_sensor();
                 cx.request_redraw_all();
+            }
+            T::NoTach(index) => {
+                if let Some(channel) = self.edit.channels.iter_mut().find(|channel| channel.index == index) {
+                    channel.tach = !channel.tach;
+                    self.after_edit();
+                    cx.request_redraw_all();
+                }
             }
             T::Identify(channel) => {
                 if let Some(command) = engine::identify(channel, self.headers().len()) {
@@ -2259,7 +2264,7 @@ impl FanApp {
             Page::Fans => {
                 for i in layout.f_visible.clone() {
                     let index = i as u8;
-                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index)]);
+                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
         }
@@ -2962,7 +2967,15 @@ mod tests {
                     Page::Fans => {
                         assert!(l.f_card.bottom() <= l.f_note.y, "{w}x{h} fans card hits note");
                         assert!(l.f_card.bottom() <= l.footer_top, "{w}x{h} fans card hits footer");
-                        assert!(l.c_min[7].bottom() <= l.f_card.bottom());
+                        assert_eq!(l.f_visible.len(), app.headers().len());
+                        for i in l.f_visible.clone() {
+                            assert!(l.c_min[i].bottom() <= l.f_card.bottom());
+                            let checkbox = l.rect_of(T::NoTach(i as u8)).unwrap();
+                            assert!(app.enabled(T::NoTach(i as u8), &l));
+                            assert!(checkbox.x >= l.c_min[i].right());
+                            assert!(checkbox.right() <= l.c_reading[i].x);
+                            assert!(l.c_identify[i].is_none_or(|button| button.right() <= checkbox.x));
+                        }
                     }
                 }
             }

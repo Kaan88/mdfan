@@ -118,6 +118,7 @@ pub struct Layout {
     pub c_name: [Rect; CHANNEL_COUNT],
     pub c_profile: [Rect; CHANNEL_COUNT],
     pub c_min: [Rect; CHANNEL_COUNT],
+    pub c_tach: [Rect; CHANNEL_COUNT],
     pub c_identify: [Option<Rect>; CHANNEL_COUNT],
     pub c_reading: [Rect; CHANNEL_COUNT],
     pub c_pump_chip: [Option<Rect>; CHANNEL_COUNT],
@@ -226,6 +227,7 @@ impl Layout {
             c_name: [Rect::default(); CHANNEL_COUNT],
             c_profile: [Rect::default(); CHANNEL_COUNT],
             c_min: [Rect::default(); CHANNEL_COUNT],
+            c_tach: [Rect::default(); CHANNEL_COUNT],
             c_identify: [None; CHANNEL_COUNT],
             c_reading: [Rect::default(); CHANNEL_COUNT],
             c_pump_chip: [None; CHANNEL_COUNT],
@@ -530,7 +532,7 @@ impl Layout {
         let max_h = self.footer_top - 12.0 - y;
         // The note under the card is measured first, so the rows take only what it leaves: in
         // a small window they get shorter rather than run under it.
-        let note = app.fans_note();
+        let note = logic::fans_note();
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
         let headers = app.headers();
         let row_space = (max_h - 52.0 - note_h).max(0.0);
@@ -543,6 +545,7 @@ impl Layout {
         let rows_y = y + 36.0;
         let button_w = p.measure(Face::Ui, 12.5, &logic::identify_longest()) + 22.0;
         let driven = app.driven_headers();
+        let check_w = mdshared_ui::controls::checkbox::width(p, "");
         let note_x = cols.min_x + cols.min_w + 34.0;
         let note_w = super::ui::chip_w(p, &logic::pump_note());
         for (row, i) in self.f_visible.clone().enumerate() {
@@ -551,11 +554,12 @@ impl Layout {
             self.c_name[i] = Rect::new(cols.name_x, row_cy - 15.0, cols.name_w, 30.0);
             self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
             self.c_min[i] = Rect::new(cols.min_x, row_cy - 15.0, cols.min_w, 30.0);
+            self.c_tach[i] = Rect::new(cols.tach_x + (cols.tach_w - check_w) / 2.0, row_cy - 14.0, check_w, 28.0);
             self.c_reading[i] = logic::reading_rect(&cols, Rect::new(left, row_top, width, row_h));
             self.c_identify[i] =
                 driven[i].then(|| logic::identify_rect(&cols, row_cy, button_w)).flatten();
             if headers[i].min_duty() > 0 {
-                let free = self.c_identify[i].map_or(self.c_reading[i].x, |r| r.x);
+                let free = self.c_identify[i].map_or(cols.tach_x, |r| r.x);
                 if note_x + note_w < free - 8.0 {
                     self.c_pump_chip[i] = Some(Rect::new(note_x, row_cy - 10.0, note_w, 20.0));
                 }
@@ -620,6 +624,7 @@ impl Layout {
             T::ChanName(i) => self.c_name[usize::from(i)],
             T::ChanProfile(i) => self.c_profile[usize::from(i)],
             T::ChanMin(i) => self.c_min[usize::from(i)],
+            T::NoTach(i) => self.c_tach[usize::from(i)],
             T::Identify(i) => self.c_identify[usize::from(i)].unwrap_or_default(),
             T::Apply => self.apply,
             T::Revert => self.revert,

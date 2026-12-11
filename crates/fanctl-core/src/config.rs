@@ -209,6 +209,13 @@ pub struct Channel {
     /// Floor for the duty written, in percent.
     #[serde(default)]
     pub min_duty: u8,
+    /// Whether the connected fan provides a speed signal. Omitted means true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub tach: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 pub const PUMP_MIN_DUTY: u8 = 50;
@@ -380,6 +387,7 @@ impl Config {
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
+            tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
             name: name.to_string(),
@@ -415,7 +423,7 @@ impl Config {
                 channel(0, "CPU fan", Some("CPU"), 30),
                 channel(1, "Pump", Some("Pump"), 60),
                 channel(2, "Rear", Some("Case"), 30),
-                channel(3, "Front", Some("Case"), 30),
+                Channel { tach: false, ..channel(3, "Front", Some("Case"), 30) },
                 channel(4, "Top", Some("Case"), 30),
                 channel(5, "SYS_FAN4", None, 0),
                 channel(6, "SYS_FAN5", None, 0),
@@ -460,6 +468,7 @@ impl Config {
                     name: header.name.into(),
                     profile: profile.map(str::to_owned),
                     min_duty,
+                    tach: true,
                 }
             }).collect(),
         }
@@ -559,6 +568,20 @@ mod tests {
         assert_eq!(driven[0].index, 1);
         assert_eq!(driven[0].profile.as_deref(), Some("CPU"));
         assert_eq!(driven[0].min_duty, 30);
+    }
+
+    #[test]
+    fn channel_tach_defaults_to_true_and_false_round_trips() {
+        let legacy = "[[channel]]\nindex = 2\nname = \"System fan\"\n";
+        let config = Config::from_toml(legacy).unwrap();
+        assert!(config.channels[0].tach);
+        assert!(!config.to_toml().contains("tach ="));
+
+        let config = Config::from_toml(&format!("{legacy}tach = false\n")).unwrap();
+        assert!(!config.channels[0].tach);
+        let saved = config.to_toml();
+        assert!(saved.contains("tach = false"));
+        assert_eq!(Config::from_toml(&saved).unwrap(), config);
     }
 
     #[test]

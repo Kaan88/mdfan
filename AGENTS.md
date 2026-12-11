@@ -47,6 +47,6 @@ Run the last command when the window's headless screenshots are affected.
 | `crates/fanctl-poc` | Board owner's diagnostic and recovery CLI |
 | `tools/` and `fanctl-engine/examples/replay.rs` | Parity tooling |
 
-Use one board-table entry for a supported chip on a new board. Store physical names, tach
-observations and CPU/pump/system roles there. Put chip register details in the chip driver and
+Use one board-table entry for a supported chip on a new board. Store physical names, tach-pin
+capabilities and CPU/pump/system roles there. Put chip register details in the chip driver and
 CPU-family details in the CPU temperature module.

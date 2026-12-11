@@ -21,18 +21,20 @@ Firmware identity, read with `reg query` from `HKLM\HARDWARE\DESCRIPTION\System\
 
 ## Headers
 
-| Index | Header | Role | Tach observed |
+| Index | Header | Role | Tach pin |
 |---|---|---|---|
 | 0 | CPU_FAN | CPU | Yes |
 | 1 | PUMP_FAN | Pump (50% minimum) | Yes |
 | 2 | SYS_FAN1 | System | Yes |
-| 3 | SYS_FAN2 | System | No |
-| 4 | SYS_FAN3 | System | No |
-| 5 | SYS_FAN4 | System | No |
-| 6 | SYS_FAN5 | System | No |
-| 7 | SYS_FAN6 | System | No |
+| 3 | SYS_FAN2 | System | Yes |
+| 4 | SYS_FAN3 | System | Yes |
+| 5 | SYS_FAN4 | System | Yes |
+| 6 | SYS_FAN5 | System | Yes |
+| 7 | SYS_FAN6 | System | Yes |
 
-The tach column records the reference snapshot. Live RPM can change with the fans attached.
+All eight headers have a tach pin. The RPM values below reflect the fans connected at the time.
+For a fan without a speed signal, check **No tach** on the Fans page or set `tach = false`
+in its `[[channel]]` entry.
 
 ## Registers (NCT6687D, EC space through the page/index/data ports at base + 4/5/6)
 

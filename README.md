@@ -88,14 +88,13 @@ mdfan. Uninstalling runs `mdfan-engine uninstall --quiet`: the fans go back to t
 Your config in `%APPDATA%\mdfan` is kept. The logon task is registered for the user who runs the setup: run it from
 your own account, not by entering a different administrator's password at the UAC prompt.
 
-**What a new install controls.** With no config file yet, the engine and the window start from the built-in default
-(`Config::generic()` in `crates/fanctl-core`): the CPU header and the pump follow curves on a 20-second CPU average,
-and SYS_FAN1..SYS_FAN6 stay on the BIOS's automatic control — what is plugged into a system header is unknown, and
-on this board three of them report no tach (see [the board page](docs/boards/msi-mpg-z790-carbon-wifi.md)). There is
-deliberately no GPU sensor in the default: a GPU reading needs an NVIDIA card, and a missing reading counts as
-100 °C, which would send every fan to full speed on machines without one. Open mdfan, assign your headers on the
-Fans page, shape the curves on Curves, and click Apply: that saves `%APPDATA%\mdfan\config.toml`, and the engine
-reloads the file within a second. `docs/config.example.toml` is that same default as a file.
+**What a new install controls.** The engine and window start from the detected board's built-in
+default when there is no config file. The CPU and pump headers follow curves on a 20-second
+CPU average, and system headers stay on BIOS control. The default uses only CPU temperature,
+so it works without an NVIDIA GPU. Assign other headers on the Fans page and check **No tach**
+for any connected fan without a speed signal. Shape the curves on Curves, then click **Apply**
+to save `%APPDATA%\mdfan\config.toml`. The engine reloads the file on its next poll.
+`docs/config.example.toml` contains the Z790 Carbon default.
 
 Without the installer:
 

@@ -16,8 +16,8 @@ reg query HKLM\HARDWARE\DESCRIPTION\System\BIOS /v BaseBoardProduct
 
 Record the Super I/O model and revision from HWiNFO or LibreHardwareMonitor. Use the board manual
 and a sensor snapshot to map the chip's channels to physical header names. Record each header's
-CPU, pump, or system role and whether it reports tach on the reference setup. A zero RPM reading
-from a stopped, empty, or unwired fan does not establish that the header lacks a tach input.
+CPU, pump, or system role. Use the header pinout to record whether it accepts a tach signal.
+An empty header or a fan without a speed wire can read 0 RPM on a tach-capable header.
 Record the CPU vendor and family separately from the board and chip.
 
 ## 2. Choose the port
@@ -29,9 +29,11 @@ Record the CPU vendor and family separately from the board and chip.
 2. Add one description to the table in [fanctl-core/src/board.rs](../crates/fanctl-core/src/board.rs).
    Supply the display name, the exact manufacturer and product strings, the driver name, and the
    headers in chip channel order. Both registry strings must match, case-insensitively. Use board
-   silkscreen names. Header roles supply the CPU and pump assignments to board-aware code, and
+   silkscreen names. Set `has_tach` from the header’s pinout. Header roles supply the CPU and pump assignments to board-aware code, and
    every pump role enforces a 50% floor. The built-in config uses CPU temperature to drive
    the CPU and pump headers and leaves the other headers to the BIOS.
+   For a connected fan without a speed signal, check **No tach** on the Fans page and click
+   **Apply**, or set `tach = false` in that fan’s `[[channel]]` entry. The setting defaults to true.
 3. The engine and the diagnostic CLI check the detected chip against that description before
    enabling control. Keep the number of described channels within the driver's capacity and the
    shared status limit of 16. Run the read-only verification in step 4 before any writes.

@@ -115,7 +115,7 @@ mod render {
 
                 // 6. Sensors (time average and mix, still showing the Curves edits in the rail/footer).
                 render(&mut curves, Page::Sensors, &format!("sensors{tag}"), dark, &dir, size);
-                curves.select_sensor(3); // Case Temp (Mix)
+                curves.select_sensor(2); // Case Temp (Mix)
                 render(&mut curves, Page::Sensors, &format!("sensors-mix{tag}"), dark, &dir, size);
 
                 // 7. Fans (with an active Identify countdown on Back).

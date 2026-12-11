@@ -490,6 +490,7 @@ mod tests {
                 name: "fan1".into(),
                 profile: Some("Test Profile".into()),
                 min_duty: 0,
+                tach: true,
             }],
         })
     }
@@ -748,8 +749,7 @@ mod tests {
 
     // ---- mdfan: Fan Control's "Ignore hysteresis at limits" ----
 
-    /// `standard_function` with Fan Control's `IgnoreHysteresisAtLimits` on, as the owner's
-    /// profile has it.
+    /// A standard response with the hysteresis exception at curve limits enabled.
     fn standard_function_at_limits(response_delay: u8, deviance: f32) -> Function {
         let mut function = standard_function(response_delay, deviance, false);
         if let FunctionKind::Standard { ignore_hysteresis_at_limits, .. } = &mut function.kind {
@@ -1236,9 +1236,9 @@ mod tests {
                 function: Function::default(),
             }],
             channels: vec![
-                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30 },
-                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0 },
-                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0 },
+                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, tach: true },
+                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, tach: true },
+                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, tach: true },
             ],
         };
         let mut runner = Runner::new(&config);
@@ -1265,7 +1265,7 @@ mod tests {
                 speed_profile: vec![(0.0, 0), (150.0, 0)],
                 function: Function::default(),
             }],
-            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30 }],
+            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, tach: true }],
         };
         let mut runner = Runner::new(&config);
         assert!(runner.tick(Some(20.0), None).channels[0].write);

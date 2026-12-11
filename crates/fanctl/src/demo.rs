@@ -1,8 +1,8 @@
 //! `mdfan --demo`: an in-process fake engine, changing once a second, so the window can be seen
 //! without the engine. Temperatures drift on slow sines; the derived sensors are worked out the
 //! way the engine does (a time average over its window, a mix of its sources, and a lost reading
-//! counted as 100 °C); duties follow the config's curves a step a tick; and the three fans with
-//! tachs report speeds. The window's commands are simulated: an Identify counts down, a pause
+//! counted as 100 °C); duties follow the config's curves a step a tick; and fans with a
+//! speed signal report RPM. The window's commands are simulated: an Identify counts down, a pause
 //! hands the fans to the BIOS. Nothing here touches hardware or the real shared memory.
 
 use std::collections::VecDeque;
@@ -17,7 +17,7 @@ use fanctl_core::status::{
 };
 
 use crate::engine::Command;
-use crate::logic::{BuiltIn, duty_at};
+use crate::logic::{BuiltIn, duty_at, has_speed_signal};
 use crate::shm::StatusSource;
 
 /// What a lost reading counts as, as in the engine.
@@ -257,7 +257,7 @@ impl DemoStatus {
             if identify {
                 self.identify[index] = self.identify[index].saturating_sub(1);
             }
-            let tach = header.has_tach;
+            let tach = has_speed_signal(header, Some(channel));
             // Paused, the BIOS drives the header at some speed of its own.
             let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
             let (duty, manual, rpm) = if controlling {
@@ -320,6 +320,7 @@ impl StatusSource for DemoStatus {
 mod tests {
     use super::*;
     use fanctl_core::config::SOURCE_GPU_CORE;
+    use crate::logic::channel_of;
     use fanctl_core::status::read_consistent;
 
     fn advance(demo: &mut DemoStatus, ticks: u64) -> StatusBlock {
@@ -331,10 +332,11 @@ mod tests {
     }
 
     /// Every tick changes the block (the demo animates), the block stays valid for the reader,
-    /// controlled channels carry duties and the three tach'd fans report speeds.
+    /// controlled channels carry duties and fans with a speed signal report RPM.
     #[test]
     fn demo_blocks_change_each_tick_and_stay_valid() {
-        let mut demo = DemoStatus::new(Config::example());
+        let config = Config::example();
+        let mut demo = DemoStatus::new(config.clone());
         let first = demo.poll().unwrap();
         assert_eq!(first.state(), EngineState::Running);
         assert_eq!(first.pid, 4242);
@@ -344,23 +346,19 @@ mod tests {
         let second = demo.poll().unwrap();
         assert_eq!(second.tick, first.tick + 1);
         assert!(second.unix_ms >= first.unix_ms);
-        // Channels 0, 1, 2 are controlled fans with tachs; 5, 6 and 7 are BIOS.
-        for (i, c) in second.channels.iter().enumerate() {
-            let profiled = Config::example().channels.iter().any(|ch| ch.index as usize == i && ch.profile.is_some());
-            assert_eq!(c.controlled, u8::from(profiled));
-            if profiled {
-                assert!(!c.applied_duty.is_nan());
-                assert!(c.applied_duty >= 0.0 && c.applied_duty <= 100.0);
-                if i < 3 {
-                    assert!(c.rpm > 0);
-                } else {
-                    assert_eq!(c.rpm, 0);
-                }
+        for (i, status) in second.channels.iter().enumerate() {
+            let channel = channel_of(&config, i);
+            let driven = channel.is_some_and(|channel| channel.profile.is_some());
+            assert_eq!(status.controlled, u8::from(driven));
+            if driven {
+                assert!((0.0..=100.0).contains(&status.applied_duty));
+                assert_eq!(status.rpm > 0, channel.unwrap().tach, "channel {i}");
+            } else {
+                assert!(status.applied_duty.is_nan());
             }
         }
-        // A read through the core's sequence lock sees a consistent block.
-        let read = unsafe { read_consistent(&second) };
-        assert!(read.is_some());
+        // The sequence-lock reader still accepts the demo block.
+        assert!(unsafe { read_consistent(&second) }.is_some());
     }
 
     /// A sensor that averages over time counts a lost reading as 100 °C once its window has

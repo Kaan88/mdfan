@@ -685,7 +685,7 @@ mod tests {
         let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
         let mut config = Config::example();
         config.channels = vec![Channel {
-            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0,
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, tach: true,
         }];
         let now = Instant::now();
         let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);

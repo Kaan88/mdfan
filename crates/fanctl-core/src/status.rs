@@ -60,7 +60,7 @@ pub struct SensorValue {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelStatus {
-    /// Measured RPM (0 for the fans without a readable tach).
+    /// Measured RPM. A zero or unavailable reading is encoded as 0.
     pub rpm: u16,
     /// PWM output register, 0..=255.
     pub pwm_raw: u8,

@@ -12,8 +12,7 @@ pub enum HeaderRole {
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     pub name: &'static str,
-    /// Whether a tach reading was present on the reference board.
-    /// Live readings still take precedence, since fans can be changed.
+    /// Whether this header supports a tachometer signal from a connected fan.
     pub has_tach: bool,
     pub role: HeaderRole,
 }
@@ -61,27 +60,27 @@ pub static BOARDS: &[BoardDescription] = &[BoardDescription {
         },
         Header {
             name: "SYS_FAN2",
-            has_tach: false,
+            has_tach: true,
             role: HeaderRole::System,
         },
         Header {
             name: "SYS_FAN3",
-            has_tach: false,
+            has_tach: true,
             role: HeaderRole::System,
         },
         Header {
             name: "SYS_FAN4",
-            has_tach: false,
+            has_tach: true,
             role: HeaderRole::System,
         },
         Header {
             name: "SYS_FAN5",
-            has_tach: false,
+            has_tach: true,
             role: HeaderRole::System,
         },
         Header {
             name: "SYS_FAN6",
-            has_tach: false,
+            has_tach: true,
             role: HeaderRole::System,
         },
     ],
@@ -198,11 +197,11 @@ mod tests {
                 ("CPU_FAN", true),
                 ("PUMP_FAN", true),
                 ("SYS_FAN1", true),
-                ("SYS_FAN2", false),
-                ("SYS_FAN3", false),
-                ("SYS_FAN4", false),
-                ("SYS_FAN5", false),
-                ("SYS_FAN6", false),
+                ("SYS_FAN2", true),
+                ("SYS_FAN3", true),
+                ("SYS_FAN4", true),
+                ("SYS_FAN5", true),
+                ("SYS_FAN6", true),
             ]
         );
         assert_eq!(board.headers[0].role, HeaderRole::Cpu);

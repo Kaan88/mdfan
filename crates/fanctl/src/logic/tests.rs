@@ -644,7 +644,7 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     assert_eq!(cpu_fan.duty, Duty::Engine(26.0));
     assert_eq!(cpu_fan.speed, Speed::Rpm(948));
     assert!(cpu_fan.clickable);
-    // Front is driven but its tach reads nothing.
+    // The connected front fan is configured without a speed signal.
     assert_eq!(rows[3].speed, Speed::NoTach);
     assert!(rows[3].clickable);
     // Top has no profile any more: the BIOS's, and the engine reads the hardware, so the
@@ -652,7 +652,7 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     let spare = &rows[4];
     assert_eq!(spare.chip, "BIOS control");
     assert_eq!(spare.tone, RowTone::Outline);
-    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::NoTach, false));
+    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::None, false));
     assert_eq!(fan_summary(&rows), "4 of 8 on mdfan control");
     // A header the config does not list at all.
     config.channels.retain(|c| c.index != 7);
@@ -696,10 +696,10 @@ fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     let register = f32::from(block.channels[0].pwm_raw);
     assert_eq!(rows[0].duty, Duty::Bios(register * 100.0 / 255.0));
     assert_eq!(rows[0].speed, Speed::Rpm(948));
-    // A header the config gives no profile, its tach silent: BIOS 0 % and "no tach".
+    // A silent reading on a tach-capable BIOS header leaves its speed empty.
     assert_eq!(rows[5].chip, "BIOS control");
     assert_eq!(rows[5].duty, Duty::Bios(0.0));
-    assert_eq!(rows[5].speed, Speed::NoTach);
+    assert_eq!(rows[5].speed, Speed::None);
     assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
     // A stale block is an engine off: the cells go empty again.
     let mut stale = block;
@@ -847,26 +847,30 @@ fn the_identify_button_counts_down_then_waits_then_rests() {
 }
 
 #[test]
-fn the_driven_headers_without_a_tach_are_named_once_the_engine_has_run() {
+fn speed_signal_comes_from_the_header_and_fan_setting() {
     let config = Config::example();
-    let view = EngineView::Running;
     let mut block = example_block(NOW);
-    assert!(tachless(&config, Some(&block), &view).is_empty(), "the first ticks say nothing");
-    block.tick = 3;
-    let status = Some(&block);
-    assert_eq!(tachless(&config, status, &view), vec!["Front", "Top"]);
-    assert!(tachless(&config, status, &EngineView::Off).is_empty());
-    assert!(tachless(&config, None, &view).is_empty());
-    let note = fans_note(&tachless(&config, status, &view));
-    assert!(note.starts_with("Identify runs one header at full speed for 5 seconds"), "{note}");
-    assert!(
-        note.ends_with("Front and Top report no speed on this board; they still follow their profiles."),
-        "{note}"
-    );
-    assert!(fans_note(&[]).ends_with("The pump never runs below 50 %."));
-    assert!(
-        fans_note(&["Front".into()]).ends_with("Front reports no speed on this board; it still follows its profile.")
-    );
+    block.channels[3].rpm = 1200;
+    block.channels[4].rpm = 0;
+    let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(rows[3].speed, Speed::NoTach, "Front is configured without a speed signal");
+    assert_eq!(rows[4].speed, Speed::None, "zero alone does not mean the fan lacks a signal");
+    let header = Header { has_tach: false, ..TEST_BOARD.headers[0] };
+    assert_eq!(fan_speed(&header, Some(&config.channels[0]), Some(1200)), Speed::NoTach);
+    assert!(fans_note().contains("Check No tach if the connected fan has no speed signal."));
+}
+
+#[test]
+fn changing_only_tach_marks_the_fans_page_as_edited() {
+    let saved = Config::example();
+    let mut edit = saved.clone();
+    edit.channels[2].tach = false;
+    let changes = pending(&saved, &edit);
+    assert_eq!(changes.total(), 1);
+    assert_eq!(changes.footer(Page::Fans).as_deref(), Some("1 unsaved change to Rear"));
+    assert!(apply_enabled(&changes));
+    edit.channels[2].tach = true;
+    assert!(pending(&saved, &edit).is_empty());
 }
 
 // ---- the footer and the rail's badges ---------------------------------------------------------
@@ -1524,6 +1528,7 @@ fn every_header_gets_an_entry_to_edit() {
         name: "Rear".into(),
         profile: None,
         min_duty: 0,
+        tach: true,
     }], Some(TEST_BOARD));
     assert_eq!(spare.len(), TEST_BOARD.headers.len());
     assert_eq!(spare[5].name, "Rear");
@@ -1633,9 +1638,10 @@ fn the_fans_page_columns_leave_room_for_the_identify_button() {
         let cols = fans_cols(left, width);
         assert!(cols.rpm_r < left + width);
         let button = identify_rect(&cols, 300.0, 109.0).unwrap();
-        assert!(button.x > cols.min_x + cols.min_w + 26.0, "{button:?}");
+        assert!(button.x > cols.min_x + cols.min_w + 16.0, "{button:?}");
         let reading = reading_rect(&cols, Rect::new(0.0, 286.0, 10.0, 28.0));
-        assert!(button.right() <= reading.x, "{button:?} {reading:?}");
+        assert!(button.right() < cols.tach_x);
+        assert!(cols.tach_x + cols.tach_w <= reading.x, "{cols:?} {reading:?}");
         assert_eq!(reading.right(), cols.rpm_r);
         assert!(!overlaps(button, reading));
     }
@@ -1645,13 +1651,13 @@ fn the_fans_page_columns_leave_room_for_the_identify_button() {
 }
 
 #[test]
-fn the_page_grid_matches_the_mockups() {
+fn the_fans_page_grid_has_a_tach_column_at_both_sizes() {
     let cols = fans_cols(224.0, 852.0);
-    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 154.0, 414.0, 158.0, 586.0));
+    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 146.0, 404.0, 146.0, 562.0));
     assert_eq!(cols.rpm_r, 1046.0);
     assert!(!cols.compact);
     let cols = fans_cols(224.0, 612.0);
-    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 116.0, 376.0, 120.0, 510.0));
+    assert_eq!((cols.name_x, cols.name_w, cols.prof_x, cols.prof_w, cols.min_x), (246.0, 105.0, 359.0, 108.0, 475.0));
     assert_eq!(cols.rpm_r, 806.0);
     assert!(cols.compact);
 }

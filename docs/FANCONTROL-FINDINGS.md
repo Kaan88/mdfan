@@ -37,14 +37,14 @@ Reported upstream as [FanControl.Releases#4310](https://github.com/Rem0o/FanCont
 
 mdfan has no start/stop kick logic at all, so it cannot hit this.
 
-## Finding 2: the same fan reports RPM on one header and 0 on others (the board, not Fan Control)
+## Finding 2. RPM readings vary with the connected fan
 
-On the MSI MPG Z790 CARBON WIFI, the budget fans report RPM on **SYS_FAN1** but always read **0 RPM** on SYS_FAN2,
-SYS_FAN4 and SYS_FAN5. Swapping fans shows it is not wiring: any of them reports on SYS_FAN1. Fans of other brands
-report on every header. HWiNFO shows the same, so this is the board's tach input, not a Fan Control bug. The fans
-still obey PWM on those headers.
+The reference capture showed 0 RPM on several MSI MPG Z790 Carbon WiFi headers, even though
+the connected fans followed their PWM duties. HWiNFO showed the same readings, and other fans
+reported speeds on every header.
 
-How mdfan handles it: the four case fans share one profile, and the UI shows "no tach" rather than a stopped fan.
+Use **No tach** on the Fans page for a fan without a speed signal. A zero reading on a header
+and fan configured for speed reporting is shown as unavailable.
 
 ## Finding 3: starting Fan Control takes headers into manual mode
 

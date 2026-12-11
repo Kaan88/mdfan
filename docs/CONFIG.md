@@ -39,7 +39,7 @@ A single point is valid. The runtime normalizes the curve to nondecreasing duty 
 | Key in `[profile.function]` | Default | Meaning and allowed range |
 |---|---|---|
 | `step_size_min` | 2 | Skip smaller upward duty differences, 1–100 percentage points |
-| `step_size_max` | 100 | Maximum rise per tick, 0–100. Zero sets the maximum equal to the minimum |
+| `step_size_max` | 100 | Maximum rise per tick, 0–100. A positive maximum must cover its directional minimum. Zero sets the maximum equal to the minimum |
 | `step_size_min_decreasing` | 0 | Downward minimum, 0–100. Zero reuses both upward sizes |
 | `step_size_max_decreasing` | 0 | Downward maximum per tick, 0–100. With a separate downward minimum, zero sets the maximum equal to that minimum |
 | `threshold_hopping` | true | Allows the inactivity latch to cross the temperature band and minimum duty difference |
@@ -69,13 +69,13 @@ ignore_hysteresis_at_limits = true
 | `response_delay_decreasing` | Inherits `response_delay` | Downward delay in seconds, integer 0–255 |
 | `ignore_hysteresis_at_limits` | false | Bypass the temperature band after a sustained rise to the configured top end or fall to the bottom end |
 
-**Supply all three of `deviance`, `response_delay` and `only_downward` for Standard.** The parser currently accepts omissions, but the processor skips every tick if any is missing. A previously driven fan can remain at its last duty. With Identity, omit the Standard fields. Top-level, profile, function and channel tables reject unknown keys. The sensor and function-kind variant fields lack that strict unknown-key check.
+**Supply all three of `deviance`, `response_delay` and `only_downward` for Standard.** Validation names the profile and each missing setting. A rejected reload preserves the running configuration. With Identity, omit the Standard fields. Top-level, profile, function and channel tables reject unknown keys. The sensor and function-kind variant fields lack that strict unknown-key check.
 
 ## Channels
 
 | Key in `[[channel]]` | Default or requirement | Meaning |
 |---|---|---|
-| `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). The current validator accepts unused indices within 0–15 and the engine skips them |
+| `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). Board-aware validation rejects indices beyond the physical headers |
 | `name` | Required | Display name |
 | `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
 | `min_duty` | 0 | Minimum commanded duty in percent, integer 0–100. A pump with an assigned profile requires at least 50 |

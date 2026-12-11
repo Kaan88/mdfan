@@ -212,15 +212,6 @@ pub(crate) fn standard_pre_process(
     data: &mut ChainData,
     source_value: Option<f64>,
 ) {
-    // CoolerControl's `data_is_sane` logs an error and applies nothing when a Standard function
-    // lacks a field; the config UI fills all three, so this stays a silent skip here.
-    if response_delay(&data.profile.config.function).is_none()
-        || deviance(&data.profile.config.function).is_none()
-        || only_downward(&data.profile.config.function).is_none()
-    {
-        return;
-    }
-
     fill_temp_stack(state, source_value);
 
     if state.temp_hist_stack.len() > state.ideal_stack_size {
@@ -504,10 +495,10 @@ fn apply_step_size_thresholds(state: &ThresholdState, data: &ChainData) -> Optio
         if data.profile.config.function.threshold_hopping || extreme_bypass_active {
             if duty_has_decreased {
                 if abs_diff_to_last_duty < step_decrease_min {
-                    return data.duty;
+                    return Some(last_duty - abs_diff_to_last_duty.min(step_decrease_max));
                 }
             } else if abs_diff_to_last_duty < step_increase_min {
-                return data.duty;
+                return Some(last_duty + abs_diff_to_last_duty.min(step_increase_max));
             }
         } else {
             // if hopping is disabled, we apply the last duty and NOT bypass the min step size thresholds.

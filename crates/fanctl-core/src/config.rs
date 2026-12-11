@@ -335,7 +335,24 @@ impl Config {
                     profile.name
                 ));
             }
-            if let FunctionKind::Standard { deviance, deviance_decreasing, .. } = f.kind {
+            for (direction, min, max) in [
+                ("up", f.step_size_min, f.step_size_max),
+                ("down", f.step_size_min_decreasing, f.step_size_max_decreasing),
+            ] {
+                if max != 0 && min > max {
+                    errors.push(format!("profile \"{}\": {direction} minimum step {min} exceeds maximum {max}", profile.name));
+                }
+            }
+            if let FunctionKind::Standard { deviance, response_delay, only_downward, deviance_decreasing, .. } = f.kind {
+                for (field, present) in [
+                    ("deviance", deviance.is_some()),
+                    ("response_delay", response_delay.is_some()),
+                    ("only_downward", only_downward.is_some()),
+                ] {
+                    if !present {
+                        errors.push(format!("profile \"{}\": Standard requires {field}", profile.name));
+                    }
+                }
                 for (field, value) in [("deviance", deviance), ("deviance_decreasing", deviance_decreasing)] {
                     if let Some(d) = value
                         && !(0.0..=20.0).contains(&d)
@@ -353,6 +370,9 @@ impl Config {
             if index >= CHANNEL_COUNT {
                 errors.push(format!("channel \"{}\": index {} is outside 0..={}", channel.name, channel.index, CHANNEL_COUNT - 1));
                 continue;
+            }
+            if board.is_some_and(|b| index >= b.headers.len()) {
+                errors.push(format!("channel \"{}\": this board has no header at index {index}", channel.name));
             }
             if std::mem::replace(&mut seen[index], true) {
                 errors.push(format!("channel index {} is listed twice", channel.index));
@@ -493,6 +513,32 @@ fn check_name(errors: &mut Vec<String>, what: &str, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_each_missing_standard_setting_with_its_profile_name() {
+        let valid = Config::generic().to_toml();
+        for field in ["deviance", "response_delay", "only_downward"] {
+            let line = valid.lines().find(|line| line.starts_with(&format!("{field} = "))).unwrap();
+            let invalid = valid.replacen(line, "", 1);
+            let error = Config::from_toml(&invalid).unwrap_err();
+            assert!(error.contains("CPU") && error.contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_unavailable_physical_headers_and_inverted_step_limits() {
+        let mut c = Config::generic();
+        c.channels[0].index = MSI_MPG_Z790_CARBON_WIFI.headers.len() as u8;
+        c.validate().unwrap();
+        assert!(c.validate_for_board(Some(MSI_MPG_Z790_CARBON_WIFI)).unwrap_err().join(" ").contains("no header"));
+        let f = &mut c.profiles[0].function;
+        f.step_size_min = 10;
+        f.step_size_max = 2;
+        f.step_size_min_decreasing = 5;
+        f.step_size_max_decreasing = 1;
+        let errors = c.validate().unwrap_err().join(" ");
+        assert!(errors.contains("up minimum") && errors.contains("down minimum"));
+    }
 
     #[test]
     fn example_is_valid_and_round_trips_through_toml() {

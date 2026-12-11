@@ -1332,6 +1332,24 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_standard_reload_keeps_the_taken_fan_responsive() {
+        let mut run = Run::new(warm());
+        let initial = run.tick().channels[0].applied_duty;
+        let mut broken = Config::example();
+        let fanctl_core::config::FunctionKind::Standard { response_delay, .. } = &mut broken.profiles[0].function.kind else {
+            panic!("expected Standard");
+        };
+        *response_delay = None;
+        let load = Config::from_toml_for_board(&broken.to_toml(), Some(TEST_BOARD)).map(|cfg| (cfg, 99));
+        run.daemon.apply_config(load);
+        assert!(run.tick().message().contains("response_delay"));
+        run.board().cpu = Some(95.0);
+        run.ticks(60);
+        assert!(run.daemon.is_taken(0));
+        assert!(run.tick().channels[0].applied_duty > initial);
+    }
+
+    #[test]
     fn a_refused_config_keeps_control_and_says_why() {
         let mut run = Run::new(warm());
         run.tick();

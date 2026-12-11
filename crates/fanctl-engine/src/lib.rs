@@ -178,6 +178,10 @@ impl ChannelState {
     }
 }
 
+/// How long a source that went missing must deliver fresh samples without a gap before its
+/// profiles leave full duty.
+pub const RECOVERY_SECONDS: f64 = 3.0;
+
 /// The engine: built from a [`Config`], ticked once per poll interval, reconfigured in place
 /// when the config file changes.
 pub struct Engine {
@@ -188,6 +192,12 @@ pub struct Engine {
     values: Vec<Option<f64>>,
     /// Last finite reading and monotonic sample time for each physical source.
     last_good: [Option<(f64, f64)>; 2],
+    /// A source whose grace expired stays missing (its profiles at full duty) until it has
+    /// delivered fresh samples without a gap for [`RECOVERY_SECONDS`]: an intermittent source
+    /// cannot pull the fans down with one good sample.
+    failsafe: [bool; 2],
+    /// Start of the current run of fresh samples while in failsafe.
+    recovering_since: [Option<f64>; 2],
     /// Scratch source list reused by each mix sensor in turn.
     mix_scratch: Vec<f64>,
     sensors: Vec<SensorState>,
@@ -252,6 +262,8 @@ impl Engine {
             poll_rate,
             values: vec![None; 2 + sensors.len()],
             last_good: [None; 2],
+            failsafe: [false; 2],
+            recovering_since: [None; 2],
             mix_scratch: Vec::new(),
             sensors,
             profiles,
@@ -270,6 +282,8 @@ impl Engine {
     pub fn reconfigure(&mut self, config: &Config) {
         let mut next = Engine::with_headers(config, self.headers);
         next.last_good = self.last_good;
+        next.failsafe = self.failsafe;
+        next.recovering_since = self.recovering_since;
         let mut unchanged = std::collections::HashSet::from([
             fanctl_core::config::SOURCE_CPU_PACKAGE.to_owned(),
             fanctl_core::config::SOURCE_GPU_CORE.to_owned(),
@@ -310,12 +324,28 @@ impl Engine {
         // A non-finite reading counts as missing, so it fails safe to 100 °C instead of
         // poisoning averages (CoolerControl's `reported_value` does the same for its sensors).
         for (slot, reading) in [inputs.cpu_package, inputs.gpu_core].into_iter().enumerate() {
-            if let Some(value) = reading.filter(|v| v.is_finite()) {
+            let fresh = reading.filter(|v| v.is_finite());
+            if let Some(value) = fresh {
                 self.last_good[slot] = Some((now_secs, f64::from(value)));
             }
-            self.values[slot] = self.last_good[slot]
+            let graced = self.last_good[slot]
                 .filter(|(at, _)| now_secs - at <= 3.0)
                 .map(|(_, value)| value);
+            if graced.is_none() {
+                self.failsafe[slot] = true;
+            }
+            if self.failsafe[slot] {
+                if fresh.is_some() {
+                    let since = *self.recovering_since[slot].get_or_insert(now_secs);
+                    if now_secs - since >= RECOVERY_SECONDS {
+                        self.failsafe[slot] = false;
+                        self.recovering_since[slot] = None;
+                    }
+                } else {
+                    self.recovering_since[slot] = None;
+                }
+            }
+            self.values[slot] = if self.failsafe[slot] { None } else { graced };
         }
         for index in 0..self.sensors.len() {
             // Disjoint-field borrows spelled explicitly: the sensor mutates its own window
@@ -1242,6 +1272,35 @@ mod tests {
             }
             assert_eq!(Some(previous), duty);
         }
+    }
+
+    #[test]
+    fn an_intermittent_source_keeps_full_duty_until_it_reports_steadily() {
+        let mut cfg = Config::example();
+        cfg.profiles[0].sensor = SOURCE_CPU_PACKAGE.into();
+        cfg.profiles[0].function.kind = FunctionKind::Identity;
+        cfg.profiles[0].function.threshold_hopping = false;
+        cfg.profiles[0].function.step_size_min_decreasing = 0;
+        cfg.profiles[0].function.step_size_max_decreasing = 0;
+        let mut engine = Engine::new(&cfg);
+        let cool = Inputs { cpu_package: Some(30.0), gpu_core: Some(40.0) };
+        let lost = Inputs { cpu_package: None, ..cool };
+        let normal = engine.tick(0.0, &cool).channels[0].applied_duty.unwrap();
+        assert!(normal < 100);
+        for t in 1..=4 { engine.tick(f64::from(t), &lost); }
+        assert_eq!(engine.tick(5.0, &lost).channels[0].applied_duty, Some(100));
+        // One cool sample every five seconds: never steady, so never below full duty.
+        for t in 6..=59 {
+            let inputs = if t % 5 == 0 { &cool } else { &lost };
+            assert_eq!(engine.tick(f64::from(t), inputs).channels[0].applied_duty, Some(100), "t={t}");
+        }
+        // Steady again: full duty until three seconds of fresh samples, then the normal response.
+        for t in 60..=62 {
+            assert_eq!(engine.tick(f64::from(t), &cool).channels[0].applied_duty, Some(100), "t={t}");
+        }
+        assert!(engine.tick(63.0, &cool).channels[0].applied_duty.unwrap() < 100);
+        for t in 64..=200 { engine.tick(f64::from(t), &cool); }
+        assert_eq!(engine.tick(201.0, &cool).channels[0].applied_duty, Some(normal));
     }
 
     #[test]

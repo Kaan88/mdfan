@@ -31,4 +31,4 @@ cargo test --release -p fanctld perf_ -- --ignored --nocapture --test-threads=1
 
 For the optional read-only NVIDIA measurement, set `$env:MDFAN_NVML_GAP_MS = '1000'` and run `cargo test --release -p fanctld nvml_read_benchmark -- --ignored --nocapture`. For owner verification, compare engine process CPU over the same duration, config, UI/tray state and workload as the installed baseline. Check hand-back under ordinary bus load and record the configured poll interval, Windows build and number of controlled headers.
 
-Identify uses the half-second management timer to update the selected header and tach. Temperature samples, averages and step limits continue at the configured hardware poll interval, including across a same-interval reload.
+Identify uses the half-second management timer to update the selected header and tach. Temperature samples, averages and step limits continue at the configured hardware poll interval, including across a same-interval reload. A reload with a different interval keeps the absolute deadline of the next tick, so repeated edits cannot defer sampling or the three-second missing-sensor rule.

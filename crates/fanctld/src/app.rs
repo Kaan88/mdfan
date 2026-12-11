@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::BoardIdentity;
 use fanctl_core::configurations::Name;
@@ -47,6 +47,7 @@ thread_local! {
     static FAILED: RefCell<Option<StatusBlock>> = const { RefCell::new(None) };
     static TIP: RefCell<String> = const { RefCell::new(String::new()) };
     static TIMER_MS: Cell<u32> = const { Cell::new(0) };
+    static SCHEDULE: RefCell<TickSchedule> = const { RefCell::new(TickSchedule { last: None, due: None }) };
     static IN_TICK: Cell<bool> = const { Cell::new(false) };
     static QUIT_REASON: Cell<&'static str> = const { Cell::new("exit from the tray") };
 }
@@ -301,11 +302,53 @@ fn on_config_tick(hwnd: HWND) {
                 log::write(&format!("configuration refused: {error}"));
             }
         });
-        {
-            let ms = DAEMON.with_borrow(|d| d.as_ref().map(|d| d.poll_interval().as_millis() as u32));
-            if let Some(ms) = ms { arm_tick_timer(hwnd, ms); }
+        let interval = DAEMON.with_borrow(|d| d.as_ref().map(Daemon::poll_interval));
+        if let Some(interval) = interval {
+            // Keep the absolute deadline: an edit can bring the next tick forward, never later.
+            let delay = SCHEDULE.with_borrow_mut(|schedule| schedule.reconfigured(Instant::now(), interval));
+            TIMER_MS.set(0);
+            if !arm_tick_timer(hwnd, timer_ms(delay)) {
+                return;
+            }
         }
     }
+    // The control tick's watchdog: a due tick runs here even if its WM_TIMER is late.
+    if SCHEDULE.with_borrow(|schedule| schedule.is_due(Instant::now())) {
+        TIMER_MS.set(0);
+        on_tick(hwnd);
+    }
+}
+
+/// When the next control tick is due. A configuration reload with a new poll interval re-arms
+/// the timer for the earlier of the pending deadline and the last tick plus the new interval,
+/// so a stream of edits can never postpone sampling, writes or the missing-sensor failsafe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TickSchedule {
+    last: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl TickSchedule {
+    fn ticked(&mut self, now: Instant, interval: Duration) {
+        self.last = Some(now);
+        self.due = Some(now + interval);
+    }
+
+    /// The delay to arm the timer with after a reload.
+    fn reconfigured(&mut self, now: Instant, interval: Duration) -> Duration {
+        let candidate = self.last.map_or(now + interval, |last| last + interval);
+        let due = self.due.map_or(candidate, |due| due.min(candidate));
+        self.due = Some(due);
+        due.saturating_duration_since(now)
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+}
+
+fn timer_ms(delay: Duration) -> u32 {
+    delay.as_millis().clamp(10, u128::from(u32::MAX)) as u32
 }
 
 /// One tick: the daemon under its borrow, then (borrow released) the status block, the timer's
@@ -328,7 +371,7 @@ fn on_tick(hwnd: HWND) {
         alerts = Some(daemon.take_stall_alerts());
         text = Some(daemon.tray_text());
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
-        interval_ms = daemon.poll_interval().as_millis().clamp(10, u128::from(u32::MAX)) as u32;
+        interval_ms = timer_ms(daemon.poll_interval());
     });
     if published.is_none() {
         // No daemon: the hardware failed at start. Keep publishing why, so the window does not
@@ -345,6 +388,7 @@ fn on_tick(hwnd: HWND) {
     if let Some(block) = published {
         publish(&block);
     }
+    SCHEDULE.with_borrow_mut(|schedule| schedule.ticked(now, Duration::from_millis(u64::from(interval_ms))));
     if !arm_tick_timer(hwnd, interval_ms) {
         IN_TICK.set(false);
         return;
@@ -513,6 +557,53 @@ fn start(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `seconds` of a 4 s poll with a reload alternating 5 s and 4 s every `edit` ms and
+    /// returns the tick times, firing the timer at the delay it was last armed with.
+    fn ticks_under_edits(seconds: u64, edit: u64) -> Vec<u64> {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut schedule = TickSchedule { last: None, due: None };
+        schedule.ticked(at(0), Duration::from_secs(4));
+        let mut fires = 4000;
+        let mut ticks = Vec::new();
+        let mut next_edit = edit / 2;
+        let mut flip = false;
+        for ms in 0..seconds * 1000 {
+            if ms == next_edit {
+                let interval = Duration::from_secs(if flip { 4 } else { 5 });
+                flip = !flip;
+                fires = ms + schedule.reconfigured(at(ms), interval).as_millis() as u64;
+                next_edit += edit;
+            }
+            if ms == fires || schedule.is_due(at(ms)) {
+                ticks.push(ms);
+                schedule.ticked(at(ms), Duration::from_secs(4));
+                fires = ms + 4000;
+            }
+        }
+        ticks
+    }
+
+    #[test]
+    fn repeated_interval_edits_never_postpone_a_due_control_tick() {
+        let ticks = ticks_under_edits(30, 1000);
+        assert!(ticks.len() >= 7, "{ticks:?}");
+        assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] <= 4000), "{ticks:?}");
+        assert_eq!(ticks[0], 4000);
+    }
+
+    #[test]
+    fn a_faster_interval_brings_the_next_tick_forward_and_a_slower_one_keeps_it() {
+        let t0 = Instant::now();
+        let mut schedule = TickSchedule { last: None, due: None };
+        schedule.ticked(t0, Duration::from_secs(5));
+        let now = t0 + Duration::from_secs(2);
+        assert_eq!(schedule.reconfigured(now, Duration::from_secs(10)), Duration::from_secs(3));
+        assert_eq!(schedule.reconfigured(now, Duration::from_secs(1)), Duration::ZERO);
+        assert!(schedule.is_due(now));
+        assert_eq!(timer_ms(Duration::ZERO), 10);
+    }
     #[test]
     fn a_failed_timer_arm_preserves_the_last_verified_interval_and_retries() {
         for initial in [0, 5000] {

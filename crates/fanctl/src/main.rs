@@ -104,6 +104,15 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--install-update") {
+        let result = std::env::args().nth(2).ok_or_else(|| "Missing update version".to_owned())
+            .and_then(|version| update::install_selected(&version));
+        if let Err(error) = result {
+            tell(&format!("Update stopped: {error}"), true);
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--relaunch-unelevated")) {
         if let Err(err) = relaunch::window() {
             eprintln!("mdfan: could not reopen the window through Explorer. {err}");

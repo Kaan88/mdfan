@@ -349,7 +349,8 @@ impl FanApp {
 
     pub(super) fn settings_enabled(&self, t: T) -> bool {
         match t {
-            T::CheckUpdates | T::InstallUpdate => self.settings.can_update() && !self.settings.busy,
+            T::InstallUpdate => self.pending.is_empty() && self.wizard.is_none() && self.settings.can_update() && !self.settings.busy,
+            T::CheckUpdates => self.settings.can_update() && !self.settings.busy,
             T::AutoUpdates => self.settings.can_update(),
             _ => true,
         }
@@ -402,10 +403,11 @@ impl FanApp {
                 self.begin_update_work(cx, "Checking for updates…", update::check);
             }
             T::InstallUpdate => {
-                if let Some(offer) = self.settings.offer.clone() {
-                    self.begin_update_work(cx, "Downloading and verifying setup…", move || {
-                        update::install(&offer)
-                    });
+                self.commit_numbers(|_| true);
+                if self.pending.is_empty() && self.wizard.is_none()
+                    && let Some(offer) = self.settings.offer.clone() {
+                    // Complete the UAC handoff on this event before accepting any more edits.
+                    self.update_finished(cx, update::install(&offer));
                 }
             }
             T::Repository => {

@@ -40,7 +40,9 @@ mdfan-engine --help     this text
 
 install, stop and uninstall accept --quiet, e.g. mdfan-engine install --quiet: no message box,
 the result goes to the log (%LOCALAPPDATA%\\mdfan\\engine.log) and the exit code is 0 on
-success and 1 on failure. This is for the installer and scripts.
+success and 1 on failure. This is for the installer and scripts. Without administrator rights
+install, stop and uninstall ask for them, wait for the elevated copy and return its exit code;
+declining the prompt is a failure.
 
 Keep mdfan-engine.exe and mdfan.exe together in one folder. PawnIO must be installed.";
 
@@ -53,6 +55,23 @@ enum Command {
     Stop { quiet: bool },
     Uninstall { quiet: bool },
     Help,
+}
+
+impl Command {
+    fn quiet(self) -> bool {
+        matches!(self, Command::Install { quiet: true } | Command::Stop { quiet: true } | Command::Uninstall { quiet: true })
+    }
+}
+
+/// The exit code of an unelevated invocation: maintenance reports its elevated copy's result,
+/// and a declined or failed elevation is a failure. Starting the engine itself is not waited for.
+fn relaunch_exit(command: Command, outcome: &win::Relaunch) -> u8 {
+    match outcome {
+        win::Relaunch::Finished(code) => u8::try_from(*code).unwrap_or(1),
+        win::Relaunch::Started => 0,
+        win::Relaunch::Declined if command == Command::Run => 0,
+        win::Relaunch::Declined | win::Relaunch::Failed(_) => 1,
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -141,13 +160,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !win::is_elevated() {
-        return match win::relaunch_elevated(&args) {
-            win::Relaunch::Started | win::Relaunch::Declined => ExitCode::SUCCESS,
-            win::Relaunch::Failed(error) => {
-                win::message_box(&format!("mdfan-engine needs administrator rights and could not get them:\n\n{error}"), true);
-                ExitCode::FAILURE
-            }
-        };
+        // Maintenance waits for its elevated copy, so scripts see the real result.
+        let wait = command != Command::Run;
+        let outcome = win::relaunch_elevated(&args, wait);
+        if let win::Relaunch::Failed(error) = &outcome
+            && !command.quiet()
+        {
+            win::message_box(&format!("mdfan-engine needs administrator rights and could not get them:\n\n{error}"), true);
+        }
+        if outcome == win::Relaunch::Declined && wait && !command.quiet() {
+            win::message_box("The administrator prompt was declined, so nothing was changed.", true);
+        }
+        return ExitCode::from(relaunch_exit(command, &outcome));
     }
     match command {
         Command::Run => match std::panic::catch_unwind(app::run) {
@@ -200,6 +224,21 @@ mod tests {
         assert_eq!(parse_args(&args(&["/?"])), Ok(Command::Help));
         assert!(parse_args(&args(&["start"])).is_err());
         assert!(parse_args(&args(&["install", "now"])).is_err());
+    }
+
+    #[test]
+    fn unelevated_maintenance_returns_the_elevated_result_and_fails_when_declined() {
+        use win::Relaunch;
+        let stop = Command::Stop { quiet: true };
+        assert_eq!(relaunch_exit(stop, &Relaunch::Declined), 1);
+        assert_eq!(relaunch_exit(stop, &Relaunch::Finished(0)), 0);
+        assert_eq!(relaunch_exit(stop, &Relaunch::Finished(1)), 1);
+        assert_eq!(relaunch_exit(stop, &Relaunch::Finished(0xC000_0005)), 1);
+        assert_eq!(relaunch_exit(Command::Uninstall { quiet: false }, &Relaunch::Failed("x".into())), 1);
+        assert_eq!(relaunch_exit(Command::Install { quiet: false }, &Relaunch::Declined), 1);
+        // The engine itself keeps running elevated; its launcher is not waited for.
+        assert_eq!(relaunch_exit(Command::Run, &Relaunch::Started), 0);
+        assert_eq!(relaunch_exit(Command::Run, &Relaunch::Declined), 0);
     }
 
     #[test]

@@ -14,7 +14,6 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
     GetClassNameW, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, KillTimer, MB_ICONERROR,
@@ -55,8 +54,11 @@ pub fn is_elevated() -> bool {
 }
 
 /// How a relaunch through UAC ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relaunch {
     Started,
+    /// The elevated child was waited for and exited with this code.
+    Finished(u32),
     /// The user said no at the UAC prompt.
     Declined,
     Failed(String),
@@ -71,8 +73,11 @@ pub fn quote_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Starts this program again, elevated, with the same arguments (the UAC prompt).
-pub fn relaunch_elevated(args: &[String]) -> Relaunch {
+/// Starts this program again, elevated, with the same arguments (the UAC prompt). With `wait`
+/// the elevated child is waited for and its exit code returned.
+pub fn relaunch_elevated(args: &[String], wait: bool) -> Relaunch {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => return Relaunch::Failed(error.to_string()),
@@ -80,20 +85,40 @@ pub fn relaunch_elevated(args: &[String]) -> Relaunch {
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let params = wide(&quote_args(args));
-    // SAFETY: every string is NUL-terminated and outlives the call.
-    let result = unsafe {
-        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL)
-    } as isize;
-    if result > 32 {
+    // SAFETY: every string is NUL-terminated and outlives the call; the struct is zeroed first.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = if wait { SEE_MASK_NOCLOSEPROCESS } else { 0 };
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: a valid, initialised SHELLEXECUTEINFOW.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        // SAFETY: plain read of the thread's last error.
+        let error = unsafe { GetLastError() };
+        return if error == ERROR_CANCELLED {
+            Relaunch::Declined
+        } else {
+            Relaunch::Failed(std::io::Error::from_raw_os_error(error as i32).to_string())
+        };
+    }
+    if !wait {
         return Relaunch::Started;
     }
-    // SAFETY: plain read of the thread's last error.
-    let error = unsafe { GetLastError() };
-    if error == ERROR_CANCELLED || result == 5 {
-        Relaunch::Declined
-    } else {
-        Relaunch::Failed(std::io::Error::from_raw_os_error(error as i32).to_string())
+    if info.hProcess.is_null() {
+        return Relaunch::Failed("the elevated process could not be waited for".into());
     }
+    let mut code = 1u32;
+    // SAFETY: hProcess is a process handle owned here and closed below.
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        if GetExitCodeProcess(info.hProcess, &mut code) == 0 {
+            code = 1;
+        }
+        CloseHandle(info.hProcess);
+    }
+    Relaunch::Finished(code)
 }
 
 pub fn message_box(text: &str, error: bool) {

@@ -78,3 +78,5 @@ Automatic update checks default to on. A live window checks at startup at most o
 The `managed\mdfan` marker in Hub’s per-user data directory makes the window display **Updates are managed by Hub** and leave checking and installation to Hub. Demo mode disables updates. [Release assets and Hub manifest](RELEASING.md)
 
 Fan Control imports round each minimum up and give a follower the highest minimum in its chain. Offset or proportional Follow assignments stay on BIOS control and appear in the import notes.
+
+History uses matching line patterns in the plot and legend. High contrast uses the theme text color for every trace.

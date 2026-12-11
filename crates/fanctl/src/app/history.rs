@@ -103,7 +103,7 @@ impl Chart {
         self.hover = None;
     }
 
-    fn render_plot(&mut self, p: &mut Painter, rect: Rect, pal: Palette) -> Option<&Plot> {
+    fn render_plot(&mut self, p: &mut Painter, rect: Rect, pal: Palette, high_contrast: bool) -> Option<&Plot> {
         let (x, y, right, bottom) = p.dev_rect(rect);
         if x >= right || y >= bottom || self.data.is_empty() || self.series_count() == 0 {
             return None;
@@ -114,10 +114,11 @@ impl Chart {
             .take()
             .filter(|plot| plot.bitmap.width == w && plot.bitmap.height == h)
             .unwrap_or_else(|| Plot::new(w, h, p.scale, pal));
-        if plot.dirty || plot.palette != pal || plot.scale != p.scale {
+        if plot.dirty || plot.palette != pal || plot.scale != p.scale || plot.high_contrast != high_contrast {
+            plot.high_contrast = high_contrast;
             plot.palette = pal;
             plot.scale = p.scale;
-            plot.update(self, p);
+            plot.update(self, p, high_contrast);
             plot.dirty = false;
         }
         p.blit(&plot.bitmap, 0, h as i32, x, y);
@@ -244,7 +245,7 @@ fn draw_plot(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     let hover = chart.hover;
     let seconds = chart.minutes * 60;
     let rpm = chart.rpm;
-    let Some(plot) = chart.render_plot(p, rect, pal) else {
+    let Some(plot) = chart.render_plot(p, rect, pal, app.high_contrast) else {
         return;
     };
     for (scale, fan) in [(plot.temp, false), (plot.fan, true)] {
@@ -342,7 +343,7 @@ fn draw_plot(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
         .enumerate()
     {
         let x = left + column as f32 * slot;
-        let (ink, dash) = series_style(&pal, index);
+        let (ink, dash) = series_style(&pal, index, app.high_contrast);
         draw_line(
             p,
             &Path::new().move_to(x, y).line_to(x + 14.0, y),
@@ -389,6 +390,7 @@ struct Plot {
     bitmap: Bitmap,
     scale: f32,
     palette: Palette,
+    high_contrast: bool,
     dirty: bool,
     temp: Option<Axis>,
     fan: Option<Axis>,
@@ -413,6 +415,7 @@ impl Plot {
             bitmap: Bitmap::new(width, height),
             scale,
             palette,
+            high_contrast: false,
             dirty: true,
             temp: None,
             fan: None,
@@ -420,7 +423,7 @@ impl Plot {
         }
     }
 
-    fn update(&mut self, chart: &Chart, p: &mut Painter) {
+    fn update(&mut self, chart: &Chart, p: &mut Painter, high_contrast: bool) {
         let seconds = chart.minutes * 60;
         let available = chart.data.len().min(seconds);
         let mut temp = (f32::INFINITY, f32::NEG_INFINITY);
@@ -494,7 +497,7 @@ impl Plot {
                     )
                 },
             );
-            let (ink, dash) = series_style(&colors, index);
+            let (ink, dash) = series_style(&colors, index, high_contrast);
             draw_line(&mut layer, &path, ink, dash);
         }
     }
@@ -571,7 +574,7 @@ fn draw_line(p: &mut Painter, path: &Path, ink: Rgb, dash: usize) {
     }
 }
 
-fn series_style(pal: &Palette, index: usize) -> (Rgb, usize) {
+fn series_style(pal: &Palette, index: usize, high_contrast: bool) -> (Rgb, usize) {
     let colors = if pal.dark {
         [
             pal.accent,
@@ -609,5 +612,13 @@ fn series_style(pal: &Palette, index: usize) -> (Rgb, usize) {
         2 => SENSORS,
         _ => index,
     };
-    (colors[id % colors.len()], id / colors.len())
+    (if high_contrast { pal.text } else { colors[id % colors.len()] }, id % 4)
+}
+
+#[test]
+fn default_history_traces_are_distinct_in_high_contrast() {
+    let pal = ui::palette(true, true);
+    let styles = [0, 1, SENSORS].map(|i| series_style(&pal, i, true));
+    assert!(styles.iter().all(|(color, _)| *color == pal.text));
+    assert_eq!(styles.map(|(_, dash)| dash), [0, 1, 2]);
 }

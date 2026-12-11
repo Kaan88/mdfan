@@ -450,10 +450,14 @@ pub fn run() -> ExitCode {
         Ok(lease) => lease,
         Err(error) => { log::write(&error.to_string()); return ExitCode::FAILURE; }
     };
-    if let Err(error) = win::create_stop_event() {
-        log::write(&error.to_string());
-        return ExitCode::FAILURE;
-    }
+    // Declared after the lease, so it closes before the lease on every return below.
+    let _stop_event = match win::create_stop_event() {
+        Ok(event) => event,
+        Err(error) => {
+            log::write(&error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
     match Section::create() {
         Ok(section) => SECTION.with_borrow_mut(|slot| *slot = Some(section)),
         Err(error) => {

@@ -130,23 +130,42 @@ pub fn message_box(text: &str, error: bool) {
 }
 
 thread_local! {
-    static STOP_EVENT: std::cell::OnceCell<std::os::windows::io::OwnedHandle> = const { std::cell::OnceCell::new() };
+    static STOP_EVENT: std::cell::RefCell<Option<std::os::windows::io::OwnedHandle>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn create_stop_event() -> std::io::Result<()> {
+/// The engine's stop event, open while this lives. Declare it after the writer lease so it
+/// closes first: a successor that gets the lease never finds a stale event.
+#[must_use]
+pub struct StopEvent(());
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        STOP_EVENT.with_borrow_mut(Option::take);
+    }
+}
+
+pub fn create_stop_event() -> std::io::Result<StopEvent> {
+    create_named_stop_event("Global\\mdfan-request-stop")
+}
+
+fn create_named_stop_event(name: &str) -> std::io::Result<StopEvent> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    let name = wide("Global\\mdfan-request-stop");
+    let name = wide(name);
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     let error = unsafe { GetLastError() };
     if handle.is_null() { return Err(std::io::Error::from_raw_os_error(error as i32)); }
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     if error == ERROR_ALREADY_EXISTS { return Err(std::io::Error::other("conflicting stop event")); }
-    STOP_EVENT.with(|cell| cell.set(handle).map_err(|_| std::io::Error::other("duplicate stop event")))
+    STOP_EVENT.with_borrow_mut(|slot| {
+        if slot.is_some() { return Err(std::io::Error::other("duplicate stop event")); }
+        *slot = Some(handle);
+        Ok(StopEvent(()))
+    })
 }
 
 pub fn stop_requested() -> bool {
     use std::os::windows::io::AsRawHandle;
-    STOP_EVENT.with(|cell| cell.get().is_some_and(|event| unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == 0 }))
+    STOP_EVENT.with_borrow(|slot| slot.as_ref().is_some_and(|event| unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == 0 }))
 }
 
 pub fn signal_stop() -> std::io::Result<()> {
@@ -368,6 +387,17 @@ mod tests {
         let args = vec!["install".to_string(), "a b".to_string(), String::new()];
         assert_eq!(quote_args(&args), "install \"a b\" \"\"");
         assert_eq!(quote_args(&[]), "");
+    }
+
+    #[test]
+    fn the_stop_event_closes_with_its_guard_so_a_successor_can_create_it() {
+        let name = format!("Local\\mdfan-test-stop-{}", std::process::id());
+        let first = create_named_stop_event(&name).unwrap();
+        assert!(!stop_requested());
+        drop(first);
+        // Before the fix the handle lived until thread exit: the next engine found it.
+        let second = create_named_stop_event(&name).unwrap();
+        drop(second);
     }
 
     #[test]

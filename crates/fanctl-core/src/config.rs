@@ -1,0 +1,525 @@
+//! The config file: custom sensors, profiles (curves with their function) and the channel
+//! assignments. Field names follow CoolerControl's `setting.rs` (commit 0d73fb9) where the concept
+//! is the same, so the engine port reads naturally.
+//!
+//! Stored as TOML at `%APPDATA%\fanctl\config.toml` (see [`config_path`]). The engine re-reads it
+//! when its modification time changes; the UI writes it atomically (temp file, then rename).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Number of fan channels on the NCT6687D.
+pub const CHANNEL_COUNT: usize = 8;
+
+/// Built-in temperature source: CPU package temperature (MSR).
+pub const SOURCE_CPU_PACKAGE: &str = "cpu_package";
+/// Built-in temperature source: GPU core temperature (NVML).
+pub const SOURCE_GPU_CORE: &str = "gpu_core";
+/// All built-in sources, in display order.
+pub const BUILTIN_SOURCES: [&str; 2] = [SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE];
+
+/// Longest name accepted for a sensor, profile or channel (fits the status block's name field).
+pub const MAX_NAME_LEN: usize = 31;
+/// Longest time window of a time-average or EMA sensor, in seconds (CoolerControl's limit is 300).
+pub const MAX_TIME_WINDOW_SECONDS: u16 = 300;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Engine tick in milliseconds.
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u32,
+    /// Custom sensors, evaluated in order; a sensor may only use built-in sources and sensors
+    /// listed before it.
+    #[serde(default, rename = "sensor")]
+    pub sensors: Vec<CustomSensor>,
+    #[serde(default, rename = "profile")]
+    pub profiles: Vec<Profile>,
+    /// Channels not listed are left to the BIOS.
+    #[serde(default, rename = "channel")]
+    pub channels: Vec<Channel>,
+}
+
+fn default_poll_interval_ms() -> u32 {
+    1000
+}
+
+// No `deny_unknown_fields` here: serde does not support it together with `flatten`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomSensor {
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: SensorKind,
+}
+
+/// CoolerControl's `CustomSensorKind` (Mix, TimeAverage, ExponentialMovingAvg; File and Offset are
+/// not used here).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SensorKind {
+    TimeAverage {
+        source: String,
+        time_window_seconds: u16,
+    },
+    ExponentialMovingAvg {
+        source: String,
+        time_window_seconds: u16,
+    },
+    Mix {
+        mix_function: MixFunction,
+        sources: Vec<String>,
+    },
+}
+
+impl SensorKind {
+    /// The sources this sensor reads.
+    pub fn sources(&self) -> Vec<&str> {
+        match self {
+            SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
+                vec![source.as_str()]
+            }
+            SensorKind::Mix { sources, .. } => sources.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// CoolerControl's `CustomSensorMixFunctionType` (WeightedAvg left out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixFunction {
+    Min,
+    Max,
+    Delta,
+    Avg,
+    Sum,
+}
+
+/// A graph profile: a temperature-to-duty curve on one sensor, with its function.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    /// A built-in source or a custom sensor's name.
+    pub sensor: String,
+    /// `(temperature °C, duty %)` points, ascending by temperature (CoolerControl's
+    /// `speed_profile`; normalised by the engine as `normalize_profile` does).
+    pub speed_profile: Vec<(f32, u8)>,
+    #[serde(default)]
+    pub function: Function,
+}
+
+/// CoolerControl's `Function`: step sizes, threshold hopping and the type-specific fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Function {
+    /// Smallest duty change applied (`duty_minimum` in CoolerControl).
+    #[serde(default = "default_step_size_min")]
+    pub step_size_min: u8,
+    /// Largest duty change per tick (`duty_maximum`); 0 = a fixed step of `step_size_min`.
+    #[serde(default = "default_step_size_max")]
+    pub step_size_max: u8,
+    /// Smallest change when decreasing; 0 = decreases use the increase sizes
+    /// (`step_size_min` / `step_size_max`) and `step_size_max_decreasing` is ignored.
+    #[serde(default)]
+    pub step_size_min_decreasing: u8,
+    /// Largest change per tick when decreasing; 0 = a fixed step of `step_size_min_decreasing`
+    /// (only when that is non-zero, see above).
+    #[serde(default)]
+    pub step_size_max_decreasing: u8,
+    /// Bypass the thresholds when the duty has not changed for 30+ s and is off target.
+    #[serde(default = "default_true")]
+    pub threshold_hopping: bool,
+    /// Bypass `step_size_min` when the target is exactly 0% or 100%.
+    #[serde(default)]
+    pub bypass_min_at_extremes: bool,
+    #[serde(default)]
+    pub kind: FunctionKind,
+}
+
+fn default_step_size_min() -> u8 {
+    2
+}
+fn default_step_size_max() -> u8 {
+    100
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Function {
+    fn default() -> Self {
+        Self {
+            step_size_min: default_step_size_min(),
+            step_size_max: default_step_size_max(),
+            step_size_min_decreasing: 0,
+            step_size_max_decreasing: 0,
+            threshold_hopping: true,
+            bypass_min_at_extremes: false,
+            kind: FunctionKind::Identity,
+        }
+    }
+}
+
+/// CoolerControl's `FunctionKind`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "f_type", rename_all = "snake_case")]
+pub enum FunctionKind {
+    #[default]
+    Identity,
+    Standard {
+        /// Temperature rise (°C) needed before the duty follows (hysteresis).
+        deviance: Option<f32>,
+        /// Apply changes only on the way down.
+        only_downward: Option<bool>,
+        /// Seconds a temperature rise must persist before the duty follows: every reading in
+        /// this window has to be beyond the hysteresis band, and the duty follows the lowest of
+        /// them (the level that held for the whole window).
+        response_delay: Option<u8>,
+        /// Temperature fall (°C) needed before the duty follows; `None` = `deviance`.
+        /// mdfan addition (CoolerControl has one value for both directions).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deviance_decreasing: Option<f32>,
+        /// Seconds a temperature fall must persist; `None` = `response_delay`. The duty follows
+        /// the highest reading in the window. mdfan addition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_delay_decreasing: Option<u8>,
+    },
+}
+
+/// One fan header and what drives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    /// NCT6687D channel index, 0..=7.
+    pub index: u8,
+    pub name: String,
+    /// The profile driving it; `None` leaves it to the BIOS.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Floor for the duty written, in percent.
+    #[serde(default)]
+    pub min_duty: u8,
+}
+
+/// Lowest duty the engine will ever write to the pump (channel 1).
+pub const PUMP_CHANNEL: u8 = 1;
+pub const PUMP_MIN_DUTY: u8 = 50;
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.validate().map_err(|errors| errors.join("\n"))?;
+        Ok(config)
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).expect("config serialises")
+    }
+
+    /// Every problem found, or `Ok` when the engine can run this config.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        // CoolerControl clamps its poll rate to 0.5..=5 s; below that the stack, latch and window
+        // caps (255 / 255 / 600 slots) would start shortening the configured delays.
+        if !(500..=5_000).contains(&self.poll_interval_ms) {
+            errors.push(format!("poll_interval_ms {} is outside 500..=5000", self.poll_interval_ms));
+        }
+
+        let mut known: HashSet<&str> = BUILTIN_SOURCES.into_iter().collect();
+        for sensor in &self.sensors {
+            check_name(&mut errors, "sensor", &sensor.name);
+            if known.contains(sensor.name.as_str()) {
+                errors.push(format!("sensor name \"{}\" is used twice or is a built-in source", sensor.name));
+            }
+            let sources = sensor.kind.sources();
+            if sources.is_empty() {
+                errors.push(format!("sensor \"{}\" has no sources", sensor.name));
+            }
+            for source in sources {
+                if !known.contains(source) {
+                    errors.push(format!(
+                        "sensor \"{}\" reads \"{source}\", which is not a built-in source or a sensor listed before it",
+                        sensor.name
+                    ));
+                }
+            }
+            if let SensorKind::TimeAverage { time_window_seconds, .. }
+            | SensorKind::ExponentialMovingAvg { time_window_seconds, .. } = &sensor.kind
+                && !(1..=MAX_TIME_WINDOW_SECONDS).contains(time_window_seconds)
+            {
+                errors.push(format!(
+                    "sensor \"{}\": time window {time_window_seconds} s is outside 1..={MAX_TIME_WINDOW_SECONDS}",
+                    sensor.name
+                ));
+            }
+            known.insert(sensor.name.as_str());
+        }
+
+        let mut profiles: HashMap<&str, &Profile> = HashMap::new();
+        for profile in &self.profiles {
+            check_name(&mut errors, "profile", &profile.name);
+            if profiles.insert(profile.name.as_str(), profile).is_some() {
+                errors.push(format!("profile name \"{}\" is used twice", profile.name));
+            }
+            if !known.contains(profile.sensor.as_str()) {
+                errors.push(format!("profile \"{}\" reads unknown sensor \"{}\"", profile.name, profile.sensor));
+            }
+            if profile.speed_profile.is_empty() {
+                errors.push(format!("profile \"{}\" has no points", profile.name));
+            }
+            for window in profile.speed_profile.windows(2) {
+                if window[1].0 <= window[0].0 {
+                    errors.push(format!("profile \"{}\": temperatures must strictly increase", profile.name));
+                    break;
+                }
+            }
+            for &(temp, duty) in &profile.speed_profile {
+                if !temp.is_finite() || !(0.0..=150.0).contains(&temp) {
+                    errors.push(format!("profile \"{}\": temperature {temp} is outside 0..=150", profile.name));
+                }
+                if duty > 100 {
+                    errors.push(format!("profile \"{}\": duty {duty} is above 100", profile.name));
+                }
+            }
+            let f = &profile.function;
+            if f.step_size_min == 0 || f.step_size_min > 100 || f.step_size_max > 100 {
+                errors.push(format!("profile \"{}\": step sizes must be within 1..=100", profile.name));
+            }
+            if f.step_size_min_decreasing > 100 || f.step_size_max_decreasing > 100 {
+                errors.push(format!(
+                    "profile \"{}\": decreasing step sizes must be within 0..=100",
+                    profile.name
+                ));
+            }
+            if let FunctionKind::Standard { deviance, deviance_decreasing, .. } = f.kind {
+                for (field, value) in [("deviance", deviance), ("deviance_decreasing", deviance_decreasing)] {
+                    if let Some(d) = value
+                        && !(0.0..=20.0).contains(&d)
+                    {
+                        errors.push(format!("profile \"{}\": {field} {d} is outside 0..=20", profile.name));
+                    }
+                }
+            }
+        }
+
+        let mut seen = [false; CHANNEL_COUNT];
+        for channel in &self.channels {
+            check_name(&mut errors, "channel", &channel.name);
+            let index = usize::from(channel.index);
+            if index >= CHANNEL_COUNT {
+                errors.push(format!("channel \"{}\": index {} is outside 0..=7", channel.name, channel.index));
+                continue;
+            }
+            if std::mem::replace(&mut seen[index], true) {
+                errors.push(format!("channel index {} is listed twice", channel.index));
+            }
+            if channel.min_duty > 100 {
+                errors.push(format!("channel \"{}\": min_duty {} is above 100", channel.name, channel.min_duty));
+            }
+            if let Some(profile) = &channel.profile {
+                if !profiles.contains_key(profile.as_str()) {
+                    errors.push(format!("channel \"{}\" uses unknown profile \"{profile}\"", channel.name));
+                }
+                if channel.index == PUMP_CHANNEL && channel.min_duty < PUMP_MIN_DUTY {
+                    errors.push(format!("the pump channel needs min_duty of at least {PUMP_MIN_DUTY}"));
+                }
+            }
+        }
+
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    /// The translation of the Fan Control profile `balanced.json` in use on this machine.
+    pub fn balanced() -> Self {
+        /// Fan Control's hysteresis up/down (°C) and response time up/down (s) map to
+        /// `deviance` / `deviance_decreasing` and `response_delay` / `response_delay_decreasing`.
+        fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8) -> Function {
+            Function {
+                step_size_min: 1,
+                step_size_max: step_up,
+                step_size_min_decreasing: 1,
+                step_size_max_decreasing: step_down,
+                threshold_hopping: true,
+                bypass_min_at_extremes: false,
+                kind: FunctionKind::Standard {
+                    deviance: Some(2.0),
+                    only_downward: Some(false),
+                    response_delay: Some(3),
+                    deviance_decreasing: Some(hysteresis_down),
+                    response_delay_decreasing: Some(response_down),
+                },
+            }
+        }
+        let channel = |index: u8, name: &str, profile: Option<&str>, min_duty: u8| Channel {
+            index,
+            name: name.to_string(),
+            profile: profile.map(str::to_string),
+            min_duty,
+        };
+        Config {
+            poll_interval_ms: 1000,
+            sensors: vec![
+                CustomSensor {
+                    name: "CPU Avg".into(),
+                    kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 20 },
+                },
+                CustomSensor {
+                    name: "GPU Avg".into(),
+                    kind: SensorKind::TimeAverage { source: SOURCE_GPU_CORE.into(), time_window_seconds: 10 },
+                },
+                CustomSensor {
+                    name: "CPU+GPU Avg".into(),
+                    kind: SensorKind::Mix {
+                        mix_function: MixFunction::Avg,
+                        sources: vec!["CPU Avg".into(), "GPU Avg".into()],
+                    },
+                },
+                CustomSensor {
+                    name: "Case Temp".into(),
+                    kind: SensorKind::Mix {
+                        mix_function: MixFunction::Max,
+                        sources: vec!["CPU+GPU Avg".into(), "GPU Avg".into()],
+                    },
+                },
+            ],
+            profiles: vec![
+                Profile {
+                    name: "Radiator".into(),
+                    sensor: "CPU Avg".into(),
+                    speed_profile: vec![(20.0, 25), (55.0, 25), (70.0, 35), (80.0, 45), (88.0, 55), (93.0, 70), (98.0, 100)],
+                    function: standard(4, 2, 4.0, 8),
+                },
+                Profile {
+                    name: "Pump".into(),
+                    sensor: "CPU Avg".into(),
+                    speed_profile: vec![(20.0, 60), (65.0, 60), (85.0, 75), (95.0, 100)],
+                    function: standard(5, 3, 5.0, 10),
+                },
+                Profile {
+                    name: "Case".into(),
+                    sensor: "Case Temp".into(),
+                    speed_profile: vec![(20.0, 30), (50.0, 30), (60.0, 35), (70.0, 45), (78.0, 58), (85.0, 75), (92.0, 100)],
+                    function: standard(4, 2, 4.0, 8),
+                },
+            ],
+            channels: vec![
+                channel(0, "Radiator", Some("Radiator"), 25),
+                channel(1, "Pump", Some("Pump"), 58),
+                channel(2, "Back", Some("Case"), 30),
+                channel(3, "Bottom", Some("Case"), 30),
+                channel(4, "SYS_FAN3", None, 0),
+                channel(5, "Side Middle", Some("Case"), 30),
+                channel(6, "Side", Some("Case"), 30),
+                channel(7, "SYS_FAN6", None, 0),
+            ],
+        }
+    }
+}
+
+fn check_name(errors: &mut Vec<String>, what: &str, name: &str) {
+    if name.trim().is_empty() || name.len() > MAX_NAME_LEN {
+        errors.push(format!("{what} name \"{name}\" must be 1..={MAX_NAME_LEN} bytes"));
+    }
+}
+
+/// `%APPDATA%\fanctl\config.toml`.
+pub fn config_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("fanctl").join("config.toml"))
+}
+
+/// Write the config atomically: a temp file next to it, then a rename over it.
+pub fn save_atomic(path: &std::path::Path, config: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, config.to_toml())?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balanced_is_valid_and_round_trips_through_toml() {
+        let config = Config::balanced();
+        config.validate().unwrap();
+        let text = config.to_toml();
+        let back = Config::from_toml(&text).unwrap();
+        assert_eq!(config, back);
+    }
+
+    #[test]
+    fn the_example_config_is_the_balanced_profile() {
+        let text = include_str!("../../../docs/config.example.toml");
+        assert_eq!(Config::from_toml(text).unwrap(), Config::balanced());
+    }
+
+    #[test]
+    fn a_config_without_the_decreasing_values_still_loads() {
+        // Older configs, and CoolerControl-style ones, have no `*_decreasing` fields.
+        let text = include_str!("../../../docs/config.example.toml")
+            .lines()
+            .filter(|line| !line.starts_with("deviance_decreasing") && !line.starts_with("response_delay_decreasing"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = Config::from_toml(&text).unwrap();
+        assert!(config.profiles.iter().all(|p| matches!(
+            p.function.kind,
+            FunctionKind::Standard { deviance_decreasing: None, response_delay_decreasing: None, .. }
+        )));
+    }
+
+    #[test]
+    fn rejects_a_decreasing_deviance_out_of_range() {
+        let mut config = Config::balanced();
+        if let FunctionKind::Standard { deviance_decreasing, .. } = &mut config.profiles[0].function.kind {
+            *deviance_decreasing = Some(25.0);
+        }
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("deviance_decreasing")), "{errors:?}");
+    }
+
+    #[test]
+    fn rejects_unknown_and_forward_references() {
+        let mut config = Config::balanced();
+        config.sensors.swap(0, 2); // "CPU+GPU Avg" now reads sensors listed after it
+        assert!(config.validate().is_err());
+
+        let mut config = Config::balanced();
+        config.channels[0].profile = Some("Nope".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn enforces_pump_floor_and_point_order() {
+        let mut config = Config::balanced();
+        config.channels[1].min_duty = 40;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::balanced();
+        config.profiles[0].speed_profile = vec![(50.0, 30), (40.0, 40)];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn minimal_toml_uses_defaults() {
+        let text = r#"
+            [[profile]]
+            name = "P"
+            sensor = "cpu_package"
+            speed_profile = [[30.0, 30], [80.0, 100]]
+
+            [[channel]]
+            index = 2
+            name = "Back"
+            profile = "P"
+        "#;
+        let config = Config::from_toml(text).unwrap();
+        assert_eq!(config.poll_interval_ms, 1000);
+        assert_eq!(config.profiles[0].function, Function::default());
+    }
+}

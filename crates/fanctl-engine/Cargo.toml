@@ -1,0 +1,10 @@
+[package]
+name = "fanctl-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fan-control engine ported from CoolerControl: custom sensors, curves, function processors"
+
+[dependencies]
+fanctl-core = { path = "../fanctl-core" }

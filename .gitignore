@@ -1,0 +1,16 @@
+/target
+
+# Local copies of third-party sources used while porting (see NOTICE.md for upstream links).
+/reference/
+
+# Raw parity recordings (large, machine-specific); results are summarised in docs/.
+/parity/
+
+*.tmp
+
+# .NET build output of the Fan Control parity plugin.
+/tools/fancontrol-parity-plugin/bin/
+/tools/fancontrol-parity-plugin/obj/
+
+# Build output of the standalone mockups package.
+/mockups/target/

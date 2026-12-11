@@ -1,0 +1,259 @@
+//! Minimal safe wrapper over PawnIOLib.dll (kernel access through PawnIO).
+//!
+//! The C API is declared in `reference/PawnIOLib.h`. Each [`PawnModule`] owns one
+//! `pawnio_open` handle with one loaded blob, mirroring how LibreHardwareMonitor's
+//! `PawnIo` class opens the PawnIO device once per module
+//! (`reference/lhm/PawnIo.cs:79-98`) and closes it on dispose (`PawnIo.cs:100-106`).
+
+use std::ffi::{c_char, c_void, CString};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use libloading::{Library, Symbol};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::core::HRESULT;
+
+/// Signed PawnIO module for Super I/O / port I/O (PLAN.md).
+pub const LPC_IO_BIN: &[u8] = include_bytes!("..\\modules\\LpcIO.bin");
+/// Signed PawnIO module for MSR reads (PLAN.md).
+pub const INTEL_MSR_BIN: &[u8] = include_bytes!("..\\modules\\IntelMSR.bin");
+
+/// Registry key where the PawnIO installer records `InstallLocation`
+/// (`reference/lhm/PawnIo.cs:60` reads the same key).
+const UNINSTALL_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO";
+const INSTALL_LOCATION_VALUE: &str = "InstallLocation";
+const FALLBACK_DLL_PATH: &str = "C:\\Program Files\\PawnIO\\PawnIOLib.dll";
+
+type PawnioOpenFn = unsafe extern "system" fn(handle: *mut HANDLE) -> HRESULT;
+type PawnioLoadFn = unsafe extern "system" fn(handle: HANDLE, blob: *const u8, size: usize) -> HRESULT;
+type PawnioExecuteFn = unsafe extern "system" fn(
+    handle: HANDLE,
+    name: *const c_char,
+    input: *const u64,
+    input_size: usize,
+    output: *mut u64,
+    output_size: usize,
+    return_size: *mut usize,
+) -> HRESULT;
+type PawnioCloseFn = unsafe extern "system" fn(handle: HANDLE) -> HRESULT;
+
+/// HRESULT failure check (the `FAILED` macro: high bit set).
+fn failed(hr: HRESULT) -> bool {
+    hr < 0
+}
+
+#[derive(Debug)]
+pub enum PawnError {
+    /// PawnIOLib.dll was found neither in the registry InstallLocation nor at the
+    /// fallback path: PawnIO is not installed.
+    NotInstalled,
+    DllLoad(libloading::Error),
+    Symbol(&'static str, libloading::Error),
+    Call { function: &'static str, hr: HRESULT },
+    ShortReturn { function: &'static str },
+}
+
+impl std::fmt::Display for PawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PawnError::NotInstalled => {
+                write!(f, "PawnIO is not installed (PawnIOLib.dll not found)")
+            }
+            PawnError::DllLoad(e) => write!(f, "failed to load PawnIOLib.dll: {e}"),
+            PawnError::Symbol(name, e) => write!(f, "missing PawnIO export {name}: {e}"),
+            PawnError::Call { function, hr } => {
+                write!(f, "PawnIO call {function} failed: HRESULT 0x{hr:08X}")
+            }
+            PawnError::ShortReturn { function } => {
+                write!(f, "PawnIO call {function} returned fewer values than expected")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PawnError {}
+
+/// UTF-16 (NUL-terminated) string for Win32 wide APIs.
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Resolve the PawnIOLib.dll path: registry `InstallLocation` first (like LHM reads
+/// the PawnIO uninstall key, `PawnIo.cs:58-72`), then the well-known install path.
+fn dll_path() -> Option<PathBuf> {
+    if let Some(dir) = registry_install_location() {
+        let candidate = dir.join("PawnIOLib.dll");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let fallback = Path::new(FALLBACK_DLL_PATH);
+    fallback.is_file().then(|| fallback.to_path_buf())
+}
+
+/// Read `InstallLocation` from `HKLM\...\Uninstall\PawnIO` (REG_SZ).
+fn registry_install_location() -> Option<PathBuf> {
+    unsafe {
+        let mut buffer = [0u16; 512];
+        let mut byte_len: u32 = (buffer.len() * 2) as u32;
+        let key = to_wide(UNINSTALL_KEY);
+        let value = to_wide(INSTALL_LOCATION_VALUE);
+        let status = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast::<c_void>(),
+            &mut byte_len,
+        );
+        if status != 0 {
+            return None;
+        }
+        let end = buffer
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(buffer.len());
+        let dir = String::from_utf16_lossy(&buffer[..end]);
+        Some(PathBuf::from(dir.trim_end_matches(['\\', '/'])))
+    }
+}
+
+/// The loaded PawnIOLib.dll. Loaded once per process; the four exported functions
+/// are resolved up front and kept as plain function pointers so the `Library` only
+/// has to outlive this struct.
+pub struct PawnDll {
+    open: PawnioOpenFn,
+    load: PawnioLoadFn,
+    execute: PawnioExecuteFn,
+    close: PawnioCloseFn,
+    _library: Library,
+}
+
+impl PawnDll {
+    pub fn load() -> Result<Self, PawnError> {
+        let path = dll_path().ok_or(PawnError::NotInstalled)?;
+        let library =
+            unsafe { Library::new(&path) }.map_err(PawnError::DllLoad)?;
+        unsafe {
+            let open: Symbol<PawnioOpenFn> = library
+                .get(b"pawnio_open")
+                .map_err(|e| PawnError::Symbol("pawnio_open", e))?;
+            let load: Symbol<PawnioLoadFn> = library
+                .get(b"pawnio_load")
+                .map_err(|e| PawnError::Symbol("pawnio_load", e))?;
+            let execute: Symbol<PawnioExecuteFn> = library
+                .get(b"pawnio_execute")
+                .map_err(|e| PawnError::Symbol("pawnio_execute", e))?;
+            let close: Symbol<PawnioCloseFn> = library
+                .get(b"pawnio_close")
+                .map_err(|e| PawnError::Symbol("pawnio_close", e))?;
+            Ok(Self {
+                open: *open,
+                load: *load,
+                execute: *execute,
+                close: *close,
+                _library: library,
+            })
+        }
+    }
+
+    /// Open one PawnIO executor and load `blob` into it
+    /// (`pawnio_open` + `pawnio_load`, PawnIOLib.h:22-38).
+    pub fn open_module(&self, blob: &[u8]) -> Result<PawnModule<'_>, PawnError> {
+        PawnModule::open(self, blob)
+    }
+}
+
+/// One loaded PawnIO module with its own executor handle. The handle is closed on
+/// drop (`pawnio_close`, PawnIOLib.h:139-145).
+pub struct PawnModule<'a> {
+    dll: &'a PawnDll,
+    handle: HANDLE,
+}
+
+impl Drop for PawnModule<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            // Nothing useful can be done if closing fails; the handle leaks only in
+            // that pathological case.
+            let _ = (self.dll.close)(self.handle);
+        }
+    }
+}
+
+impl<'a> PawnModule<'a> {
+    fn open(dll: &'a PawnDll, blob: &[u8]) -> Result<Self, PawnError> {
+        unsafe {
+            let mut handle: HANDLE = ptr::null_mut();
+            let hr = (dll.open)(&mut handle);
+            if failed(hr) {
+                return Err(PawnError::Call {
+                    function: "pawnio_open",
+                    hr,
+                });
+            }
+            let hr = (dll.load)(handle, blob.as_ptr(), blob.len());
+            if failed(hr) {
+                let _ = (dll.close)(handle);
+                return Err(PawnError::Call {
+                    function: "pawnio_load",
+                    hr,
+                });
+            }
+            Ok(Self { dll, handle })
+        }
+    }
+
+    /// Execute a module function with up to `output_len` u64 return values
+    /// (`pawnio_execute`, PawnIOLib.h:40-58). Argument layout follows the calls in
+    /// `reference/lhm/PawnIo_LpcIo.cs` and `IntelMsr.cs`.
+    pub fn execute(
+        &self,
+        name: &'static str,
+        input: &[u64],
+        output_len: usize,
+    ) -> Result<Vec<u64>, PawnError> {
+        unsafe {
+            let c_name = CString::new(name).expect("module function names contain no NUL");
+            let mut output = vec![0u64; output_len];
+            let mut return_size: usize = 0;
+            let input_ptr = if input.is_empty() {
+                ptr::null()
+            } else {
+                input.as_ptr()
+            };
+            let output_ptr = if output.is_empty() {
+                ptr::null_mut()
+            } else {
+                output.as_mut_ptr()
+            };
+            let hr = (self.dll.execute)(
+                self.handle,
+                c_name.as_ptr(),
+                input_ptr,
+                input.len(),
+                output_ptr,
+                output.len(),
+                &mut return_size,
+            );
+            if failed(hr) {
+                return Err(PawnError::Call { function: name, hr });
+            }
+            if return_size > output.len() {
+                return Err(PawnError::ShortReturn { function: name });
+            }            output.truncate(return_size);
+            Ok(output)
+        }
+    }
+
+    /// Execute a module function that returns exactly one u64.
+    pub fn execute_single(&self, name: &'static str, input: &[u64]) -> Result<u64, PawnError> {
+        let output = self.execute(name, input, 1)?;
+        output
+            .first()
+            .copied()
+            .ok_or(PawnError::ShortReturn { function: name })
+    }
+}

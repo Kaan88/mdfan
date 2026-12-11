@@ -1,0 +1,655 @@
+//! Guarded write commands (`set`, `release`) — phase 2 (PLAN.md).
+//!
+//! Register sequences live in `nct6687d.rs`; this module holds the policy:
+//! safety limits, argument parsing, the Fan Control exclusion check, the ISA
+//! mutex batching and the restore guard that makes the restore happen on
+//! every exit path (normal end, Ctrl+C, panic via unwind, console close).
+
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+    TH32CS_SNAPPROCESS,
+};
+
+use fanctl_hw::nct6687d::Nct6687D;
+use fanctl_hw::superio::{LpcPort, detect_nct6687d};
+use fanctl_hw::pawnio::PawnDll;
+use fanctl_hw::isa_mutex::IsaBusMutex;
+use crate::{CHANNELS, CTRL_C_PRESSED, DETECT_MUTEX_TIMEOUT_MS, RESTORE_DONE, UPDATE_MUTEX_TIMEOUT_MS};
+
+/// The pump header (`PUMP_FAN`, idx 1) has a higher minimum (PLAN.md).
+pub const PUMP_INDEX: usize = 1;
+/// Minimum percent for every channel except the pump.
+pub const MIN_PERCENT: f64 = 20.0;
+/// Minimum percent for the pump (idx 1).
+pub const PUMP_MIN_PERCENT: f64 = 50.0;
+/// Maximum percent for every channel.
+pub const MAX_PERCENT: f64 = 100.0;
+/// Default `--for` duration of `set` (seconds).
+pub const DEFAULT_DURATION_SECS: u64 = 15;
+/// Maximum `--for` duration of `set` (seconds).
+pub const MAX_DURATION_SECS: u64 = 120;
+/// Process name that must not run during `set`/`release`.
+pub const FAN_CONTROL_PROCESS: &str = "FanControl.exe";
+
+/// Poll slice for the Ctrl+C check inside the `set` monitor loop
+/// (requirement: at least every 100 ms).
+const MONITOR_SLICE: Duration = Duration::from_millis(50);
+/// How long the CTRL_CLOSE_EVENT handler may block waiting for the restore
+/// (Windows kills the process roughly 5 s after the handler returns).
+pub(crate) const CLOSE_EVENT_WAIT: Duration = Duration::from_secs(4);
+
+// ---------------------------------------------------------------------------
+// Pure validation + parsing (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Percent to raw PWM duty: `round(percent * 2.55)`, clamped to 0..=255.
+pub fn percent_to_raw(percent: f64) -> u8 {
+    (percent * 2.55).round().clamp(0.0, 255.0) as u8
+}
+
+/// Safety limits for `set`: idx 0..=7, percent 20..=100 (pump 50..=100),
+/// duration 1..=120 s. Returns the raw PWM value on success.
+pub fn validate_set_request(index: usize, percent: f64, seconds: u64) -> Result<u8, String> {
+    if index > 7 {
+        return Err(format!(
+            "invalid channel index {index}: must be 0..=7 (0 CPU_FAN, 1 PUMP_FAN, 2 SYS_FAN1 ... 7 SYS_FAN6)"
+        ));
+    }
+    if !percent.is_finite() {
+        return Err(format!("invalid percent {percent}: must be a finite number"));
+    }
+    let min = if index == PUMP_INDEX {
+        PUMP_MIN_PERCENT
+    } else {
+        MIN_PERCENT
+    };
+    if !(min..=MAX_PERCENT).contains(&percent) {
+        let pump_note = if index == PUMP_INDEX {
+            " (the pump header PUMP_FAN requires 50..=100)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "percent {percent} out of range: must be {min}..={MAX_PERCENT}{pump_note}"
+        ));
+    }
+    if seconds == 0 || seconds > MAX_DURATION_SECS {
+        return Err(format!(
+            "duration {seconds} s out of range: must be 1..={MAX_DURATION_SECS}"
+        ));
+    }
+    Ok(percent_to_raw(percent))
+}
+
+/// Which channels `release` targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelSelection {
+    All,
+    One(usize),
+}
+
+/// Parsed `set` request (already validated).
+#[derive(Debug, Clone, Copy)]
+pub struct SetRequest {
+    pub index: usize,
+    pub percent: f64,
+    pub raw: u8,
+    pub seconds: u64,
+}
+
+/// Parse and validate `set <idx> <percent> [--for <seconds>]`.
+pub fn parse_set_args(args: &[String]) -> Result<SetRequest, String> {
+    let usage = "usage: fanctl-poc set <idx> <percent> [--for <seconds>]  \
+                 (idx 0-7, percent 20-100, pump 50-100, duration 1-120 s, default 15 s)";
+    if args.len() < 2 || args.len() > 4 {
+        return Err(format!("{usage}\n\nexpected: set <idx> <percent> [--for <seconds>]"));
+    }
+    let index = args[0]
+        .parse::<usize>()
+        .map_err(|_| format!("invalid channel index {:?}: {usage}", args[0]))?;
+    let percent = args[1]
+        .parse::<f64>()
+        .map_err(|_| format!("invalid percent {:?}: {usage}", args[1]))?;
+    let mut seconds = DEFAULT_DURATION_SECS;
+    let mut rest = &args[2..];
+    if let Some(first) = rest.first() {
+        if let Some(inline) = first.strip_prefix("--for=") {
+            seconds = inline
+                .parse::<u64>()
+                .map_err(|_| format!("invalid duration {:?}: {usage}", inline))?;
+            rest = &rest[1..];
+        } else if first == "--for" {
+            let Some(value) = rest.get(1) else {
+                return Err(format!("--for needs a value in seconds: {usage}"));
+            };
+            seconds = value
+                .parse::<u64>()
+                .map_err(|_| format!("invalid duration {:?}: {usage}", value))?;
+            rest = &rest[2..];
+        } else {
+            return Err(format!("unknown argument {first:?}: {usage}"));
+        }
+    }
+    if !rest.is_empty() {
+        return Err(format!("unexpected argument {:?}: {usage}", rest[0]));
+    }
+    let raw = validate_set_request(index, percent, seconds)?;
+    Ok(SetRequest {
+        index,
+        percent,
+        raw,
+        seconds,
+    })
+}
+
+/// Parse and validate `release <idx>|all`.
+pub fn parse_release_args(args: &[String]) -> Result<ChannelSelection, String> {
+    let usage = "usage: fanctl-poc release <idx>|all  (idx 0-7)";
+    if args.len() != 1 {
+        return Err(format!("{usage}\n\nexpected exactly one argument: <idx> or all"));
+    }
+    match args[0].as_str() {
+        "all" => Ok(ChannelSelection::All),
+        other => {
+            let index = other
+                .parse::<usize>()
+                .map_err(|_| format!("invalid channel index {other:?}: {usage}"))?;
+            if index > 7 {
+                return Err(format!("invalid channel index {index}: must be 0..=7 or \"all\""));
+            }
+            Ok(ChannelSelection::One(index))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fan Control exclusion
+// ---------------------------------------------------------------------------
+
+/// True when a process named `FanControl.exe` is running (ToolHelp snapshot,
+/// case-insensitive compare).
+pub fn is_fan_control_running() -> bool {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            // Cannot verify — the caller refuses, never writes.
+            return true;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+            cntUsage: 0,
+            th32ProcessID: 0,
+            th32DefaultHeapID: 0,
+            th32ModuleID: 0,
+            cntThreads: 0,
+            th32ParentProcessID: 0,
+            pcPriClassBase: 0,
+            dwFlags: 0,
+            szExeFile: [0; 260],
+        };
+        let mut running = false;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case(FAN_CONTROL_PROCESS) {
+                    running = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        running
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore guard
+// ---------------------------------------------------------------------------
+
+/// Makes sure every written channel is restored. `Drop` runs the restore for
+/// anything still armed — on normal end it is a no-op because `restore_now`
+/// already ran and disarmed; on Ctrl+C, panic (unwind) or `?` error paths it
+/// performs the restore.
+pub struct RestoreGuard<'a> {
+    chip: &'a Nct6687D<'a>,
+    isa_mutex: &'a IsaBusMutex,
+    /// `(channel index, saved initial PWM command)` pairs, one per channel.
+    saved: Vec<(usize, u8)>,
+    active: bool,
+}
+
+impl<'a> RestoreGuard<'a> {
+    pub fn new(chip: &'a Nct6687D<'a>, isa_mutex: &'a IsaBusMutex) -> Self {
+        Self {
+            chip,
+            isa_mutex,
+            saved: Vec::new(),
+            active: true,
+        }
+    }
+
+    /// Register a channel whose default was saved (so the restore guard will
+    /// restore it). Marks a restore as pending, which unblocks the
+    /// CTRL_CLOSE_EVENT handler only after the restore ran.
+    pub fn record_saved(&mut self, index: usize, initial_pwm_command: u8) {
+        if !self.saved.iter().any(|&(i, _)| i == index) {
+            self.saved.push((index, initial_pwm_command));
+            RESTORE_DONE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Restore all saved channels to BIOS auto, disarm, and mark the restore
+    /// as done. Each channel is one mutex-held batch, like LHM's `SetControl`
+    /// (`Nct677X.cs:691-739`). Fails (with advice printed) if any restore
+    /// failed.
+    pub fn restore_now(&mut self) -> Result<(), String> {
+        println!();
+        println!("Restoring written channel(s) to BIOS auto...");
+        let failures = self.restore_saved_channels();
+        self.active = false;
+        RESTORE_DONE.store(true, Ordering::Relaxed);
+        if failures > 0 {
+            Err(format!(
+                "{failures} restore(s) failed — run `fanctl-poc release all` \
+                 (with Fan Control closed) or reboot to hand the header back to the BIOS"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Run the restore for every saved channel. Returns the failure count;
+    /// failures are printed loudly with recovery advice.
+    fn restore_saved_channels(&mut self) -> usize {
+        let mut failures = 0;
+        for &(index, pwm) in &self.saved {
+            let header = CHANNELS
+                .get(index)
+                .map_or("?", |&(header, _)| header);
+            match self.isa_mutex.lock(UPDATE_MUTEX_TIMEOUT_MS) {
+                Ok(_guard) => match self.chip.restore_default_fan_control(index, pwm) {
+                    Ok(()) => println!(
+                        "Restored {header} (idx {index}) to BIOS auto (PWM command {pwm})"
+                    ),
+                    Err(err) => {
+                        failures += 1;
+                        eprintln!("ERROR: failed to restore {header} (idx {index}): {err}");
+                        eprintln!(
+                            "       Run `fanctl-poc release all` (with Fan Control closed) \
+                             or reboot to hand the header back to the BIOS."
+                        );
+                    }
+                },
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("ERROR: ISA bus mutex while restoring idx {index}: {err}");
+                    eprintln!(
+                        "       Run `fanctl-poc release all` (with Fan Control closed) \
+                         or reboot to hand the header back to the BIOS."
+                    );
+                }
+            }
+        }
+        self.saved.clear();
+        failures
+    }
+}
+
+impl Drop for RestoreGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if !self.saved.is_empty() {
+            eprintln!();
+            eprintln!("fanctl-poc is exiting — restoring written channel(s) to BIOS auto...");
+            let _failures = self.restore_saved_channels();
+        }
+        RESTORE_DONE.store(true, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// `fanctl-poc set <idx> <percent> [--for <seconds>]`.
+pub fn run_set(dll: &PawnDll, isa_mutex: &IsaBusMutex, request: SetRequest) -> Result<ExitCode, String> {
+    refuse_if_fan_control_running()?;
+    let (detected, lpc_module) = detect_under_mutex(dll, isa_mutex)?;
+    let nct = Nct6687D::new(
+        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
+        detected.base_address,
+    );
+    let (header, label) = CHANNELS[request.index];
+
+    // One mutex-held batch: save default + switch to manual
+    // (`Nct677X.cs:691-739` — save at `:697`, sequence at `:722-733`).
+    let mut guard = RestoreGuard::new(&nct, isa_mutex);
+    let (was_manual, initial_pwm) = {
+        let _lock = isa_mutex
+            .lock(UPDATE_MUTEX_TIMEOUT_MS)
+            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+        nct.save_default_fan_control(request.index)
+            .map_err(|err| format!("failed to read the current defaults: {err}"))?
+    };
+    guard.record_saved(request.index, initial_pwm);
+    println!(
+        "Saved default for {header} (idx {}, {label}): mode {}, PWM command {}",
+        request.index,
+        if was_manual { "manual" } else { "auto" },
+        initial_pwm
+    );
+    {
+        let _lock = isa_mutex
+            .lock(UPDATE_MUTEX_TIMEOUT_MS)
+            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+        nct.set_control_manual(request.index, request.raw)
+            .map_err(|err| format!("failed to set the channel: {err}"))?;
+    }
+    println!(
+        "Set {header} (idx {}) to manual {}% (raw {}) for {} s — Ctrl+C restores immediately",
+        request.index, request.percent, request.raw, request.seconds
+    );
+
+    // Monitor loop: one line per second, Ctrl+C checked every 50 ms.
+    let started = Instant::now();
+    print_channel_line(&nct, isa_mutex, request.index, started)?;
+    let mut interrupted = false;
+    'monitor: for _ in 1..=request.seconds {
+        for _ in 0..(Duration::from_secs(1).as_millis() / MONITOR_SLICE.as_millis()) {
+            if CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                interrupted = true;
+                break 'monitor;
+            }
+            std::thread::sleep(MONITOR_SLICE);
+        }
+        print_channel_line(&nct, isa_mutex, request.index, started)?;
+    }
+    if interrupted {
+        println!("Ctrl+C — restoring {} (idx {}) to BIOS auto...", header, request.index);
+    }
+
+    // Explicit restore; the guard's Drop is the safety net for anything else.
+    guard.restore_now()?;
+
+    // Final state after the restore (one last read).
+    let state = read_channel_locked(&nct, isa_mutex, request.index)?;
+    println!(
+        "After restore: {header} (idx {}) mode {}, PWM out {}, RPM {}",
+        request.index,
+        match state.manual {
+            Some(false) => "auto",
+            Some(true) => "manual",
+            None => "?",
+        },
+        state
+            .pwm_out
+            .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+        state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `fanctl-poc release <idx>|all`.
+pub fn run_release(
+    dll: &PawnDll,
+    isa_mutex: &IsaBusMutex,
+    selection: ChannelSelection,
+) -> Result<ExitCode, String> {
+    refuse_if_fan_control_running()?;
+    let (detected, lpc_module) = detect_under_mutex(dll, isa_mutex)?;
+    let nct = Nct6687D::new(
+        LpcPort::attach(&lpc_module, detected.register_port, detected.value_port),
+        detected.base_address,
+    );
+
+    let channels: Vec<usize> = match selection {
+        ChannelSelection::All => (0..CHANNELS.len()).collect(),
+        ChannelSelection::One(index) => vec![index],
+    };
+
+    // The whole release is one mutex-held write batch.
+    let mut failures = 0;
+    let mut switched = Vec::new();
+    {
+        let _lock = isa_mutex
+            .lock(UPDATE_MUTEX_TIMEOUT_MS)
+            .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+        for &index in &channels {
+            let (header, _) = CHANNELS[index];
+            match nct.release_to_auto(index) {
+                Ok(true) => switched.push(index),
+                Ok(false) => {}
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("ERROR: failed to release {header} (idx {index}): {err}");
+                }
+            }
+        }
+    }
+
+    // Before/after report.
+    for &index in &channels {
+        let (header, label) = CHANNELS[index];
+        let was_manual = switched.contains(&index);
+        let state = read_channel_locked(&nct, isa_mutex, index)?;
+        let after_mode = match state.manual {
+            Some(false) => "auto",
+            Some(true) => "manual",
+            None => "?",
+        };
+        let before_mode = if was_manual { "manual" } else { after_mode };
+        if was_manual {
+            println!(
+                "{header} (idx {index}, {label}): mode {before_mode} → {after_mode} \
+                 (handed back to the BIOS; PWM out {}, RPM {})",
+                state
+                    .pwm_out
+                    .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+                state.rpm.map_or("-".to_string(), |rpm| rpm.to_string())
+            );
+        } else {
+            println!("{header} (idx {index}, {label}): mode {before_mode} (unchanged)");
+        }
+    }
+    if failures > 0 {
+        return Err(format!(
+            "{failures} release operation(s) failed — run `fanctl-poc release all` again \
+             (with Fan Control closed) or reboot to hand the header back to the BIOS"
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// "manual" / "auto" / "-" for a mode-bit Option.
+fn mode_str(manual: Option<bool>) -> &'static str {
+    match manual {
+        Some(true) => "manual",
+        Some(false) => "auto",
+        None => "-",
+    }
+}
+
+fn refuse_if_fan_control_running() -> Result<(), String> {
+    if is_fan_control_running() {
+        Err(format!(
+            "{FAN_CONTROL_PROCESS} is running. Close Fan Control first, then run the command again."
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Detection under the ISA bus mutex, same pattern as the status command.
+fn detect_under_mutex<'a>(
+    dll: &'a PawnDll,
+    isa_mutex: &IsaBusMutex,
+) -> Result<(fanctl_hw::superio::DetectedChip, fanctl_hw::pawnio::PawnModule<'a>), String> {
+    let _lock = isa_mutex
+        .lock(DETECT_MUTEX_TIMEOUT_MS)
+        .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+    detect_nct6687d(dll).map_err(|err| err.to_string())
+}
+
+fn read_channel_locked(
+    nct: &Nct6687D<'_>,
+    isa_mutex: &IsaBusMutex,
+    index: usize,
+) -> Result<fanctl_hw::nct6687d::ChannelState, String> {
+    let _lock = isa_mutex
+        .lock(UPDATE_MUTEX_TIMEOUT_MS)
+        .map_err(|err| format!("cannot acquire the ISA bus mutex: {err}"))?;
+    nct.read_channel(index).map_err(|err| err.to_string())
+}
+
+/// One monitor line: elapsed time, RPM, PWM out %, mode.
+fn print_channel_line(
+    nct: &Nct6687D<'_>,
+    isa_mutex: &IsaBusMutex,
+    index: usize,
+    started: Instant,
+) -> Result<(), String> {
+    let state = read_channel_locked(nct, isa_mutex, index)?;
+    let (header, _) = CHANNELS[index];
+    println!(
+        "t+{:>2}s  {header} (idx {index}): RPM {:>5}  PWM out {:>6}  mode {}",
+        started.elapsed().as_secs(),
+        state.rpm.map_or("-".to_string(), |rpm| rpm.to_string()),
+        state
+            .pwm_out
+            .map_or("-".to_string(), |raw| format!("{:.1}%", fanctl_hw::nct6687d::pwm_percent(raw))),
+        mode_str(state.manual)
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_to_raw_matches_round_times_2_55() {
+        assert_eq!(percent_to_raw(0.0), 0);
+        assert_eq!(percent_to_raw(20.0), 51); // 51.0
+        assert_eq!(percent_to_raw(40.0), 102); // 102.0
+        // 50.0 * 2.55 is 127.49999999999999 in f64, so it rounds down to 127.
+        assert_eq!(percent_to_raw(50.0), 127);
+        assert_eq!(percent_to_raw(100.0), 255); // 255.0
+        assert_eq!(percent_to_raw(33.3), 85); // 84.915 → 85
+        assert_eq!(percent_to_raw(75.5), 193); // 192.525 → 193
+        // Clamped outside 0..=100 (only reachable from unvalidated input).
+        assert_eq!(percent_to_raw(-5.0), 0);
+        assert_eq!(percent_to_raw(150.0), 255);
+    }
+
+    #[test]
+    fn set_request_validation() {
+        // Index bounds.
+        assert!(validate_set_request(0, 40.0, 15).is_ok());
+        assert!(validate_set_request(7, 40.0, 15).is_ok());
+        assert!(validate_set_request(8, 40.0, 15).is_err());
+        assert!(validate_set_request(99, 40.0, 15).is_err());
+        // Percent bounds per channel.
+        assert!(validate_set_request(2, 20.0, 15).is_ok());
+        assert!(validate_set_request(2, 19.9, 15).is_err());
+        assert!(validate_set_request(2, 100.0, 15).is_ok());
+        assert!(validate_set_request(2, 100.1, 15).is_err());
+        // Pump rule: idx 1 needs 50..=100.
+        assert!(validate_set_request(PUMP_INDEX, 49.9, 15).is_err());
+        assert!(validate_set_request(PUMP_INDEX, 50.0, 15).is_ok());
+        assert!(validate_set_request(PUMP_INDEX, 100.0, 15).is_ok());
+        assert!(validate_set_request(PUMP_INDEX, 20.0, 15).is_err());
+        // Non-pump channels may go below 50.
+        assert!(validate_set_request(2, 20.0, 15).is_ok());
+        // Duration bounds.
+        assert!(validate_set_request(2, 40.0, 1).is_ok());
+        assert!(validate_set_request(2, 40.0, MAX_DURATION_SECS).is_ok());
+        assert!(validate_set_request(2, 40.0, 0).is_err());
+        assert!(validate_set_request(2, 40.0, MAX_DURATION_SECS + 1).is_err());
+        // Non-finite percent.
+        assert!(validate_set_request(2, f64::NAN, 15).is_err());
+        assert!(validate_set_request(2, f64::INFINITY, 15).is_err());
+    }
+
+    #[test]
+    fn set_argument_parsing() {
+        let args: Vec<String> = ["2", "40"].iter().map(|s| s.to_string()).collect();
+        let request = parse_set_args(&args).expect("valid minimal set");
+        assert_eq!(request.index, 2);
+        assert_eq!((request.percent, request.raw, request.seconds), (40.0, 102, 15));
+
+        // The pump (idx 1) has its own minimum.
+        let args: Vec<String> = ["1", "80"].iter().map(|s| s.to_string()).collect();
+        let request = parse_set_args(&args).expect("valid pump set");
+        assert_eq!(request.index, 1);
+        assert_eq!(request.raw, 204); // 80.0 * 2.55 = 204.0
+
+        let args: Vec<String> = ["2", "40", "--for", "30"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let request = parse_set_args(&args).expect("valid --for");
+        assert_eq!(request.seconds, 30);
+
+        let args: Vec<String> = ["2", "40", "--for=30"].iter().map(|s| s.to_string()).collect();
+        let request = parse_set_args(&args).expect("valid --for=");
+        assert_eq!(request.seconds, 30);
+
+        // Invalid cases.
+        assert!(parse_set_args(&[]).is_err());
+        assert!(parse_set_args(&["1".to_string()]).is_err());
+        assert!(parse_set_args(&["8".to_string(), "40".to_string()]).is_err());
+        assert!(parse_set_args(&["x".to_string(), "40".to_string()]).is_err());
+        assert!(parse_set_args(&["1".to_string(), "abc".to_string()]).is_err());
+        assert!(parse_set_args(&["1".to_string(), "10".to_string()]).is_err()); // below 20
+        assert!(parse_set_args(&["1".to_string(), "49".to_string()]).is_err()); // pump rule
+        assert!(parse_set_args(&["1".to_string(), "150".to_string()]).is_err()); // above 100
+        assert!(parse_set_args(&["1".to_string(), "40".to_string(), "--for".to_string(), "0".to_string()]).is_err());
+        assert!(parse_set_args(&["1".to_string(), "40".to_string(), "--for".to_string(), "121".to_string()]).is_err());
+        assert!(parse_set_args(&["1".to_string(), "40".to_string(), "--for".to_string()]).is_err());
+        assert!(parse_set_args(&["1".to_string(), "40".to_string(), "extra".to_string()]).is_err());
+    }
+
+    #[test]
+    fn release_argument_parsing() {
+        let args = ["all".to_string()].into_iter().collect::<Vec<String>>();
+        assert_eq!(parse_release_args(&args), Ok(ChannelSelection::All));
+
+        let args = ["2".to_string()].into_iter().collect::<Vec<String>>();
+        assert_eq!(parse_release_args(&args), Ok(ChannelSelection::One(2)));
+
+        assert!(parse_release_args(&[]).is_err());
+        assert!(parse_release_args(&["9".to_string()]).is_err());
+        assert!(parse_release_args(&["-1".to_string()]).is_err());
+        assert!(parse_release_args(&["bogus".to_string()]).is_err());
+        assert!(parse_release_args(&["all".to_string(), "2".to_string()]).is_err());
+    }
+
+    #[test]
+    fn fan_control_process_check_does_not_panic() {
+        // Only exercises the snapshot path; the result depends on the machine.
+        let _ = is_fan_control_running();
+    }
+}

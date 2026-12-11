@@ -1,0 +1,134 @@
+poll_interval_ms = 1000
+
+[[sensor]]
+name = "CPU Avg"
+kind = "time_average"
+source = "cpu_package"
+time_window_seconds = 20
+
+[[sensor]]
+name = "GPU Avg"
+kind = "time_average"
+source = "gpu_core"
+time_window_seconds = 10
+
+[[sensor]]
+name = "CPU+GPU Avg"
+kind = "mix"
+mix_function = "avg"
+sources = ["CPU Avg", "GPU Avg"]
+
+[[sensor]]
+name = "Case Temp"
+kind = "mix"
+mix_function = "max"
+sources = ["CPU+GPU Avg", "GPU Avg"]
+
+[[profile]]
+name = "Radiator"
+sensor = "CPU Avg"
+speed_profile = [[20.0, 25], [55.0, 25], [70.0, 35], [80.0, 45], [88.0, 55], [93.0, 70], [98.0, 100]]
+
+[profile.function]
+step_size_min = 1
+step_size_max = 4
+step_size_min_decreasing = 1
+step_size_max_decreasing = 2
+threshold_hopping = true
+bypass_min_at_extremes = false
+
+[profile.function.kind]
+f_type = "standard"
+deviance = 2.0
+only_downward = false
+response_delay = 3
+deviance_decreasing = 4.0
+response_delay_decreasing = 8
+
+[[profile]]
+name = "Pump"
+sensor = "CPU Avg"
+speed_profile = [[20.0, 60], [65.0, 60], [85.0, 75], [95.0, 100]]
+
+[profile.function]
+step_size_min = 1
+step_size_max = 5
+step_size_min_decreasing = 1
+step_size_max_decreasing = 3
+threshold_hopping = true
+bypass_min_at_extremes = false
+
+[profile.function.kind]
+f_type = "standard"
+deviance = 2.0
+only_downward = false
+response_delay = 3
+deviance_decreasing = 5.0
+response_delay_decreasing = 10
+
+[[profile]]
+name = "Case"
+sensor = "Case Temp"
+speed_profile = [[20.0, 30], [50.0, 30], [60.0, 35], [70.0, 45], [78.0, 58], [85.0, 75], [92.0, 100]]
+
+[profile.function]
+step_size_min = 1
+step_size_max = 4
+step_size_min_decreasing = 1
+step_size_max_decreasing = 2
+threshold_hopping = true
+bypass_min_at_extremes = false
+
+[profile.function.kind]
+f_type = "standard"
+deviance = 2.0
+only_downward = false
+response_delay = 3
+deviance_decreasing = 4.0
+response_delay_decreasing = 8
+
+[[channel]]
+index = 0
+name = "Radiator"
+profile = "Radiator"
+min_duty = 25
+
+[[channel]]
+index = 1
+name = "Pump"
+profile = "Pump"
+min_duty = 58
+
+[[channel]]
+index = 2
+name = "Back"
+profile = "Case"
+min_duty = 30
+
+[[channel]]
+index = 3
+name = "Bottom"
+profile = "Case"
+min_duty = 30
+
+[[channel]]
+index = 4
+name = "SYS_FAN3"
+min_duty = 0
+
+[[channel]]
+index = 5
+name = "Side Middle"
+profile = "Case"
+min_duty = 30
+
+[[channel]]
+index = 6
+name = "Side"
+profile = "Case"
+min_duty = 30
+
+[[channel]]
+index = 7
+name = "SYS_FAN6"
+min_duty = 0

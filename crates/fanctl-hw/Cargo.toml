@@ -1,0 +1,11 @@
+[package]
+name = "fanctl-hw"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+libloading.workspace = true
+nvml-wrapper.workspace = true
+windows-sys.workspace = true

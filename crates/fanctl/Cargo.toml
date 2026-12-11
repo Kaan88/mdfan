@@ -1,0 +1,20 @@
+[package]
+name = "fanctl"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fanctl"
+path = "src/main.rs"
+
+[dependencies]
+fanctl-core = { path = "../fanctl-core" }
+mdshared-app = { workspace = true }
+mdshared-text = { workspace = true }
+mdshared-ui = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
+[lints.clippy]
+all = "warn"

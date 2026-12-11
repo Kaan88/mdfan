@@ -1,0 +1,1327 @@
+//! The fan-control engine, ported from CoolerControl's daemon
+//! (`reference/coolercontrol-src/coolercontrold/daemon/src`, commit `0d73fb9`, GPL-3.0-or-later,
+//! like this whole app): custom sensors (time average, EMA, mix), graph curves and the function
+//! processors (deviance hysteresis, response delay, step limits, threshold hopping, safety
+//! latch, the 100 °C missing-temperature rule).
+//!
+//! Pure logic: no hardware, no async, no allocation per tick in steady state (all history
+//! buffers are preallocated with their capacity from the config; the output is reused). The
+//! daemon feeds [`Inputs`] once per poll interval and writes the returned [`TickOutput`] to the
+//! fans; the UI reads it through [`fill_status`] into a `fanctl_core::status::StatusBlock`.
+//!
+//! Deliberately NOT ported: the device model, repositories, async runtime, Rc/RefCell plumbing,
+//! UIDs and the API. Where CoolerControl's behaviour depends on those, the simplest faithful
+//! equivalent is used and marked with a `NOTE(port):` comment; genuine uncertainties are marked
+//! `TODO(verify):`.
+
+#![forbid(unsafe_code)]
+
+use fanctl_core::config::{Config, FunctionKind, Profile, CHANNEL_COUNT, PUMP_CHANNEL, PUMP_MIN_DUTY};
+use fanctl_core::status::{write_padded, StatusBlock, MAX_SENSORS, NAME_LEN};
+
+mod curve;
+mod functions;
+mod sensors;
+
+use curve::{interpolate_profile, normalize_profile};
+use functions::{
+    calc_window_sizes, identity_pre_process, latch_end, latch_start, standard_post_process,
+    standard_pre_process, threshold_post_process, ChainData, LatchState, StandardState,
+    ThresholdState,
+};
+use sensors::{resolve_sensor_slot, SampleWindow, SensorState};
+
+/// Temperature inputs for one tick; `None` when a reading is missing this tick. A missing
+/// reading is treated as 100 °C downstream (CoolerControl's `EMERGENCY_MISSING_TEMP`), so fans
+/// go up, never down.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Inputs {
+    pub cpu_package: Option<f32>,
+    pub gpu_core: Option<f32>,
+}
+
+/// What the engine wants on one fan header this tick.
+///
+/// For a controlled channel `applied_duty` is always `Some`: it already includes the
+/// function's step decision (a "skip this tick" from the step limiter means the duty the fan is
+/// already holding), then the channel's `min_duty` floor, then the pump floor
+/// (`PUMP_MIN_DUTY` for `PUMP_CHANNEL`), clamped to 0..=100 — so the daemon can simply write it.
+/// Uncontrolled (BIOS) channels are `controlled: false` with everything `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChannelCommand {
+    pub controlled: bool,
+    /// The profile's interpolated duty (before step limits and the floor); `None` only before
+    /// the first computation.
+    pub target_duty: Option<f32>,
+    pub applied_duty: Option<u8>,
+    /// The processor chain produced a duty this tick: CoolerControl would send it to the
+    /// device now. `false` on ticks the hysteresis or step limiter skipped, where
+    /// `applied_duty` only re-states the held duty. The daemon writes the fan when this is set
+    /// (and whenever it has to re-assert control, e.g. after resume).
+    pub write: bool,
+}
+
+/// One tick's results, reused by the engine every tick (no per-tick allocation).
+#[derive(Debug, Clone, Default)]
+pub struct TickOutput {
+    /// The custom sensors in config order as `(name, value)`; the value is `None` only before
+    /// the first tick.
+    pub sensors: Vec<(String, Option<f32>)>,
+    pub channels: [ChannelCommand; CHANNEL_COUNT],
+}
+
+/// NOTE(port): CoolerControl takes a curve's critical temperature and maximum duty from the
+/// device model (`device.info.temp_max` and the channel's `max_duty`) when normalising it, so
+/// every curve is forced up to full duty at the hardware's critical point. This app has no
+/// device model: duties are percent (so 100), and the failsafe point is fixed at 100 °C —
+/// Intel's TjMax and the same value CoolerControl uses for a missing temperature, so every
+/// curve reaches full duty exactly where the emergency path lands.
+/// TODO(verify): confirm 100 °C is also the right failsafe temperature for the GPU core.
+const CRITICAL_TEMP: f64 = 100.0;
+const MAX_DUTY_VALUE: u8 = 100;
+
+/// One configured profile, prepared for the engine: the curve normalised (sorted, monotonic,
+/// with the critical-temperature failsafe point) and its temperature source resolved to a slot
+/// in the engine's per-tick value table.
+struct ProcessedProfile {
+    /// The config definition, kept so `Engine::reconfigure` can keep channel state when a
+    /// profile is unchanged.
+    config: Profile,
+    curve: Vec<(f64, u8)>,
+    /// Slot of `config.sensor`: 0/1 built-ins, `2 + index` a custom sensor. `None` when the
+    /// name resolves to nothing (validation forbids; it fails safe like a missing source).
+    sensor_slot: Option<usize>,
+    /// Seconds per poll, from `poll_interval_ms` (CoolerControl's `poll_rate`, also seconds).
+    poll_rate: f64,
+}
+
+impl ProcessedProfile {
+    fn new(profile: &Profile, poll_rate: f64, sensors: &[SensorState]) -> Self {
+        Self {
+            sensor_slot: resolve_sensor_slot(&profile.sensor, sensors),
+            curve: normalize_profile(&profile.speed_profile, CRITICAL_TEMP, MAX_DUTY_VALUE),
+            config: profile.clone(),
+            poll_rate,
+        }
+    }
+
+    /// A stand-in for CoolerControl test profiles: any function, any curve, reading slot 0
+    /// (`cpu_package`) at a 1 s poll.
+    #[cfg(test)]
+    fn for_tests(function: fanctl_core::config::Function, curve: Vec<(f64, u8)>) -> Self {
+        Self {
+            config: Profile {
+                name: "test-profile".into(),
+                sensor: fanctl_core::config::SOURCE_CPU_PACKAGE.into(),
+                speed_profile: vec![],
+                function,
+            },
+            curve,
+            sensor_slot: Some(0),
+            poll_rate: 1.0,
+        }
+    }
+}
+
+/// One controlled fan header and its cross-tick state: CoolerControl keeps this per scheduled
+/// channel (NOTE(port): keyed by ProfileUID there, per channel here — see `functions.rs`).
+struct ChannelState {
+    profile_index: usize,
+    min_duty: u8,
+    /// Present exactly when the profile's function is `Standard`.
+    standard: Option<StandardState>,
+    threshold: ThresholdState,
+    latch: LatchState,
+    /// The floored duty written last tick — the duty the fan is holding right now.
+    last_written: Option<u8>,
+}
+
+impl ChannelState {
+    fn new(
+        profile_index: usize,
+        min_duty: u8,
+        profile: &ProcessedProfile,
+        poll_rate: f64,
+    ) -> Self {
+        let standard = match &profile.config.function.kind {
+            FunctionKind::Standard { .. } => Some(StandardState::with_windows(calc_window_sizes(
+                &profile.config.function,
+                poll_rate,
+            ))),
+            FunctionKind::Identity => None,
+        };
+        Self {
+            profile_index,
+            min_duty,
+            standard,
+            threshold: ThresholdState::new(),
+            latch: LatchState::new(),
+            last_written: None,
+        }
+    }
+}
+
+/// The engine: built from a [`Config`], ticked once per poll interval, reconfigured in place
+/// when the config file changes.
+pub struct Engine {
+    poll_rate: f64,
+    /// Per-tick value table: slots 0/1 are the built-in sources, `2 + i` the i-th custom
+    /// sensor. Filled at the start of every tick; sensors read earlier slots (config order).
+    values: Vec<Option<f64>>,
+    /// Scratch source list reused by each mix sensor in turn.
+    mix_scratch: Vec<f64>,
+    sensors: Vec<SensorState>,
+    profiles: Vec<ProcessedProfile>,
+    channels: [Option<ChannelState>; CHANNEL_COUNT],
+    output: TickOutput,
+}
+
+impl Engine {
+    pub fn new(config: &Config) -> Self {
+        let poll_rate = f64::from(config.poll_interval_ms) / 1000.0;
+        let mut sensors = Vec::with_capacity(config.sensors.len());
+        for sensor in &config.sensors {
+            // Sensors evaluate in config order and only see built-ins and earlier sensors (the
+            // config validation guarantees every source resolves this way).
+            sensors.push(SensorState::new(
+                sensor.name.clone(),
+                sensor.kind.clone(),
+                poll_rate,
+                &sensors,
+            ));
+        }
+        let profiles: Vec<ProcessedProfile> = config
+            .profiles
+            .iter()
+            .map(|profile| ProcessedProfile::new(profile, poll_rate, &sensors))
+            .collect();
+        let mut channels: [Option<ChannelState>; CHANNEL_COUNT] = std::array::from_fn(|_| None);
+        for channel in &config.channels {
+            let index = usize::from(channel.index);
+            if index >= CHANNEL_COUNT {
+                continue; // validation forbids; leave the header to the BIOS
+            }
+            let Some(profile_index) = channel
+                .profile
+                .as_ref()
+                .and_then(|name| profiles.iter().position(|p| p.config.name == *name))
+            else {
+                continue; // no (or unknown) profile: the BIOS controls this header
+            };
+            channels[index] = Some(ChannelState::new(
+                profile_index,
+                channel.min_duty,
+                &profiles[profile_index],
+                poll_rate,
+            ));
+        }
+        let output = TickOutput {
+            sensors: config
+                .sensors
+                .iter()
+                .map(|sensor| (sensor.name.clone(), None))
+                .collect(),
+            channels: [ChannelCommand::default(); CHANNEL_COUNT],
+        };
+        Self {
+            poll_rate,
+            values: vec![None; 2 + sensors.len()],
+            mix_scratch: Vec::new(),
+            sensors,
+            profiles,
+            channels,
+            output,
+        }
+    }
+
+    /// Rebuilds the engine for a new config, keeping cross-tick state where the definition it
+    /// depends on is unchanged: a sensor's sample window survives when a sensor with the same
+    /// name and the same definition still exists (and its window size is unchanged — a poll
+    /// interval change resizes every window, as CoolerControl's reseed does); a channel's
+    /// function state survives when the channel still exists and its profile is unchanged.
+    /// Everything else starts fresh, which applies right away (the safety latch starts
+    /// triggered), like CoolerControl's `init_state` on a schedule change.
+    pub fn reconfigure(&mut self, config: &Config) {
+        let mut next = Engine::new(config);
+        for sensor in &mut next.sensors {
+            let Some(sample_count) = sensor.window.as_ref().map(SampleWindow::sample_count) else {
+                continue;
+            };
+            let kept = self.sensors.iter().find(|old| {
+                old.name == sensor.name
+                    && old.kind == sensor.kind
+                    && old.window.as_ref().map(SampleWindow::sample_count) == Some(sample_count)
+            });
+            if let Some(old) = kept {
+                sensor.window = old.window.clone();
+            }
+        }
+        for (index, channel) in next.channels.iter_mut().enumerate() {
+            let Some(new_channel) = channel else { continue };
+            let Some(old_channel) = self.channels[index].as_ref() else { continue };
+            let same_profile = self.poll_rate == next.poll_rate
+                && self.profiles[old_channel.profile_index].config
+                    == next.profiles[new_channel.profile_index].config;
+            if same_profile {
+                new_channel.standard = old_channel.standard.clone();
+                new_channel.threshold = old_channel.threshold.clone();
+                new_channel.latch = old_channel.latch.clone();
+                new_channel.last_written = old_channel.last_written;
+            }
+        }
+        *self = next;
+    }
+
+    /// Advances one poll cycle: evaluates the custom sensors in config order (each sees the
+    /// built-in sources and the sensors before it), then runs every controlled channel through
+    /// its profile's processor chain. `now_secs` is the daemon's monotonic clock; the ported
+    /// algorithms schedule by poll-cycle counts (as CoolerControl does), so it is accepted for
+    /// the daemon's use rather than needed for any decision here.
+    ///
+    /// Returns the reused output: copy what you need before the next tick.
+    pub fn tick(&mut self, now_secs: f64, inputs: &Inputs) -> &TickOutput {
+        debug_assert!(now_secs.is_finite(), "the daemon passes a monotonic clock");
+        // A non-finite reading counts as missing, so it fails safe to 100 °C instead of
+        // poisoning averages (CoolerControl's `reported_value` does the same for its sensors).
+        self.values[0] = inputs.cpu_package.filter(|v| v.is_finite()).map(f64::from);
+        self.values[1] = inputs.gpu_core.filter(|v| v.is_finite()).map(f64::from);
+        for index in 0..self.sensors.len() {
+            // Disjoint-field borrows spelled explicitly: the sensor mutates its own window
+            // while reading earlier slots and reusing the mix scratch.
+            let value = SensorState::evaluate(
+                &mut self.sensors[index],
+                &self.values,
+                &mut self.mix_scratch,
+            );
+            let value = if value.is_finite() { value } else { sensors::TEMP_FAILSAFE };
+            self.values[2 + index] = Some(value);
+            self.output.sensors[index].1 = Some(value as f32);
+        }
+        for index in 0..CHANNEL_COUNT {
+            if self.channels[index].is_some() {
+                self.run_channel(index);
+            } else {
+                self.output.channels[index] = ChannelCommand::default();
+            }
+        }
+        &self.output
+    }
+
+    /// CoolerControl's `process_speed_setting` for one channel: the processors run in the same
+    /// order — safety latch, (identity | standard) pre-processor, graph interpolation, duty
+    /// threshold post-processor, standard post-processor, safety latch again.
+    fn run_channel(&mut self, index: usize) {
+        let channel = self.channels[index].as_mut().expect("controlled channel");
+        let profile = &self.profiles[channel.profile_index];
+        let source_value = profile
+            .sensor_slot
+            .and_then(|slot| self.values.get(slot))
+            .copied()
+            .flatten();
+        let mut data = ChainData {
+            profile,
+            temp: None,
+            duty: None,
+            processing_started: false,
+            safety_latch_triggered: false,
+        };
+        latch_start(&mut channel.latch, &mut data);
+        match &profile.config.function.kind {
+            FunctionKind::Identity => identity_pre_process(&mut data, source_value),
+            FunctionKind::Standard { .. } => standard_pre_process(
+                channel
+                    .standard
+                    .as_mut()
+                    .expect("standard state exists for a standard function"),
+                &mut data,
+                source_value,
+            ),
+        }
+        // The graph processor: interpolate the curve at the temp the chain settled on. A
+        // hysteresis hold tick leaves `temp` None; the profile then still targets the duty at
+        // the last accepted temperature (identity functions always carry a temp).
+        let target_duty = match data.temp {
+            Some(temp) => {
+                let duty = interpolate_profile(&profile.curve, temp);
+                data.duty = Some(duty);
+                Some(duty)
+            }
+            None => channel
+                .standard
+                .as_ref()
+                .map(|standard| interpolate_profile(&profile.curve, standard.last_applied_temp)),
+        };
+        threshold_post_process(&mut channel.threshold, &mut data);
+        if let Some(standard) = channel.standard.as_mut() {
+            standard_post_process(standard, data.duty);
+        }
+        latch_end(&mut channel.latch, &mut data);
+        let applied = match data.duty {
+            Some(duty) => {
+                // The function's step decision, then the channel's min_duty floor, then the
+                // pump floor. NOTE(port): CoolerControl has no min-duty floor in the engine
+                // (device-side clamping); the function state tracks the pre-floor duty, so the
+                // floor behaves like a write-time clamp, not like a function input.
+                let mut floored = duty.max(channel.min_duty);
+                if usize::from(PUMP_CHANNEL) == index {
+                    floored = floored.max(PUMP_MIN_DUTY);
+                }
+                channel.last_written = Some(floored);
+                channel.last_written
+            }
+            // The step limiter skipped this tick: the duty the engine wants on the fan now is
+            // the one it is already holding, so `applied` stays writable every tick. The floor
+            // is re-applied so a min_duty raised by a config reload takes effect at once.
+            None => channel.last_written.map(|held| {
+                let mut floored = held.max(channel.min_duty);
+                if usize::from(PUMP_CHANNEL) == index {
+                    floored = floored.max(PUMP_MIN_DUTY);
+                }
+                floored
+            }),
+        };
+        self.output.channels[index] = ChannelCommand {
+            controlled: true,
+            target_duty: target_duty.map(f32::from),
+            applied_duty: applied,
+            write: data.duty.is_some(),
+        };
+    }
+}
+
+/// Fills the engine-owned parts of a shared status block from one tick's output and the tick's
+/// inputs. RPM, `pwm_raw`, `manual`, `state`, `tick` and the times are the daemon's to fill and
+/// are left untouched.
+pub fn fill_status(output: &TickOutput, inputs: &Inputs, block: &mut StatusBlock) {
+    block.cpu_package = inputs.cpu_package.unwrap_or(f32::NAN);
+    block.gpu_core = inputs.gpu_core.unwrap_or(f32::NAN);
+    block.sensor_count = (output.sensors.len().min(MAX_SENSORS)) as u32;
+    for (slot, entry) in block.sensors.iter_mut().enumerate() {
+        match output.sensors.get(slot) {
+            Some((name, value)) => {
+                write_padded(&mut entry.name, name);
+                entry.value = value.unwrap_or(f32::NAN);
+            }
+            None => {
+                entry.name = [0; NAME_LEN];
+                entry.value = f32::NAN;
+            }
+        }
+    }
+    for (command, entry) in output.channels.iter().zip(block.channels.iter_mut()) {
+        entry.controlled = u8::from(command.controlled);
+        entry.target_duty = command.target_duty.unwrap_or(f32::NAN);
+        entry.applied_duty = command.applied_duty.map(f32::from).unwrap_or(f32::NAN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fanctl_core::config::{
+        Channel, CustomSensor, Function, MixFunction, SensorKind, SOURCE_CPU_PACKAGE,
+        SOURCE_GPU_CORE,
+    };
+
+    struct Runner {
+        engine: Engine,
+        seconds: f64,
+    }
+
+    impl Runner {
+        fn new(config: &Config) -> Self {
+            Self { engine: Engine::new(config), seconds: 0.0 }
+        }
+        fn tick(&mut self, cpu: Option<f32>, gpu: Option<f32>) -> &TickOutput {
+            self.seconds += 1.0;
+            self.engine.tick(self.seconds, &Inputs { cpu_package: cpu, gpu_core: gpu })
+        }
+    }
+
+    fn sensor_value(output: &TickOutput, name: &str) -> f32 {
+        output
+            .sensors
+            .iter()
+            .find(|(sensor_name, _)| sensor_name == name)
+            .and_then(|(_, value)| *value)
+            .unwrap_or_else(|| panic!("sensor {name} missing"))
+    }
+
+    /// Consecutive-different values: what CoolerControl's tests see as `set_speeds` writes
+    /// (this engine's `applied_duty` repeats the held duty on skipped ticks).
+    fn dedup(applied: &[u8]) -> Vec<u8> {
+        let mut result = Vec::with_capacity(applied.len());
+        for &duty in applied {
+            if result.last() != Some(&duty) {
+                result.push(duty);
+            }
+        }
+        result
+    }
+
+    /// One profile on channel 0 reading `cpu_package`, no floors — the shape of CoolerControl's
+    /// `engine/tests.rs` scenarios.
+    fn flat_engine(curve: Vec<(f32, u8)>, function: Function) -> Engine {
+        Engine::new(&Config {
+            poll_interval_ms: 1000,
+            sensors: vec![],
+            profiles: vec![Profile {
+                name: "Test Profile".into(),
+                sensor: SOURCE_CPU_PACKAGE.into(),
+                speed_profile: curve,
+                function,
+            }],
+            channels: vec![Channel {
+                index: 0,
+                name: "fan1".into(),
+                profile: Some("Test Profile".into()),
+                min_duty: 0,
+            }],
+        })
+    }
+
+    fn run_ticks(engine: &mut Engine, cpu_temps: &[Option<f32>]) -> Vec<u8> {
+        let mut seconds = 0.0;
+        let mut applied = Vec::with_capacity(cpu_temps.len());
+        for &temp in cpu_temps {
+            seconds += 1.0;
+            let output = engine.tick(seconds, &Inputs { cpu_package: temp, gpu_core: Some(30.0) });
+            applied.push(
+                output.channels[0]
+                    .applied_duty
+                    .expect("a controlled channel always has a duty"),
+            );
+        }
+        applied
+    }
+
+    /// Per tick, the duty CoolerControl would have written (`None` = no write), so tests can
+    /// assert on writes as its `set_speeds` tests do.
+    fn run_ticks_writes(engine: &mut Engine, cpu_temps: &[Option<f32>]) -> Vec<Option<u8>> {
+        let mut seconds = 0.0;
+        cpu_temps
+            .iter()
+            .map(|&temp| {
+                seconds += 1.0;
+                let output = engine.tick(seconds, &Inputs { cpu_package: temp, gpu_core: Some(30.0) });
+                let command = output.channels[0];
+                command.write.then(|| command.applied_duty.expect("a write carries a duty"))
+            })
+            .collect()
+    }
+
+    fn standard_function(response_delay: u8, deviance: f32, only_downward: bool) -> Function {
+        standard_function_with_steps(response_delay, deviance, only_downward, 2, 100)
+    }
+
+    fn standard_function_with_steps(
+        response_delay: u8,
+        deviance: f32,
+        only_downward: bool,
+        step_size_min: u8,
+        step_size_max: u8,
+    ) -> Function {
+        Function {
+            step_size_min,
+            step_size_max,
+            kind: FunctionKind::Standard {
+                deviance: Some(deviance),
+                only_downward: Some(only_downward),
+                response_delay: Some(response_delay),
+                deviance_decreasing: None,
+                response_delay_decreasing: None,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn standard_function_with_asymmetric_steps(
+        response_delay: u8,
+        deviance: f32,
+        only_downward: bool,
+        step_size_min: u8,
+        step_size_max: u8,
+        step_size_min_decreasing: u8,
+        step_size_max_decreasing: u8,
+    ) -> Function {
+        Function {
+            step_size_min,
+            step_size_max,
+            step_size_min_decreasing,
+            step_size_max_decreasing,
+            kind: FunctionKind::Standard {
+                deviance: Some(deviance),
+                only_downward: Some(only_downward),
+                response_delay: Some(response_delay),
+                deviance_decreasing: None,
+                response_delay_decreasing: None,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn latch_counter(engine: &Engine) -> u8 {
+        engine.channels[0]
+            .as_ref()
+            .expect("channel 0 controlled")
+            .latch
+            .no_duty_set_counter
+    }
+
+    // ---- Ports of CoolerControl engine/tests.rs scenarios ----
+
+    #[test]
+    fn test_simple_profile_speeds() {
+        let mut engine = flat_engine(vec![(30.0, 50), (50.0, 75), (70.0, 100)], Function::default());
+        let applied = run_ticks(&mut engine, &[Some(30.0), Some(50.0), Some(70.0)]);
+        assert_eq!(dedup(&applied), vec![50, 75, 100]);
+    }
+
+    #[test]
+    fn test_initial_application() {
+        let mut engine = flat_engine(vec![(30.0, 50), (50.0, 75), (70.0, 100)], Function::default());
+        let applied = run_ticks(&mut engine, &[Some(50.0)]);
+        assert_eq!(dedup(&applied), vec![75]);
+    }
+
+    /// CoolerControl's `test_safety_latch_fires`: with the duty settled, the latch fires after
+    /// 30 skipped ticks and the duty is written again. The rewrite carries the same value, so
+    /// the observable here is the latch counter (the value-visible variant is
+    /// `test_safety_latch_fires_despite_duty_thresholds`).
+    #[test]
+    fn test_safety_latch_fires() {
+        let mut engine = flat_engine(vec![(30.0, 50), (50.0, 75), (70.0, 100)], Function::default());
+        let applied = run_ticks(&mut engine, &[Some(50.0); 30]);
+        assert!(applied.iter().all(|&duty| duty == 75));
+        assert_eq!(latch_counter(&engine), 29, "30 ticks minus the first application");
+        let applied = run_ticks(&mut engine, &[Some(50.0), Some(50.0)]);
+        assert!(applied.iter().all(|&duty| duty == 75));
+        assert_eq!(latch_counter(&engine), 0, "tick 32 fired the latch and reset the counter");
+    }
+
+    #[test]
+    fn test_safety_latch_fires_despite_duty_thresholds() {
+        // The safety latch applies whatever duty is due, so the target duty is hit even if
+        // it's 1% away from the currently applied duty.
+        let function = Function { step_size_min: 5, step_size_max: 10, ..Default::default() };
+        let mut engine = flat_engine(vec![(30.0, 50), (50.0, 75), (100.0, 100)], function);
+        let mut temps = vec![Some(30.0)];
+        temps.extend(std::iter::repeat_n(Some(32.0), 31));
+        let applied = run_ticks(&mut engine, &temps);
+        assert_eq!(dedup(&applied), vec![50, 53]);
+    }
+
+    #[test]
+    fn test_duty_thresholds() {
+        let function = Function { step_size_min: 5, step_size_max: 10, ..Default::default() };
+        let mut engine = flat_engine(vec![(30.0, 50), (50.0, 75), (100.0, 100)], function);
+        let mut temps = vec![Some(30.0), Some(31.0), Some(32.0), Some(33.0), Some(34.0)];
+        temps.extend([Some(50.0), Some(65.0), Some(80.0), Some(95.0)]);
+        temps.extend(std::iter::repeat_n(Some(95.0), 16));
+        let applied = run_ticks(&mut engine, &temps);
+        assert_eq!(dedup(&applied), vec![50, 55, 65, 75, 85, 95]);
+    }
+
+    #[test]
+    fn test_standard_function_zero_delay_response() {
+        let function = standard_function(0, 2.0, false);
+        let mut engine =
+            flat_engine(vec![(20.0, 25), (40.0, 50), (60.0, 75), (80.0, 100)], function);
+        let applied = run_ticks(&mut engine, &[Some(40.0)]);
+        assert_eq!(
+            dedup(&applied),
+            vec![50],
+            "with response_delay=0, speed should apply on first cycle"
+        );
+    }
+
+    #[test]
+    fn test_standard_function_delay_respected() {
+        let function = standard_function(3, 2.0, false);
+        let mut engine =
+            flat_engine(vec![(20.0, 25), (40.0, 50), (60.0, 75), (80.0, 100)], function);
+        let applied = run_ticks(&mut engine, &[Some(20.0), Some(60.0), Some(60.0), Some(60.0)]);
+        let changes = dedup(&applied);
+        assert_eq!(changes.first(), Some(&25), "first cycle should apply initial temp speed");
+        assert_eq!(changes.last(), Some(&75), "speed should change after response delay");
+    }
+
+    #[test]
+    fn test_standard_function_spike_normalization() {
+        let function = standard_function(3, 2.0, false);
+        let mut engine =
+            flat_engine(vec![(20.0, 25), (40.0, 50), (60.0, 75), (80.0, 100)], function);
+        let mut temps = vec![Some(40.0), Some(40.0), Some(40.0), Some(40.0)];
+        temps.extend([Some(44.0), Some(41.0), Some(41.0)]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(50), "warmup applies 50% right away");
+        assert!(
+            writes[4..].iter().all(Option::is_none),
+            "spike normalization should prevent any write: {writes:?}"
+        );
+    }
+
+    // ---- mdfan: separate up/down values and the "held for the whole window" rule ----
+
+    fn directional_function(delay_up: u8, delay_down: u8, deviance_up: f32, deviance_down: f32) -> Function {
+        Function {
+            kind: FunctionKind::Standard {
+                deviance: Some(deviance_up),
+                only_downward: Some(false),
+                response_delay: Some(delay_up),
+                deviance_decreasing: Some(deviance_down),
+                response_delay_decreasing: Some(delay_down),
+            },
+            ..Default::default()
+        }
+    }
+
+    const LINEAR_CURVE: [(f32, u8); 4] = [(20.0, 25), (40.0, 50), (60.0, 75), (80.0, 100)];
+
+    #[test]
+    fn a_spike_that_ended_within_the_delay_is_never_applied() {
+        // CoolerControl's oldest-reading rule applies this 2 s spike one tick after it ended
+        // (the stack is [80, 80, 40] then); Fan Control's response time does the same.
+        let mut engine = flat_engine(LINEAR_CURVE.to_vec(), standard_function(3, 2.0, false));
+        let mut temps = vec![Some(40.0); 4];
+        temps.extend([Some(80.0), Some(80.0)]);
+        temps.extend(vec![Some(40.0); 6]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(50));
+        assert!(writes[1..].iter().all(Option::is_none), "the spike must not reach the fan: {writes:?}");
+    }
+
+    #[test]
+    fn noise_flipping_sides_of_the_band_is_never_applied() {
+        // ±3 °C around 60 with a 2 °C band: each reading is outside the band, but never on the
+        // same side for the whole 3 s window.
+        let mut engine = flat_engine(LINEAR_CURVE.to_vec(), standard_function(3, 2.0, false));
+        let mut temps = vec![Some(60.0); 4];
+        temps.extend([63.0, 57.0, 63.0, 57.0, 63.0, 57.0, 63.0, 57.0].map(Some));
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(75));
+        assert!(writes[1..].iter().all(Option::is_none), "noise must not reach the fan: {writes:?}");
+    }
+
+    #[test]
+    fn rises_and_falls_wait_for_their_own_delay() {
+        let mut engine = flat_engine(LINEAR_CURVE.to_vec(), directional_function(3, 8, 2.0, 2.0));
+        let mut temps = vec![Some(40.0); 4];
+        temps.extend(vec![Some(60.0); 3]);
+        temps.extend(vec![Some(40.0); 10]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(50));
+        assert!(writes[1..6].iter().all(Option::is_none), "{writes:?}");
+        assert_eq!(writes[6], Some(75), "the rise applies once it held for 3 s");
+        assert!(writes[7..14].iter().all(Option::is_none), "the fall waits 8 s: {writes:?}");
+        assert_eq!(writes[14], Some(50), "the fall applies once it held for 8 s");
+        assert!(writes[15..].iter().all(Option::is_none), "{writes:?}");
+    }
+
+    #[test]
+    fn rises_and_falls_use_their_own_band() {
+        // 2 °C band up, 4 °C down, no delay: +3 follows, -3 holds, -5 follows.
+        let mut engine = flat_engine(LINEAR_CURVE.to_vec(), directional_function(1, 1, 2.0, 4.0));
+        let writes = run_ticks_writes(&mut engine, &[Some(50.0), Some(53.0), Some(50.0), Some(48.0)]);
+        assert_eq!(writes[0], Some(63), "50 °C on the curve");
+        assert_eq!(writes[1], Some(66), "a 3 °C rise is outside the 2 °C band");
+        assert_eq!(writes[2], None, "a 3 °C fall is inside the 4 °C band");
+        assert_eq!(writes[3], Some(60), "a 5 °C fall is outside it");
+    }
+
+    #[test]
+    fn a_rise_applies_the_level_that_held_not_the_newest_reading() {
+        // Readings 55, 54, 58 after a settled 40: with a 3 s window the rise is accepted on
+        // the third high reading, at the lowest of the window (54 °C), not the newest.
+        let mut engine = flat_engine(LINEAR_CURVE.to_vec(), standard_function(3, 2.0, false));
+        let mut temps = vec![Some(40.0); 4];
+        temps.extend([Some(55.0), Some(54.0), Some(58.0)]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[6], Some(68), "54 °C on the curve");
+    }
+
+    #[test]
+    fn unset_decreasing_values_fall_back_to_the_common_ones() {
+        let explicit = directional_function(3, 3, 2.0, 2.0);
+        let mut fallback = explicit.clone();
+        if let FunctionKind::Standard { deviance_decreasing, response_delay_decreasing, .. } = &mut fallback.kind {
+            *deviance_decreasing = None;
+            *response_delay_decreasing = None;
+        }
+        let mut temps = vec![Some(40.0); 4];
+        temps.extend(vec![Some(60.0); 4]);
+        temps.extend([Some(57.0), Some(57.0), Some(57.0), Some(50.0), Some(50.0), Some(50.0)]);
+        let a = run_ticks_writes(&mut flat_engine(LINEAR_CURVE.to_vec(), explicit), &temps);
+        let b = run_ticks_writes(&mut flat_engine(LINEAR_CURVE.to_vec(), fallback), &temps);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_only_downward_delays_decrease() {
+        // The duty-based bypass must not fire on a drop: the target duty is lower
+        // than the current duty, so the hysteresis delay is respected.
+        let function = standard_function_with_steps(5, 2.0, true, 2, 100);
+        let mut engine = flat_engine(vec![(20.0, 25), (50.0, 50), (90.0, 100)], function);
+        let mut temps = vec![Some(80.0); 7];
+        temps.extend(vec![Some(50.0); 5]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(88), "warmup applies the 80C target right away");
+        assert!(
+            writes[7..=10].iter().all(Option::is_none),
+            "no write before the response delay elapsed: {writes:?}"
+        );
+        assert_eq!(writes[11], Some(50), "duty matches the profile target at 50C after the delay");
+    }
+
+    #[test]
+    fn test_only_downward_no_oscillation_with_temp_noise() {
+        // The bypass requires target_duty >= last_duty + step_min, so noise that creates duty
+        // diffs below step_min is filtered out.
+        let function = standard_function_with_steps(3, 2.0, true, 5, 100);
+        let mut engine = flat_engine(vec![(20.0, 25), (50.0, 50), (90.0, 100)], function);
+        let mut temps = vec![Some(80.0); 5];
+        temps.extend(vec![Some(50.0); 5]);
+        temps.extend([51.0, 49.0, 52.0, 48.0, 50.0, 51.0, 49.0, 50.0, 52.0, 50.0].map(Some));
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[..10].iter().flatten().last(), Some(&50), "settled on 50% after the drop");
+        assert!(
+            writes[10..].iter().all(Option::is_none),
+            "temp noise should not cause any write: {:?}",
+            &writes[10..]
+        );
+    }
+
+    #[test]
+    fn test_standard_function_continues_stepping_up_with_small_steps() {
+        // Issue #602: with a max step of 1% the ramp must advance one step per cycle once the
+        // temp is accepted, instead of waiting on the 30 second safety latch.
+        // Two cycles flush the hysteresis stack, the third accepts 75C and steps, and from
+        // there every cycle steps exactly +1%.
+        let function = standard_function_with_asymmetric_steps(3, 2.0, false, 1, 1, 1, 1);
+        let mut engine = flat_engine(vec![(40.0, 30), (60.0, 45), (75.0, 65), (85.0, 100)], function);
+        let mut temps = vec![Some(45.0); 10];
+        temps.extend(vec![Some(75.0); 60]);
+        let applied = run_ticks(&mut engine, &temps);
+        assert_eq!(applied[0], 34, "the 45C target of 34% applies on the first cycle");
+        assert_eq!(&applied[10..=11], &[34, 34], "the stack holds while 75C is not yet accepted");
+        assert_eq!(applied[12], 35, "then the limiter takes its first 1% step");
+        for index in 12..42 {
+            assert_eq!(
+                applied[index + 1],
+                applied[index] + 1,
+                "every step must be exactly the 1% max increasing step at index {index}"
+            );
+        }
+        assert_eq!(applied[69], 65, "the ramp settles exactly on the 75C target");
+    }
+
+    #[test]
+    fn test_standard_function_continues_stepping_down_with_small_steps() {
+        // Issue #602, downward: 1% max decreasing step, one step per cycle.
+        let function = standard_function_with_asymmetric_steps(3, 2.0, false, 1, 100, 1, 1);
+        let mut engine = flat_engine(vec![(40.0, 30), (60.0, 45), (75.0, 65), (85.0, 100)], function);
+        let mut temps = vec![Some(75.0); 6];
+        temps.extend(vec![Some(45.0); 20]);
+        let applied = run_ticks(&mut engine, &temps);
+        assert_eq!(applied[0], 65, "the 75C target of 65% applies on the first cycle");
+        assert_eq!(&applied[6..=7], &[65, 65], "the stack holds while 45C is not yet accepted");
+        assert_eq!(applied[8], 64, "then the limiter takes its first 1% step down");
+        for index in 8..25 {
+            assert_eq!(
+                applied[index + 1],
+                applied[index] - 1,
+                "every step must be exactly the 1% max decreasing step at index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_standard_function_stops_stepping_at_target() {
+        // The 31 step ramp gets far more cycles than it needs and must settle exactly.
+        let function = standard_function_with_asymmetric_steps(3, 2.0, false, 1, 100, 1, 1);
+        let mut engine = flat_engine(vec![(40.0, 30), (60.0, 45), (75.0, 65), (85.0, 100)], function);
+        let mut temps = vec![Some(75.0); 6];
+        temps.extend(vec![Some(45.0); 100]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        let ramp: Vec<u8> = writes[6..].iter().flatten().copied().collect();
+        assert_eq!(ramp.last().copied(), Some(34), "ramp must settle exactly on the 45C target");
+        assert!(
+            ramp.iter().all(|duty| (34..65).contains(duty)),
+            "every ramp write lies between the two targets: {ramp:?}"
+        );
+        assert!(
+            ramp.windows(2).all(|window| window[1] <= window[0]),
+            "a downward ramp must never step back up: {ramp:?}"
+        );
+    }
+
+    #[test]
+    fn test_standard_function_holds_within_deadband_when_not_clamped() {
+        // Without a max clamp the limiter reaches the target in a single write, so a later
+        // temp drift inside the deviance band must apply nothing at all.
+        let function = standard_function_with_steps(3, 2.0, false, 1, 100);
+        let mut engine = flat_engine(vec![(40.0, 30), (60.0, 45), (75.0, 65), (85.0, 100)], function);
+        let mut temps = vec![Some(60.0); 6];
+        temps.extend(vec![Some(61.0); 20]);
+        let writes = run_ticks_writes(&mut engine, &temps);
+        assert_eq!(writes[0], Some(45), "warmup applies 45% right away");
+        assert!(
+            writes[6..].iter().all(Option::is_none),
+            "drift inside the deviance band must not write anything: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn test_bypass_min_at_extremes_reaches_100_below_min_diff() {
+        // step_size_min=20 so a +5 final jump would normally be filtered.
+        let function = Function {
+            step_size_min: 20,
+            step_size_max: 100,
+            bypass_min_at_extremes: true,
+            ..Default::default()
+        };
+        let mut engine = flat_engine(vec![(20.0, 0), (80.0, 95), (90.0, 100)], function);
+        let applied = run_ticks(&mut engine, &[Some(80.0), Some(90.0), Some(90.0), Some(90.0)]);
+        assert_eq!(
+            dedup(&applied),
+            vec![95, 100],
+            "bypass should let the fan reach exactly 100% despite step_size_min=20"
+        );
+    }
+
+    // ---- Scenario tests on Config::balanced() ----
+
+    #[test]
+    fn sensors_report_in_config_order() {
+        let mut runner = Runner::new(&Config::balanced());
+        let output = runner.tick(Some(40.0), Some(40.0));
+        let names: Vec<&str> = output.sensors.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["CPU Avg", "GPU Avg", "CPU+GPU Avg", "Case Temp"]);
+    }
+
+    #[test]
+    fn balanced_constant_40_settles_at_the_curve_low_duties() {
+        let mut runner = Runner::new(&Config::balanced());
+        for _ in 0..40 {
+            runner.tick(Some(40.0), Some(40.0));
+        }
+        let output = runner.tick(Some(40.0), Some(40.0));
+        let radiator = &output.channels[0];
+        assert!(radiator.controlled);
+        assert_eq!(radiator.target_duty, Some(25.0), "the curve's low duty at 40C");
+        assert_eq!(radiator.applied_duty, Some(25), "the min_duty floor of 25");
+        let pump = &output.channels[1];
+        assert_eq!(pump.target_duty, Some(60.0));
+        assert_eq!(pump.applied_duty, Some(60));
+        for index in [2usize, 3, 5, 6] {
+            let case = &output.channels[index];
+            assert_eq!(case.target_duty, Some(30.0), "channel {index}");
+            assert_eq!(case.applied_duty, Some(30), "channel {index} at the case floor");
+        }
+        for index in [4usize, 7] {
+            let bios = &output.channels[index];
+            assert!(!bios.controlled, "channel {index}");
+            assert_eq!(bios.target_duty, None);
+            assert_eq!(bios.applied_duty, None);
+        }
+        assert!((sensor_value(output, "CPU Avg") - 40.0).abs() < 1e-4);
+        assert!((sensor_value(output, "Case Temp") - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn balanced_step_from_40_to_90_rises_at_most_step_size_max_and_reaches_the_curve() {
+        let config = Config::balanced();
+        let mut runner = Runner::new(&config);
+        for _ in 0..40 {
+            runner.tick(Some(40.0), Some(40.0));
+        }
+        let (mut previous_radiator, mut previous_pump) = (25u8, 60u8);
+        for _ in 0..240 {
+            let tick = runner.tick(Some(90.0), Some(40.0));
+            let radiator = tick.channels[0].applied_duty.expect("applied");
+            assert!(
+                radiator <= previous_radiator + 4,
+                "radiator rose {previous_radiator} -> {radiator} in one tick (step_size_max is 4)"
+            );
+            let pump = tick.channels[1].applied_duty.expect("applied");
+            assert!(
+                pump <= previous_pump + 5,
+                "pump rose {previous_pump} -> {pump} in one tick (step_size_max is 5)"
+            );
+            previous_radiator = radiator;
+            previous_pump = pump;
+        }
+        let output = runner.tick(Some(90.0), Some(40.0));
+        let cpu_avg = f64::from(sensor_value(output, "CPU Avg"));
+        assert!(
+            (89.0..=90.0).contains(&cpu_avg),
+            "the CPU average should have reached ~90C, got {cpu_avg}"
+        );
+        let radiator = &output.channels[0];
+        let radiator_applied = radiator.applied_duty.expect("applied");
+        assert_eq!(
+            radiator.target_duty,
+            Some(f32::from(radiator_applied)),
+            "settled on its own target"
+        );
+        // The deviance deadband holds the accepted temperature up to ~2C (plus one stack slot)
+        // behind the live average, so "reaching the curve" means the settled duty sits between
+        // the curve duty at that accepted temperature and the curve duty at the average.
+        let curve = normalize_profile(&config.profiles[0].speed_profile, CRITICAL_TEMP, MAX_DUTY_VALUE);
+        let lower = interpolate_profile(&curve, (cpu_avg - 3.0).max(20.0));
+        let upper = interpolate_profile(&curve, cpu_avg);
+        assert!(
+            radiator_applied >= lower && radiator_applied <= upper,
+            "settled at {radiator_applied}; the curve band over the average is {lower}..{upper}"
+        );
+        let pump = &output.channels[1];
+        let pump_applied = pump.applied_duty.expect("applied");
+        assert_eq!(pump.target_duty, Some(f32::from(pump_applied)));
+        let pump_curve =
+            normalize_profile(&config.profiles[1].speed_profile, CRITICAL_TEMP, MAX_DUTY_VALUE);
+        let pump_lower = interpolate_profile(&pump_curve, (cpu_avg - 3.0).max(20.0));
+        let pump_upper = interpolate_profile(&pump_curve, cpu_avg);
+        assert!(
+            pump_applied >= pump_lower && pump_applied <= pump_upper,
+            "pump settled at {pump_applied}; its curve band is {pump_lower}..{pump_upper}"
+        );
+    }
+
+    #[test]
+    fn balanced_dropping_back_falls_at_most_step_size_max_decreasing() {
+        let config = Config::balanced();
+        let mut runner = Runner::new(&config);
+        for _ in 0..40 {
+            runner.tick(Some(40.0), Some(40.0));
+        }
+        let mut previous_radiator = 0u8;
+        let mut previous_pump = 0u8;
+        for _ in 0..240 {
+            let tick = runner.tick(Some(90.0), Some(40.0));
+            previous_radiator = tick.channels[0].applied_duty.expect("applied");
+            previous_pump = tick.channels[1].applied_duty.expect("applied");
+        }
+        assert!(previous_radiator > 25, "the hot phase must have raised the radiator");
+        for _ in 0..300 {
+            let tick = runner.tick(Some(40.0), Some(40.0));
+            let radiator = tick.channels[0].applied_duty.expect("applied");
+            assert!(
+                previous_radiator <= radiator + 2,
+                "radiator fell {previous_radiator} -> {radiator} in one tick (step_size_max_decreasing is 2)"
+            );
+            let pump = tick.channels[1].applied_duty.expect("applied");
+            assert!(
+                previous_pump <= pump + 3,
+                "pump fell {previous_pump} -> {pump} in one tick (step_size_max_decreasing is 3)"
+            );
+            previous_radiator = radiator;
+            previous_pump = pump;
+        }
+        let output = runner.tick(Some(40.0), Some(40.0));
+        let radiator = &output.channels[0];
+        assert_eq!(radiator.target_duty, Some(25.0), "back at the curve's low duty");
+        assert_eq!(radiator.applied_duty, Some(25));
+        let pump = &output.channels[1];
+        assert_eq!(pump.target_duty, Some(60.0));
+        assert_eq!(pump.applied_duty, Some(60));
+    }
+
+    #[test]
+    fn balanced_deviance_holds_the_duty_for_small_wiggles() {
+        let mut runner = Runner::new(&Config::balanced());
+        for _ in 0..60 {
+            runner.tick(Some(60.0), Some(60.0));
+        }
+        let settled = runner.tick(Some(60.0), Some(60.0));
+        assert_eq!(settled.channels[0].applied_duty, Some(28), "the 60C curve duty");
+        let mut wiggle = true;
+        for _ in 0..12 {
+            let cpu = if wiggle { 61.0 } else { 59.0 };
+            wiggle = !wiggle;
+            let output = runner.tick(Some(cpu), Some(cpu));
+            assert_eq!(
+                output.channels[0].applied_duty,
+                Some(28),
+                "a ±1C wiggle is inside the 2C deviance and must not move the duty"
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_missing_cpu_drives_the_cpu_channels_up() {
+        let mut runner = Runner::new(&Config::balanced());
+        for _ in 0..30 {
+            runner.tick(Some(60.0), Some(50.0));
+        }
+        let settled = runner.tick(Some(60.0), Some(50.0));
+        let radiator_before = settled.channels[0].applied_duty.expect("applied");
+        let case_before = settled.channels[2].applied_duty.expect("applied");
+        let mut previous_radiator = radiator_before;
+        for _ in 0..60 {
+            let tick = runner.tick(None, Some(50.0));
+            let radiator = tick.channels[0].applied_duty.expect("applied");
+            assert!(
+                radiator >= previous_radiator,
+                "with the CPU reading missing, fans go up, never down"
+            );
+            previous_radiator = radiator;
+        }
+        let output = runner.tick(None, Some(50.0));
+        assert_eq!(sensor_value(output, "CPU Avg"), 100.0, "the missing temperature is 100C");
+        let radiator = &output.channels[0];
+        assert_eq!(radiator.target_duty, Some(100.0), "100C is the top of the curve");
+        assert_eq!(radiator.applied_duty, Some(100));
+        assert_eq!(output.channels[1].applied_duty, Some(100), "the pump also follows CPU Avg");
+        let case = &output.channels[2];
+        // Case Temp = max(CPU+GPU Avg, GPU Avg) = max((100+50)/2, 50) = 75, curve duty 53.
+        assert_eq!(case.target_duty, Some(53.0));
+        assert_eq!(case.applied_duty, Some(53));
+        assert!(case.applied_duty.expect("applied") > case_before, "the case fans were driven up as well");
+        assert!(radiator_before < 100);
+    }
+
+    #[test]
+    fn min_duty_and_pump_floors_hold() {
+        let config = Config {
+            poll_interval_ms: 1000,
+            sensors: vec![],
+            profiles: vec![Profile {
+                name: "Flat".into(),
+                sensor: SOURCE_CPU_PACKAGE.into(),
+                speed_profile: vec![(0.0, 0), (150.0, 0)],
+                function: Function::default(),
+            }],
+            channels: vec![
+                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30 },
+                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0 },
+                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0 },
+            ],
+        };
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(Some(20.0), Some(20.0));
+        // The normalised curve is [(0,0), (100,100)]: the failsafe point turns the flat curve
+        // into a ramp, so 20C interpolates to 20%.
+        let fan = &output.channels[0];
+        assert_eq!(fan.target_duty, Some(20.0));
+        assert_eq!(fan.applied_duty, Some(30), "the channel min_duty floor of 30");
+        let pump = &output.channels[1];
+        assert_eq!(pump.target_duty, Some(20.0));
+        assert_eq!(pump.applied_duty, Some(50), "the pump floor applies even with min_duty 0");
+        assert!(!output.channels[2].controlled);
+    }
+
+    #[test]
+    fn a_raised_min_duty_applies_on_hold_ticks_after_a_reload() {
+        let mut config = Config {
+            poll_interval_ms: 1000,
+            sensors: vec![],
+            profiles: vec![Profile {
+                name: "Flat".into(),
+                sensor: SOURCE_CPU_PACKAGE.into(),
+                speed_profile: vec![(0.0, 0), (150.0, 0)],
+                function: Function::default(),
+            }],
+            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30 }],
+        };
+        let mut runner = Runner::new(&config);
+        assert!(runner.tick(Some(20.0), None).channels[0].write);
+        let held = runner.tick(Some(20.0), None).channels[0];
+        assert!(!held.write, "an unchanged duty is not rewritten");
+        assert_eq!(held.applied_duty, Some(30));
+        config.channels[0].min_duty = 40;
+        runner.engine.reconfigure(&config);
+        let held = runner.tick(Some(20.0), None).channels[0];
+        assert!(!held.write, "the profile is unchanged, so its state (and the hold) survives");
+        assert_eq!(held.applied_duty, Some(40), "the raised floor applies without waiting for a write");
+    }
+
+    #[test]
+    fn a_non_finite_reading_fails_safe_instead_of_poisoning_the_average() {
+        let mut runner = Runner::new(&Config::balanced());
+        for _ in 0..5 {
+            runner.tick(Some(40.0), Some(40.0));
+        }
+        let output = runner.tick(Some(f32::NAN), Some(f32::INFINITY));
+        for sensor in &output.sensors {
+            let value = sensor.1.expect("every sensor reports after a tick");
+            assert!(value.is_finite(), "sensor {} reported {value}", sensor.0);
+        }
+        // Treated as missing: a time average skips the empty slot (it only fails safe to 100 C
+        // once its whole window is empty), as CoolerControl does.
+        let output = runner.tick(Some(40.0), Some(40.0));
+        let cpu_avg = sensor_value(output, "CPU Avg");
+        assert!((cpu_avg - 40.0).abs() < 1e-6, "the NaN tick was skipped, not averaged in: {cpu_avg}");
+    }
+
+    #[test]
+    fn reconfigure_keeps_sensor_averages_when_sensors_are_unchanged() {
+        let config = Config::balanced();
+        let mut runner = Runner::new(&config);
+        for _ in 0..15 {
+            runner.tick(Some(60.0), Some(50.0));
+        }
+        // Same config: the CPU Avg window (15 samples of 60.0) must survive the reconfigure.
+        runner.engine.reconfigure(&config);
+        let output = runner.tick(Some(61.0), Some(50.0));
+        let cpu_avg = sensor_value(output, "CPU Avg");
+        assert!(
+            (cpu_avg - 60.0625).abs() < 1e-3,
+            "a kept window averages the new reading into the old ones, got {cpu_avg}"
+        );
+        // A changed definition rebuilds the window, which starts from the current reading.
+        let mut changed = Config::balanced();
+        changed.sensors[0].kind =
+            SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 5 };
+        runner.engine.reconfigure(&changed);
+        let output = runner.tick(Some(62.0), Some(50.0));
+        assert!(
+            (sensor_value(output, "CPU Avg") - 62.0).abs() < 1e-4,
+            "a changed sensor starts a fresh window"
+        );
+    }
+
+    // ---- Ports of the custom-sensors-repo failsafe tests ----
+
+    fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
+        Config { poll_interval_ms: 1000, sensors, profiles: vec![], channels: vec![] }
+    }
+
+    #[test]
+    fn time_average_with_no_samples_reports_the_failsafe() {
+        let config = sensor_only_config(vec![CustomSensor {
+            name: "CPU Avg".into(),
+            kind: SensorKind::TimeAverage {
+                source: SOURCE_CPU_PACKAGE.into(),
+                time_window_seconds: 5,
+            },
+        }]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(None, None);
+        assert_eq!(sensor_value(output, "CPU Avg"), 100.0);
+    }
+
+    #[test]
+    fn ema_with_no_samples_reports_the_failsafe() {
+        let config = sensor_only_config(vec![CustomSensor {
+            name: "GPU EMA".into(),
+            kind: SensorKind::ExponentialMovingAvg {
+                source: SOURCE_GPU_CORE.into(),
+                time_window_seconds: 5,
+            },
+        }]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(None, None);
+        assert_eq!(sensor_value(output, "GPU EMA"), 100.0);
+    }
+
+    #[test]
+    fn ema_with_a_present_source_reports_a_real_value() {
+        let config = sensor_only_config(vec![CustomSensor {
+            name: "GPU EMA".into(),
+            kind: SensorKind::ExponentialMovingAvg {
+                source: SOURCE_GPU_CORE.into(),
+                time_window_seconds: 10,
+            },
+        }]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(None, Some(70.0));
+        let value = sensor_value(output, "GPU EMA");
+        assert_ne!(value, 100.0, "EMA must not failsafe on a present source");
+        assert!((0.0..=70.0).contains(&value), "EMA must be bounded by input range, got {value}");
+    }
+
+    #[test]
+    fn mix_with_a_missing_source_reports_the_failsafe() {
+        // Delta over the one remaining source would silently be 0, so a missing source must
+        // short-circuit to the failsafe instead.
+        let config = sensor_only_config(vec![CustomSensor {
+            name: "Delta".into(),
+            kind: SensorKind::Mix {
+                mix_function: MixFunction::Delta,
+                sources: vec![SOURCE_CPU_PACKAGE.into(), SOURCE_GPU_CORE.into()],
+            },
+        }]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(Some(70.0), None);
+        assert_eq!(sensor_value(output, "Delta"), 100.0);
+    }
+
+    #[test]
+    fn mix_avg_reports_the_source_average() {
+        let config = sensor_only_config(vec![CustomSensor {
+            name: "Mix".into(),
+            kind: SensorKind::Mix {
+                mix_function: MixFunction::Avg,
+                sources: vec![SOURCE_CPU_PACKAGE.into(), SOURCE_GPU_CORE.into()],
+            },
+        }]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(Some(70.0), Some(50.0));
+        assert!((sensor_value(output, "Mix") - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_sensor_reads_the_sensors_before_it() {
+        let config = sensor_only_config(vec![
+            CustomSensor {
+                name: "GPU Avg".into(),
+                kind: SensorKind::TimeAverage {
+                    source: SOURCE_GPU_CORE.into(),
+                    time_window_seconds: 5,
+                },
+            },
+            CustomSensor {
+                name: "Max".into(),
+                kind: SensorKind::Mix {
+                    mix_function: MixFunction::Max,
+                    sources: vec![SOURCE_CPU_PACKAGE.into(), "GPU Avg".into()],
+                },
+            },
+        ]);
+        let mut runner = Runner::new(&config);
+        let output = runner.tick(Some(70.0), Some(50.0));
+        assert!((sensor_value(output, "GPU Avg") - 50.0).abs() < 1e-4);
+        assert!((sensor_value(output, "Max") - 70.0).abs() < 1e-4);
+    }
+
+    // ---- fill_status ----
+
+    #[test]
+    fn fill_status_maps_outputs_into_the_status_block() {
+        let mut runner = Runner::new(&Config::balanced());
+        let output = runner.tick(Some(40.0), Some(40.0));
+        let inputs = Inputs { cpu_package: Some(40.0), gpu_core: Some(40.0) };
+        let mut block = StatusBlock::default();
+        fill_status(output, &inputs, &mut block);
+        assert_eq!(block.cpu_package, 40.0);
+        assert_eq!(block.gpu_core, 40.0);
+        assert_eq!(block.sensor_count, 4);
+        let sensors: Vec<_> = block.sensors().collect();
+        assert_eq!(sensors[0].0, "CPU Avg");
+        assert!((sensors[0].1 - 40.0).abs() < 1e-4);
+        assert_eq!(sensors[3].0, "Case Temp");
+        assert_eq!(block.channels[0].controlled, 1);
+        assert_eq!(block.channels[0].target_duty, 25.0);
+        assert_eq!(block.channels[0].applied_duty, 25.0);
+        assert_eq!(block.channels[4].controlled, 0, "SYS_FAN3 is the BIOS's");
+        assert!(block.channels[4].target_duty.is_nan());
+        assert!(block.channels[4].applied_duty.is_nan());
+        // Daemon-owned fields stay untouched.
+        assert_eq!(block.channels[0].rpm, 0);
+        assert_eq!(block.channels[0].pwm_raw, 0);
+        assert_eq!(block.channels[0].manual, 0);
+        assert_eq!(block.tick, 0);
+        assert_eq!(block.state(), fanctl_core::status::EngineState::Starting);
+    }
+
+    #[test]
+    fn fill_status_marks_missing_inputs_as_nan() {
+        let mut runner = Runner::new(&Config::balanced());
+        let output = runner.tick(None, None);
+        let mut block = StatusBlock::default();
+        fill_status(output, &Inputs { cpu_package: None, gpu_core: None }, &mut block);
+        assert!(block.cpu_package.is_nan());
+        assert!(block.gpu_core.is_nan());
+        assert_eq!(sensor_value(output, "CPU Avg"), 100.0, "sensors still fail safe");
+    }
+}

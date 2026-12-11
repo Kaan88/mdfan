@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "mdfan-mockups"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "mdfan-mockups"
+path = "src/main.rs"
+
+# The same toolkit pin the root workspace uses. A package of its own, so the
+# mockups are not part of fanctl-poc's build.
+[dependencies]
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }

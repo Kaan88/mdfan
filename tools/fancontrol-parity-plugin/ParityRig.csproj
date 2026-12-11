@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Fan Control plugin for the parity check (GPL-3.0-or-later, part of mdfan).
+    Build: dotnet build -c Release -p:FanControlDir="<folder containing FanControl.exe>"
+    It compiles against Fan Control's public plugin API (FanControl.Plugins.dll). Fan Control loads each plugin in an
+    isolated context that resolves from the plugin's own folder, so the API dll is copied next to the plugin (as the
+    HWInfo plugin does); without it the plugin's types fail to load and Fan Control's whole initialisation fails.
+  -->
+  <PropertyGroup>
+    <!-- .NET Framework 4.8, like Fan Control's own HWInfo plugin: the layout known to load. -->
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FanControl.MdfanParity</AssemblyName>
+    <RootNamespace>MdfanParity</RootNamespace>
+    <FanControlDir Condition="'$(FanControlDir)' == ''">C:\Program Files (x86)\FanControl</FanControlDir>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanControl.Plugins">
+      <HintPath>$(FanControlDir)\Plugins\HWInfo\FanControl.Plugins.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

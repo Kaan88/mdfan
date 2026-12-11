@@ -699,6 +699,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        calls: Calls,
         cpu: Option<f32>,
         gpu: Option<f32>,
         fan_control: bool,
@@ -710,15 +711,28 @@ mod tests {
         ops: Vec<Op>,
     }
 
+    /// Board calls during the measured interval. Driver costs below assume an idle EC,
+    /// a healthy Intel/NVIDIA pair and no errors, retries or ownership changes.
+    #[derive(Default)]
+    struct Calls {
+        cpu: u32,
+        gpu: u32,
+        snapshots: u32,
+        process_checks: u32,
+    }
+
     impl Board for Fake {
         type Saved = u8;
         fn cpu_temp(&mut self) -> Option<f32> {
+            self.calls.cpu += 1;
             self.cpu
         }
         fn gpu_temp(&mut self, _now: Instant) -> Option<f32> {
+            self.calls.gpu += 1;
             self.gpu
         }
         fn snapshot(&mut self) -> Option<Snapshot> {
+            self.calls.snapshots += 1;
             (!self.busy).then(|| Snapshot {
                 channels: std::array::from_fn(|index| fanctl_hw::chip::ChannelReading {
                     rpm: Some(if self.stopped & (1 << index) == 0 { 900 } else { 0 }),
@@ -748,6 +762,7 @@ mod tests {
             Ok(())
         }
         fn fan_control_running(&mut self) -> bool {
+            self.calls.process_checks += 1;
             self.fan_control
         }
     }
@@ -807,6 +822,32 @@ mod tests {
 
     fn warm() -> Fake {
         Fake { cpu: Some(50.0), gpu: Some(45.0), ..Fake::default() }
+    }
+
+    #[test]
+    #[ignore = "measures steady-state daemon ticks on the fake Z790 board"]
+    fn perf_fake_ticks() {
+        let mut run = Run::new(warm());
+        let history = HistoryBlock::boxed();
+        let mut status = StatusBlock::default();
+        let mut tick = || {
+            run.secs += 1;
+            let block = run.daemon.tick(run.now(), run.secs * 1000, Some(&history));
+            // SAFETY: status is private writable memory in place of the mapped section.
+            unsafe { fanctl_core::status::publish(&mut status, block) };
+            std::hint::black_box(run.daemon.tray_text());
+            std::hint::black_box(run.daemon.take_stall_alerts());
+        };
+        // Exclude initial ownership, history reset and curve warmup.
+        for _ in 0..100 { tick(); }
+        let n = crate::perf::measure("fake daemon + status/history + tooltip", 100000, tick);
+        let calls = &run.daemon.board.calls;
+        let per_tick = |count: u32| f64::from(count - 100) / f64::from(n);
+        let snapshots = per_tick(calls.snapshots);
+        println!("per tick: process checks {}, ISA wait/release pairs {}, modeled EC IOCTLs {}, MSR IOCTLs {}, NVML calls {}",
+                 per_tick(calls.process_checks), snapshots, 125.0 * snapshots,
+                 2.0 * per_tick(calls.cpu), 2.0 * per_tick(calls.gpu));
+        assert_eq!(run.ops().len(), 2 * CONTROLLED.len(), "only the initial takes and writes");
     }
 
     /// The example config controls 0, 1, 2, 3 and 4; 5, 6 and 7 stay with the BIOS.

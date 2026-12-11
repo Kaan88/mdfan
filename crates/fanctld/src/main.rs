@@ -16,6 +16,8 @@ mod config_file;
 mod daemon;
 mod log;
 mod procs;
+#[cfg(test)]
+mod perf;
 mod shm;
 mod task;
 mod tray;

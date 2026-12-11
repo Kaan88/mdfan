@@ -48,6 +48,8 @@ pub struct ConfigFile {
     accepted: Option<Name>,
     io_failures: u32,
     reported: Option<String>,
+    #[cfg(test)]
+    content_reads: u32,
 }
 
 impl ConfigFile {
@@ -64,6 +66,8 @@ impl ConfigFile {
             accepted: None,
             io_failures: 0,
             reported: None,
+            #[cfg(test)]
+            content_reads: 0,
         }
     }
 
@@ -118,6 +122,8 @@ impl ConfigFile {
             }
             self.initialized = true;
         }
+        #[cfg(test)]
+        { self.content_reads += 1; }
         let name = match store.active() {
             Ok(name) => name,
             Err(error) => {
@@ -141,6 +147,8 @@ impl ConfigFile {
             self.io_failures = 0;
             return None;
         }
+        #[cfg(test)]
+        { self.content_reads += 1; }
         match read_config(file, self.board) {
             Ok(config) => {
                 self.seen = Some((name.clone(), stamp));
@@ -190,6 +198,20 @@ mod tests {
     fn set_modified(path: &Path, time: SystemTime) {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "times two real config polls per one-second control tick"]
+    fn perf_config_poll() {
+        let temp = TempStore::new("perf");
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(Configurations::new(temp.0.clone())));
+        assert!(file.initial().2.is_none());
+        file.content_reads = 0;
+        let n = crate::perf::measure("two unchanged config polls", 10000, || {
+            assert!(file.poll().is_none());
+            assert!(file.poll().is_none());
+        });
+        println!("file content reads/tick: {}", f64::from(file.content_reads) / f64::from(n));
     }
 
     #[test]

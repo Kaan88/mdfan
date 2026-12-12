@@ -376,9 +376,7 @@ impl FanApp {
             // Reported by the elevated waiter after the window closed for the update: open on
             // Settings once so the result is the first thing shown. Later starts check for
             // updates as usual.
-            self.settings.status = failed;
-            self.settings.error = true;
-            self.page = super::Page::Settings;
+            self.show_update_failure(failed);
             return;
         }
         if !self.settings.can_update() {
@@ -391,6 +389,14 @@ impl FanApp {
             Ok(false) => {}
             Err(err) => self.settings.save_error = Some(format!("Could not save window settings. {err}")),
         }
+    }
+
+    /// Shows a failed standalone update on Settings, switching pages the normal way so the
+    /// navigation, focus and per-page state follow.
+    fn show_update_failure(&mut self, message: String) {
+        self.settings.status = message;
+        self.settings.error = true;
+        self.go_to_page(super::Page::Settings);
     }
 
     /// Whether this failed-update record has not been shown yet; it is marked as shown. If the
@@ -521,9 +527,7 @@ impl FanApp {
 impl FanApp {
     /// What `check_updates_at_start` shows when `update-result.txt` holds `record`.
     pub fn show_update_record_for_test(&mut self, record: &str) {
-        self.settings.status = update::failed_update_for_test(record).expect("a failed-update record");
-        self.settings.error = true;
-        self.page = super::Page::Settings;
+        self.show_update_failure(update::failed_update_for_test(record).expect("a failed-update record"));
     }
 }
 
@@ -532,6 +536,16 @@ mod tests {
     use super::*;
     use crate::demo::DemoStatus;
     use fanctl_core::config::Config;
+
+    #[test]
+    fn a_failed_update_opens_settings_through_the_navigation() {
+        let config = Config::example();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.show_update_record_for_test("version=9.9.9\r\nexit=1\r\n");
+        assert_eq!(app.page, super::super::Page::Settings);
+        assert_eq!(app.rail.selected(), Some(super::super::Page::Settings.index() as u32));
+        assert!(app.settings.error && app.settings.status.contains("Setup exited with code 1"));
+    }
 
     #[test]
     fn a_pending_draft_disables_update_handoff_until_reverted() {

@@ -106,8 +106,9 @@ impl Board for RealBoard {
     fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError> {
         // The writer lease is held for the whole engine run, so no other mdfan writer changes
         // the mask or these headers meanwhile.
+        // A busy bus says nothing about the headers: not checked yet, retried.
         let _guard = self.isa.lock(RESTORE_MUTEX_MS)
-            .map_err(|error| ReconcileError::Failed(format!("the bus is busy: {error}")))?;
+            .map_err(|error| ReconcileError::Deferred(format!("the bus is busy: {error}")))?;
         let mask = fanctl_core::ownership::pending()
             .map_err(|error| ReconcileError::Failed(format!("reading recovery records: {error}")))?;
         // Like a first manual write: never while Fan Control runs or cannot be ruled out.

@@ -145,7 +145,8 @@ pub type Reconciled = Vec<(usize, Result<(), String>)>;
 /// Why reconciliation did not hand anything back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileError {
-    /// Not attempted, nothing written; retried later (Fan Control running or not ruled out).
+    /// Not attempted, nothing written; retried later (the bus was busy, or Fan Control is
+    /// running or could not be ruled out).
     Deferred(String),
     /// The recovery records could not be read.
     Failed(String),
@@ -1020,6 +1021,8 @@ mod tests {
         restore_waits: Vec<(usize, Duration)>,
         /// The next this many restores fail.
         failing_restores: u32,
+        /// Reconciliation cannot get the bus lock.
+        reconcile_bus_busy: bool,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -1092,6 +1095,9 @@ mod tests {
             Ok(())
         }
         fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError> {
+            if self.reconcile_bus_busy {
+                return Err(ReconcileError::Deferred("the bus is busy".into()));
+            }
             if self.records_unreadable {
                 return Err(ReconcileError::Failed("reading recovery records: access denied".into()));
             }
@@ -2134,5 +2140,23 @@ mod tests {
         assert_eq!(run.board().recorded, 1 << 6);
         let block = *run.daemon.shutdown("test");
         assert!(block.message().contains("not checked (the process scan was incomplete)"), "{}", block.message());
+    }
+
+    #[test]
+    fn a_busy_bus_at_the_first_reconcile_is_waiting_not_recovery() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, reconcile_bus_busy: true, ..warm() });
+        for _ in 0..3 {
+            let status = run.tick();
+            assert_eq!(status.state(), EngineState::Starting, "{}", status.message());
+            assert!(status.message().contains("the bus is busy"), "{}", status.message());
+            let fresh = StatusBlock { pid: 7, tick: 1, unix_ms: 10, ..status };
+            assert_eq!(crate::task::startup_result(&fresh, None, 0), None, "install keeps waiting");
+        }
+        assert!(!run.daemon.tray_text().contains("recovery needed"));
+        assert!(run.ops().is_empty());
+        run.board().reconcile_bus_busy = false;
+        run.ticks(6);
+        assert!(run.ops().contains(&Op::Release(6)));
+        assert_eq!(run.tick().state(), EngineState::Running);
     }
 }

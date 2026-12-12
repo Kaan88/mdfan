@@ -146,7 +146,7 @@ pub fn install() -> Result<String, String> {
     ))
 }
 
-fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32>, since: u64) -> Option<Result<(), String>> {
+pub(crate) fn startup_result(block: &fanctl_core::status::StatusBlock, previous: Option<u32>, since: u64) -> Option<Result<(), String>> {
     use fanctl_core::status::EngineState;
     if block.tick == 0 || block.pid == 0 || Some(block.pid) == previous || block.unix_ms < since { return None; }
     match block.state() {
@@ -201,6 +201,8 @@ mod tests {
         b.state = EngineState::Failed as u32;
         b.set_message("Configuration unavailable. Fans remain on BIOS control. Cannot access configurations with user rights: desktop shell is unavailable");
         assert!(startup_result(&b, None, 50).is_none(), "the shell may still be starting");
+        b.set_message("Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator.");
+        assert!(startup_result(&b, None, 50).unwrap().is_err(), "an unconfirmed header is a refusal");
         b.set_message("Unsupported board");
         assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));
     }

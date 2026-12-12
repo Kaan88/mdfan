@@ -54,11 +54,20 @@ pub struct DemoStatus {
     /// The stable demo recording, including the hour before the window opened.
     history: Option<Box<HistoryBlock>>,
     phase: u64,
+    /// The hand-back record the window reads while the engine is off.
+    hand_back: Result<u32, String>,
 }
 
 impl DemoStatus {
     pub fn new(config: Config) -> Self {
         Self::losing(config, None, 0)
+    }
+
+    /// The same engine, with `record` as the hand-back record the window reads while it is off.
+    #[cfg(test)]
+    pub fn with_hand_back(mut self, record: Result<u32, String>) -> Self {
+        self.hand_back = record;
+        self
     }
 
     /// The same engine, with the hardware reading `reading` missing from tick `at` on.
@@ -83,6 +92,7 @@ impl DemoStatus {
             mode: Mode::Controlling,
             identify: [0; CHANNEL_COUNT],
             lost: reading.map(|reading| (reading, at)),
+            hand_back: Ok(0),
             history: None,
             phase: 0,
         }
@@ -344,6 +354,10 @@ impl StatusSource for DemoStatus {
             history.push((self.tick + self.phase) as u32, self.history_sample(&block, &sensors), None, false);
         }
         Some(block)
+    }
+
+    fn hand_back(&mut self) -> Result<u32, String> {
+        self.hand_back.clone()
     }
 
     fn poll_history(&mut self, pid: Option<u32>, copy: &mut History) -> bool {

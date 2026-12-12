@@ -65,6 +65,8 @@ const PAGE_ICONS: [&str; 5] = [ui::GAUGE, ui::CURVE, glyph::CHIP, glyph::MIXER, 
 
 /// How long the window shows a command as sent before it gives up waiting for the engine.
 const WAIT: Duration = Duration::from_secs(3);
+/// How often the hand-back record is read again while the engine is off.
+const HAND_BACK_EVERY: Duration = Duration::from_secs(3);
 
 /// Results from background work.
 #[derive(Debug)]
@@ -500,6 +502,8 @@ pub struct FanApp {
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
     start_error: Option<String>,
+    /// The hand-back record, read while the engine is off and left no message, and when.
+    hand_back: Option<(Result<u32, String>, Instant)>,
     pause_sent: Option<Instant>,
     resume_sent: Option<Instant>,
     identify_sent: [Option<Instant>; CHANNEL_COUNT],
@@ -607,6 +611,7 @@ impl FanApp {
             overview: Overview::default(),
             starting: false,
             start_error: None,
+            hand_back: None,
             pause_sent: None,
             resume_sent: None,
             identify_sent: [None; CHANNEL_COUNT],
@@ -1391,6 +1396,7 @@ impl FanApp {
             pausing: self.pause_sent.is_some(),
             resuming: self.resume_sent.is_some(),
             unconfirmed: self.configurations.as_ref().is_some_and(|m| m.revision != 0) && !self.saved_accepted(),
+            hand_back: self.hand_back.as_ref().map(|(record, _)| record.as_ref().copied().map_err(String::as_str)),
         };
         self.overview = logic::overview(&live, &mut self.hist);
     }
@@ -2387,6 +2393,18 @@ impl FanApp {
         } else {
             self.identify_sent = [None; CHANNEL_COUNT];
         }
+        self.read_hand_back(&view, now);
+    }
+
+    /// Reads the hand-back record while the engine is off and left no message: at once when
+    /// it goes off, then every [`HAND_BACK_EVERY`]. Forgotten while an engine publishes, so the
+    /// next stop reads it afresh.
+    fn read_hand_back(&mut self, view: &EngineView, now: Instant) {
+        if *view != EngineView::Off || logic::stopped_message(self.status.as_ref()).is_some() {
+            self.hand_back = None;
+        } else if self.hand_back.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= HAND_BACK_EVERY) {
+            self.hand_back = Some((self.source.hand_back(), now));
+        }
     }
 
     // ---- the frame ----------------------------------------------------------------------------
@@ -3299,6 +3317,47 @@ mod tests {
         for summary in ["Header ownership unconfirmed", "Check header ownership", "8 of 8 on mdfan control"] {
             assert!(caption_w + 16.0 + p.measure(Face::Ui, 12.0, summary) <= head.w, "{summary}");
         }
+    }
+
+    /// With no engine and every header of the board in the hand-back record, the banner that
+    /// names them all keeps its action inside the bar and the Overview inside the minimum window.
+    #[test]
+    fn the_longest_hand_back_banner_fits_the_minimum_window() {
+        let all = (1u32 << fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI.headers.len()) - 1;
+        let demo = DemoStatus::new(Config::example()).with_hand_back(Ok(all));
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(demo), None)
+            .with_configurations(None, fanctl_core::configurations::Name::default());
+        app.step_for_test(None, logic::unix_now_ms());
+        let bar = app.overview.banner.clone().unwrap();
+        assert!(bar.message.starts_with("CPU_FAN, PUMP_FAN, SYS_FAN1,"), "{}", bar.message);
+        assert!(bar.message.contains(", and SYS_FAN6 may still be under manual control."));
+        let (w, h) = (logic::MIN_W, logic::MIN_H);
+        let mut bmp = Bitmap::new(w as u32, h as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let l = Layout::compute(&mut p, &app, w, h);
+        let action = l.banner_action.expect("the Start the engine button is laid out");
+        assert!(l.banner.contains(action.x, action.y) && l.banner.contains(action.right() - 0.5, action.bottom() - 0.5));
+        assert!(l.tiles[0].y >= l.banner.bottom(), "the banner runs into the tiles");
+        assert!(l.fan_card.bottom() <= h, "the fan card is pushed past the window");
+    }
+
+    /// The window reads the hand-back record only while the engine is off and left no message,
+    /// and forgets it once an engine publishes.
+    #[test]
+    fn the_hand_back_record_is_read_only_while_the_engine_is_off() {
+        let demo = DemoStatus::new(Config::example()).with_hand_back(Ok(1 << 6));
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(demo), None)
+            .with_configurations(None, fanctl_core::configurations::Name::default());
+        let now = logic::unix_now_ms();
+        app.poll_for_test(now);
+        assert!(app.hand_back.is_none());
+        assert!(app.overview.banner.is_none());
+        app.step_for_test(None, now + 1000);
+        assert!(matches!(app.hand_back, Some((Ok(64), _))));
+        assert!(app.overview.banner.as_ref().unwrap().message.starts_with("SYS_FAN5 may still be under manual control."));
+        app.poll_for_test(now + 2000);
+        assert!(app.hand_back.is_none());
     }
 
     /// At the host's minimum window and at the default size, every page's cards and controls

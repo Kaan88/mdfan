@@ -786,6 +786,34 @@ pub struct Live<'a> {
     /// A saved configuration is known and the engine's status does not acknowledge it yet, so
     /// `config` may not be what the engine runs.
     pub unconfirmed: bool,
+    /// The engine's durable hand-back record (`PendingHeaders`): a mask of header indices that
+    /// may still be under manual control, 0 when every header is confirmed on BIOS control, or
+    /// why it could not be read. Read only while the engine is off and left no message.
+    pub hand_back: Option<Result<u32, &'a str>>,
+}
+
+/// The Overview's message for a stopped engine that left none: every header is confirmed on
+/// BIOS control.
+pub const OFF_ON_BIOS: &str = "The fans are on the motherboard's own control.";
+
+/// The Overview's message for a stopped engine that left none, when the hand-back record could
+/// not be read.
+pub const OFF_UNCONFIRMED: &str =
+    "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.";
+
+/// The headers a nonzero hand-back record names, by their board names ("header 9" past the
+/// board's last), and what to do about them. The engine hands every recorded header back and
+/// confirms BIOS control on its first tick, before it controls anything.
+pub fn recorded_message(headers: &[Header], mask: u32) -> String {
+    let names: Vec<String> = (0..32)
+        .filter(|index| mask & (1 << index) != 0)
+        .map(|index| headers.get(index).map_or_else(|| format!("header {index}"), |header| header.name.to_string()))
+        .collect();
+    let them = if names.len() == 1 { "it" } else { "them" };
+    format!(
+        "{} may still be under manual control. Start the engine to hand {them} back, or run `fanctl-poc release all` as administrator.",
+        join_names(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    )
 }
 
 /// The banner the Overview shows, if any. The engine's own troubles come first; a lost sensor
@@ -793,7 +821,8 @@ pub struct Live<'a> {
 pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
     let config = live.config;
     let stopped = stopped_message(live.status);
-    let default_off = "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.";
+    // With no word from the engine, the durable hand-back record says where the headers are.
+    let calm = stopped.is_none() && live.hand_back == Some(Ok(0));
     let off = |severity, title: String, message: String| Banner {
         severity,
         title,
@@ -804,7 +833,7 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
         EngineView::Off if live.starting => off(
             Severity::Warning,
             "Starting the engine\u{2026}".into(),
-            stopped.unwrap_or_else(|| default_off.into()),
+            stopped.unwrap_or_else(|| if calm { OFF_ON_BIOS } else { OFF_UNCONFIRMED }.into()),
         ),
         EngineView::Off if live.start_error.is_some() => off(
             Severity::Error,
@@ -812,9 +841,14 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
             live.start_error.unwrap_or_default().into(),
         ),
         EngineView::Off => off(
-            Severity::Warning,
+            if calm { Severity::Info } else { Severity::Warning },
             "The engine is not running".into(),
-            stopped.unwrap_or_else(|| default_off.into()),
+            match (stopped, live.hand_back) {
+                (Some(message), _) => message,
+                (None, Some(Ok(0))) => OFF_ON_BIOS.into(),
+                (None, Some(Ok(mask))) => recorded_message(live.headers, mask),
+                (None, _) => OFF_UNCONFIRMED.into(),
+            },
         ),
         EngineView::Failed(message) => Banner {
             severity: Severity::Error,

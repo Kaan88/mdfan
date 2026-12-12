@@ -40,6 +40,13 @@ pub trait StatusSource {
     fn command(&mut self, command: Command) -> Result<(), String> {
         engine::post(command)
     }
+
+    /// The engine's durable hand-back record (`HKLM\SOFTWARE\mdfan` `PendingHeaders`): the mask
+    /// of headers that may still be under manual control, 0 when none. Read only; any user may
+    /// read it. The demo has its own.
+    fn hand_back(&mut self) -> Result<u32, String> {
+        fanctl_core::ownership::pending().map_err(|error| error.to_string())
+    }
 }
 
 /// The engine's shared memory, opened lazily.

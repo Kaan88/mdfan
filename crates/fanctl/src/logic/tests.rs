@@ -92,6 +92,7 @@ fn live<'a>(
         pausing: false,
         resuming: false,
         unconfirmed: false,
+        hand_back: None,
     }
 }
 
@@ -276,14 +277,90 @@ fn the_badge_names_the_state_and_is_absent_without_an_engine() {
 #[test]
 fn a_dead_engine_is_offered_a_start() {
     let config = Config::example();
-    let bar = banner(&live(&config, None, &EngineView::Off, &NO_WATCH), &[]).unwrap();
+    for hand_back in [None, Some(Ok(0)), Some(Ok(1 << 6)), Some(Err("access denied"))] {
+        let live = Live { hand_back, ..live(&config, None, &EngineView::Off, &NO_WATCH) };
+        let bar = banner(&live, &[]).unwrap();
+        assert_eq!(bar.title, "The engine is not running");
+        let action = bar.action.unwrap();
+        assert_eq!(action.label, "Start the engine");
+        assert_eq!(action.what, BannerAction::StartEngine);
+        assert_eq!(action.what.kind(), ActionKind::Accent);
+    }
+}
+
+#[test]
+fn a_dead_engine_without_a_readable_hand_back_record_leaves_ownership_unconfirmed() {
+    let config = Config::example();
+    for hand_back in [None, Some(Err("access denied"))] {
+        let live = Live { hand_back, ..live(&config, None, &EngineView::Off, &NO_WATCH) };
+        let bar = banner(&live, &[]).unwrap();
+        assert_eq!(bar.severity, Severity::Warning);
+        assert_eq!(bar.message, "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.");
+    }
+}
+
+#[test]
+fn a_dead_engine_with_every_header_handed_back_is_calm() {
+    let config = Config::example();
+    let live = Live { hand_back: Some(Ok(0)), ..live(&config, None, &EngineView::Off, &NO_WATCH) };
+    let bar = banner(&live, &[]).unwrap();
+    assert_eq!(bar.severity, Severity::Info);
+    assert_eq!(bar.title, "The engine is not running");
+    assert_eq!(bar.message, "The fans are on the motherboard's own control.");
+    // Starting from there: the same calm message, under the starting title.
+    let bar = banner(&Live { starting: true, ..live }, &[]).unwrap();
+    assert_eq!(bar.title, "Starting the engine\u{2026}");
+    assert_eq!(bar.message, "The fans are on the motherboard's own control.");
+}
+
+#[test]
+fn a_dead_engine_with_recorded_headers_names_them() {
+    let config = Config::example();
+    let mask = (1 << 3) | (1 << 6);
+    let live = Live { hand_back: Some(Ok(mask)), ..live(&config, None, &EngineView::Off, &NO_WATCH) };
+    let bar = banner(&live, &[]).unwrap();
     assert_eq!(bar.severity, Severity::Warning);
     assert_eq!(bar.title, "The engine is not running");
+    assert_eq!(
+        bar.message,
+        "SYS_FAN2 and SYS_FAN5 may still be under manual control. Start the engine to hand them back, \
+         or run `fanctl-poc release all` as administrator."
+    );
+    assert_eq!(
+        recorded_message(TEST_BOARD.headers, 1 << 1),
+        "PUMP_FAN may still be under manual control. Start the engine to hand it back, \
+         or run `fanctl-poc release all` as administrator."
+    );
+    assert!(recorded_message(TEST_BOARD.headers, (1 << 7) | (1 << 9)).starts_with("SYS_FAN6 and header 9 may"));
+    // While it starts, the engine is about to hand them back: the generic text, not "start it".
+    let bar = banner(&Live { starting: true, ..live }, &[]).unwrap();
     assert_eq!(bar.message, "Header ownership is unconfirmed. After a forced stop, check the headers with the recovery tool.");
-    let action = bar.action.unwrap();
-    assert_eq!(action.label, "Start the engine");
-    assert_eq!(action.what, BannerAction::StartEngine);
-    assert_eq!(action.what.kind(), ActionKind::Accent);
+}
+
+#[test]
+fn the_engines_stop_message_wins_over_the_hand_back_record() {
+    let config = Config::example();
+    let mut block = running(NOW);
+    block.state = EngineState::Stopped as u32;
+    block.set_message("1 header could not be handed back; see the log");
+    for hand_back in [None, Some(Ok(0)), Some(Ok(1 << 6)), Some(Err("access denied"))] {
+        let live = Live { hand_back, ..live(&config, Some(&block), &EngineView::Off, &NO_WATCH) };
+        let bar = banner(&live, &[]).unwrap();
+        assert_eq!(bar.severity, Severity::Warning);
+        assert_eq!(bar.message, "1 header could not be handed back; see the log");
+    }
+}
+
+#[test]
+fn a_failed_start_says_why_whatever_the_hand_back_record() {
+    let config = Config::example();
+    let live = Live {
+        hand_back: Some(Ok(0)),
+        start_error: Some("schtasks could not be started"),
+        ..live(&config, None, &EngineView::Off, &NO_WATCH)
+    };
+    let bar = banner(&live, &[]).unwrap();
+    assert_eq!((bar.severity, bar.message.as_str()), (Severity::Error, "schtasks could not be started"));
 }
 
 #[test]

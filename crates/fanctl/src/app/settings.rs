@@ -13,10 +13,11 @@ use crate::pawnio::{self, Decision, Installed};
 use crate::{update, window_settings};
 
 const APPEARANCE_OPTIONS: [Backdrop; 3] = [Backdrop::Acrylic, Backdrop::Mica, Backdrop::Off];
-pub(super) const TARGETS: [T; 11] = [
+pub(super) const TARGETS: [T; 12] = [
     T::Backdrop(Backdrop::Acrylic),
     T::Backdrop(Backdrop::Mica),
     T::Backdrop(Backdrop::Off),
+    T::StartEngineOnOpen,
     T::AutoUpdates,
     T::InstallUpdate,
     T::CheckUpdates,
@@ -33,6 +34,12 @@ const STATUS_SIZE: f32 = 13.0;
 const STATUS_TOP: f32 = 85.0;
 const STATUS_TOP_FIXED: f32 = 53.0;
 const STATUS_BOTTOM: f32 = 14.0;
+/// The Engine card: its height and its toggle row's centre inside it.
+const ENGINE_H: f32 = 92.0;
+const ENGINE_ROW: f32 = 62.0;
+const ENGINE_TITLE: &str = "Start the engine when this window opens";
+const ENGINE_HELP: &str = "If it is not running. An Exit from the tray stays in effect while the window is open.";
+
 /// The PawnIO row under the update controls: its title's baseline and its detail's top.
 const PAWNIO_TITLE: f32 = 24.0;
 const PAWNIO_DETAIL: f32 = 32.0;
@@ -123,21 +130,33 @@ pub(super) struct State {
     pawnio_installing: Option<pawnio::Version>,
     /// The last install's result, or why it could not start: text and whether it is an error.
     pawnio_note: Option<(String, bool)>,
+    /// This start shows the result of an update or a PawnIO install that no window showed yet.
+    pub(super) result_at_start: bool,
+    /// How far the page is scrolled, in pixels from its top.
+    pub scroll: f32,
 }
 
 impl State {
     fn can_update(&self) -> bool {
         !self.managed && !self.demo
     }
+
+    /// Update or PawnIO work this window knows of: an install it runs, or a result it opened
+    /// with. Either leaves starting the engine to the person reading it.
+    pub(super) fn update_work_at_start(&self) -> bool {
+        self.result_at_start || self.pawnio_installing.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Areas {
     pub appearance: Rect,
+    pub engine: Rect,
     pub updates: Rect,
     pub configuration: Rect,
     pub about: Rect,
     choices: [Rect; 3],
+    start_engine: Rect,
     automatic: Rect,
     check: Rect,
     install: Rect,
@@ -146,12 +165,16 @@ pub(super) struct Areas {
     pawnio_detail_w: f32,
     import: Rect,
     links: [Rect; 3],
+    /// The part of the page the cards scroll in (under the heading) and how far they can.
+    pub view: Rect,
+    pub max_scroll: f32,
 }
 
 impl Areas {
     pub(super) fn new(p: &mut Painter, l: &Layout, state: &State) -> Self {
         let width = l.width.min(760.0);
         let appearance = Rect::new(l.left, l.head.bottom() + 8.0, width, 100.0);
+        let engine = Rect::new(l.left, appearance.bottom() + 12.0, width, ENGINE_H);
         // The status line wraps: the card grows with the lines it really takes.
         let (status, _) = status_text(state);
         let status_h = if status.is_empty() { 0.0 } else { p.paragraph_height(Face::Ui, STATUS_SIZE, width - 32.0, status) };
@@ -172,7 +195,7 @@ impl Areas {
         let pawnio_h = pawnio.as_ref().map_or(0.0, |lines| {
             (PAWNIO_DETAIL + p.paragraph_height(Face::Ui, PAWNIO_DETAIL_SIZE, pawnio_detail_w, &lines.detail) + 14.0).max(58.0)
         });
-        let updates = Rect::new(l.left, appearance.bottom() + 12.0, width, update_height + pawnio_h);
+        let updates = Rect::new(l.left, engine.bottom() + 12.0, width, update_height + pawnio_h);
         let configuration = Rect::new(l.left, updates.bottom() + 12.0, width, 90.0);
         let about = Rect::new(l.left, configuration.bottom() + 12.0, width, 110.0);
         let right = appearance.right() - 16.0;
@@ -184,8 +207,16 @@ impl Areas {
                 button::HEIGHT,
             )
         });
+        let view = Rect::new(l.content.x, l.head.bottom(), l.content.w, (l.content.bottom() - l.head.bottom()).max(0.0));
         let mut out = Self {
             appearance,
+            engine,
+            start_engine: Rect::new(
+                right - toggle::TOGGLE_W,
+                engine.y + ENGINE_ROW - toggle::TOGGLE_H / 2.0,
+                toggle::TOGGLE_W,
+                toggle::TOGGLE_H,
+            ),
             updates,
             configuration,
             about,
@@ -199,6 +230,8 @@ impl Areas {
             ),
             pawnio_row: Rect::new(l.left, updates.bottom() - pawnio_h, width, pawnio_h),
             pawnio_detail_w,
+            view,
+            max_scroll: (about.bottom() + 16.0 - view.bottom()).max(0.0),
             ..Self::default()
         };
         if pawnio_button_w > 0.0 {
@@ -234,12 +267,32 @@ impl Areas {
             *r = Rect::new(x, about.y + 50.0, width, button::HEIGHT);
             x += width + 8.0;
         }
-        out
+        let dy = -state.scroll.clamp(0.0, out.max_scroll);
+        out.shifted(dy)
+    }
+
+    /// Every card and control moved down by `dy` (up when negative): the page's scroll.
+    fn shifted(mut self, dy: f32) -> Self {
+        let rects = [
+            &mut self.appearance, &mut self.engine, &mut self.updates, &mut self.configuration, &mut self.about,
+            &mut self.start_engine, &mut self.automatic, &mut self.check, &mut self.install, &mut self.pawnio_row,
+            &mut self.pawnio_install, &mut self.import,
+        ];
+        for r in rects.into_iter().chain(self.choices.iter_mut()).chain(self.links.iter_mut()) {
+            r.y += dy;
+        }
+        self
+    }
+
+    /// Whether `r` lies wholly in the scrolled part of the page, so it can be used.
+    pub(super) fn shows(&self, r: Rect) -> bool {
+        r.y >= self.view.y && r.bottom() <= self.view.bottom()
     }
 
     pub(super) fn rect(&self, t: T) -> Option<Rect> {
         Some(match t {
             T::Backdrop(choice) => self.choices[2 - choice.index()],
+            T::StartEngineOnOpen => self.start_engine,
             T::AutoUpdates => self.automatic,
             T::CheckUpdates => self.check,
             T::InstallUpdate => self.install,
@@ -268,8 +321,11 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     let a = &l.window_settings;
     let state = &app.settings;
     ui::heading(p, pal, l.left, l.head.y + 28.0, "Settings", "", l.right);
+    // The cards scroll under the heading when the window is too short for all of them.
+    let page_clip = p.clip(a.view);
     for (r, title) in [
         (a.appearance, "Appearance"),
+        (a.engine, "Engine"),
         (a.updates, "Updates"),
         (a.configuration, "Configuration"),
         (a.about, "About"),
@@ -327,6 +383,18 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
             app.button_look(T::Backdrop(choice), l, focused),
         );
     }
+
+    let engine_text_w = a.start_engine.x - x - 12.0;
+    p.text(Face::Ui, 13.0, x, a.start_engine.cy() - 7.0, ENGINE_TITLE, pal.text, engine_text_w);
+    p.text(Face::Ui, 12.0, x, a.start_engine.cy() + 12.0, ENGINE_HELP, pal.muted, engine_text_w);
+    let Look { hovered, pressed, focused: toggle_focused, disabled, .. } = app.button_look(T::StartEngineOnOpen, l, focused);
+    toggle::draw_toggle(
+        p,
+        pal,
+        a.start_engine,
+        &toggle::Toggle::new(state.prefs.start_engine_on_open),
+        toggle::Look { hovered, pressed, focused: toggle_focused, disabled },
+    );
 
     if state.can_update() {
         let label_width = a.automatic.x - x - 12.0;
@@ -454,6 +522,7 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     if let Some(err) = &state.link_error {
         p.text(Face::Ui, 12.0, x, a.about.y + 96.0, err, pal.danger, width);
     }
+    p.restore(page_clip);
 }
 
 impl FanApp {
@@ -473,6 +542,7 @@ impl FanApp {
                 && !self.settings.busy && !self.settings.pawnio_busy
                 && self.settings.pawnio.as_ref().and_then(pawnio::Check::offer).is_some(),
             T::AutoUpdates => self.settings.can_update(),
+            T::StartEngineOnOpen => !self.settings.demo,
             _ => true,
         }
     }
@@ -500,6 +570,7 @@ impl FanApp {
             // Reported by the elevated waiter after the window closed for the update: open on
             // Settings once so the result is the first thing shown. Later starts check for
             // updates as usual.
+            self.settings.result_at_start = true;
             self.show_update_failure(failed);
             return;
         }
@@ -508,6 +579,7 @@ impl FanApp {
             && self.claim_record(&fingerprint, window_settings::Preferences::claim_pawnio_report)
         {
             // A failed PawnIO install, or one that needs a restart, that no window showed yet.
+            self.settings.result_at_start = true;
             self.settings.pawnio_note = Some((report.message, !report.ok));
             self.go_to_page(super::Page::Settings);
         }
@@ -562,6 +634,11 @@ impl FanApp {
                 self.settings.prefs.backdrop = choice;
                 self.save_window_settings(|prefs| prefs.backdrop = choice);
                 self.apply_backdrop(cx);
+            }
+            T::StartEngineOnOpen => {
+                let next = !self.settings.prefs.start_engine_on_open;
+                self.settings.prefs.start_engine_on_open = next;
+                self.save_window_settings(|prefs| prefs.start_engine_on_open = next);
             }
             T::AutoUpdates => {
                 let next = !self.settings.prefs.automatic_updates;

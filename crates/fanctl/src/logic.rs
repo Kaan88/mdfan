@@ -161,6 +161,16 @@ pub fn engine_view(status: Option<&StatusBlock>, now_unix_ms: u64, poll_interval
     }
 }
 
+/// Whether a window that has just opened starts the engine by itself, as its "Start the engine"
+/// button would. `enabled`: the "Start the engine when this window opens" setting, for a real
+/// window (not the demo or a smoke run). `view`: what the first status poll found, by the same
+/// freshness rule as the banner. `update_busy`: an update, Setup or a PawnIO install is running,
+/// or this start shows the result of one. `attempted`: this window decided once already, so a
+/// later tray Exit is a deliberate stop and stays one.
+pub fn auto_start_engine(enabled: bool, view: &EngineView, update_busy: bool, attempted: bool) -> bool {
+    enabled && !attempted && !update_busy && *view == EngineView::Off
+}
+
 /// Why the engine last stopped, when the block it left behind says: the message of a block whose
 /// state is `Stopped`, if it has one.
 pub fn stopped_message(status: Option<&StatusBlock>) -> Option<String> {

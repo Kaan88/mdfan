@@ -163,7 +163,9 @@ fn main() {
         Box::new(ShmStatus::new(board))
     };
     let mut app = FanApp::new(config, false, loaded.error, source, args.seconds)
-        .with_window_settings(window_settings::path(), args.demo);
+        .with_window_settings(window_settings::path(), args.demo)
+        // A real window may start a stopped engine as it opens; the demo and a smoke run never do.
+        .with_auto_start(!args.demo && args.seconds.is_none());
     if let Some(store) = store {
         app = app.with_snapshot(store.ok(), loaded.name, loaded.bytes);
     }

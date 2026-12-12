@@ -216,6 +216,33 @@ fn a_stale_or_stopped_or_absent_block_is_a_dead_engine() {
     assert_eq!(stopped_message(None), None);
 }
 
+/// A window that opens on a stopped engine starts it once, unless the setting is off, the engine
+/// is there in any state (a slow but fresh one included), or update work is running.
+#[test]
+fn a_window_starts_a_stopped_engine_once_when_it_opens() {
+    let views = [
+        (EngineView::Off, true),
+        (EngineView::Running, false),
+        (EngineView::Starting, false),
+        (EngineView::Paused("paused from the tray".into()), false),
+        (EngineView::Failed("PawnIO is not installed".into()), false),
+        (EngineView::ConfigError("Default.toml: bad".into()), false),
+    ];
+    for (view, expected) in &views {
+        assert_eq!(auto_start_engine(true, view, false, false), *expected, "{view:?}");
+        assert!(!auto_start_engine(false, view, false, false), "setting off: {view:?}");
+        assert!(!auto_start_engine(true, view, true, false), "update busy: {view:?}");
+        assert!(!auto_start_engine(true, view, false, true), "already decided: {view:?}");
+    }
+    // The view comes from the same freshness rule as the banner: a block within the grace of a
+    // slow poll is a live engine, one past it or a stopped one is not.
+    let mut slow = running(NOW);
+    slow.unix_ms = NOW - 12_000;
+    assert!(!auto_start_engine(true, &engine_view(Some(&slow), NOW, 5000), false, false));
+    assert!(auto_start_engine(true, &engine_view(Some(&slow), NOW, 1000), false, false));
+    assert!(auto_start_engine(true, &engine_view(None, NOW, 1000), false, false));
+}
+
 /// The grace follows the poll interval: the config allows a 5 s poll, and a tick may be that
 /// late by design, so the window must not call the engine dead between its own ticks.
 #[test]

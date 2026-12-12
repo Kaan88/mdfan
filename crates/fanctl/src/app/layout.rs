@@ -704,8 +704,10 @@ impl Layout {
             T::ChanMin(i) => self.c_min[usize::from(i)],
             T::NoTach(i) => self.c_tach[usize::from(i)],
             T::Identify(i) => self.c_identify[usize::from(i)].unwrap_or_default(),
-            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate | T::InstallPawnIo
-            | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => return self.window_settings.rect(t),
+            T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => {
+                return self.window_settings.rect(t);
+            }
             T::Apply => self.apply,
             T::Revert => self.revert,
         })

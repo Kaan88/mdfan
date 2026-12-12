@@ -15,6 +15,8 @@ pub struct Preferences {
     #[serde(with = "backdrop_key")]
     pub backdrop: Backdrop,
     pub automatic_updates: bool,
+    /// Start a stopped engine through its logon task when the window opens.
+    pub start_engine_on_open: bool,
     last_automatic_check: u64,
     pub place: Option<String>,
     /// The fingerprint of the last failed-update record this user was shown.
@@ -28,6 +30,7 @@ impl Default for Preferences {
         Self {
             backdrop: Backdrop::Acrylic,
             automatic_updates: true,
+            start_engine_on_open: true,
             last_automatic_check: 0,
             place: None,
             shown_update_failure: String::new(),
@@ -141,10 +144,29 @@ mod tests {
     }
 
     #[test]
+    fn starting_the_engine_on_open_defaults_on_and_its_choice_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        assert!(Preferences::load(&path).start_engine_on_open, "on without a file");
+        // A file from a version without the setting keeps the default.
+        fs::write(&path, "backdrop = \"off\"\nautomatic_updates = false\n").unwrap();
+        assert!(Preferences::load(&path).start_engine_on_open);
+        edit(&path, |prefs| prefs.start_engine_on_open = false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\nstart_engine_on_open = false\n"), "{text}");
+        let prefs = Preferences::load(&path);
+        assert!(!prefs.start_engine_on_open);
+        assert_eq!(prefs.backdrop, Backdrop::Off, "other settings are kept");
+        edit(&path, |prefs| prefs.start_engine_on_open = true).unwrap();
+        assert!(Preferences::load(&path).start_engine_on_open);
+    }
+
+    #[test]
     fn preferences_round_trip_with_their_saved_text_unchanged() {
         let prefs = Preferences {
             backdrop: Backdrop::Mica,
             automatic_updates: false,
+            start_engine_on_open: false,
             last_automatic_check: 1_700_000_000,
             place: Some(r"x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\.\DISPLAY1".into()),
             shown_update_failure: "a1".into(),
@@ -154,7 +176,7 @@ mod tests {
         // Backslashes in the window place are written as a literal string.
         assert_eq!(
             text,
-            "backdrop = \"mica\"\nautomatic_updates = false\nlast_automatic_check = 1700000000\n\
+            "backdrop = \"mica\"\nautomatic_updates = false\nstart_engine_on_open = false\nlast_automatic_check = 1700000000\n\
              place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
              shown_pawnio_report = \"b2\"\n"
         );

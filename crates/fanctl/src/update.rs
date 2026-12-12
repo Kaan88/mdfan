@@ -254,6 +254,15 @@ pub(crate) fn ensure_setup_idle() -> Result<(), String> {
     Err("mdfan Setup is already running, or its lock is unavailable.".into())
 }
 
+/// Whether elevated update work is running now, as an unelevated window can tell: Setup (its
+/// mutex), or the maintenance barrier Setup and the PawnIO helper hold while they replace the
+/// programs or the driver. A name that exists but cannot be inspected counts as running.
+pub fn elevated_work_running() -> bool {
+    use fanctl_core::object_security::{Found, find_mutex};
+    ensure_setup_idle().is_err()
+        || !matches!(find_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER), Ok(Found::Absent))
+}
+
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }

@@ -166,6 +166,7 @@ pub enum T {
     ConfigCancel,
     // Settings
     Backdrop(Backdrop),
+    StartEngineOnOpen,
     AutoUpdates,
     CheckUpdates,
     InstallUpdate,
@@ -355,8 +356,8 @@ impl T {
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
-            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate | T::InstallPawnIo
-            | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
+            T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
             | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
@@ -502,6 +503,10 @@ pub struct FanApp {
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
     start_error: Option<String>,
+    /// This launch may start a stopped engine when it opens (a real window, not the demo or a
+    /// smoke run), and whether it has decided that once already.
+    auto_start: bool,
+    auto_start_decided: bool,
     /// The hand-back record, read while the engine is off, and when.
     hand_back: Option<(Result<u32, String>, Instant)>,
     pause_sent: Option<Instant>,
@@ -611,6 +616,8 @@ impl FanApp {
             overview: Overview::default(),
             starting: false,
             start_error: None,
+            auto_start: false,
+            auto_start_decided: false,
             hand_back: None,
             pause_sent: None,
             resume_sent: None,
@@ -654,6 +661,23 @@ impl FanApp {
         self.settings.path = path;
         self.settings.demo = demo;
         self
+    }
+
+    /// Lets this launch start a stopped engine when it opens, if the setting allows it.
+    pub fn with_auto_start(mut self, allowed: bool) -> FanApp {
+        self.auto_start = allowed;
+        self
+    }
+
+    /// Whether this window starts the engine now, decided once per launch right after the
+    /// first status poll. `update_busy`: an update, Setup or a PawnIO install is running
+    /// elsewhere. A later stop (a tray Exit with the window open) is never undone from here.
+    fn auto_start_due(&mut self, update_busy: bool) -> bool {
+        let enabled = self.auto_start && !self.settings.demo && self.settings.prefs.start_engine_on_open;
+        let busy = update_busy || self.settings.update_work_at_start();
+        let start = logic::auto_start_engine(enabled, &self.view, busy, self.auto_start_decided);
+        self.auto_start_decided = true;
+        start && !self.starting
     }
 
     // ---- widget sync --------------------------------------------------------------------------
@@ -1358,6 +1382,17 @@ impl FanApp {
         true
     }
 
+    /// Scrolls Settings by `delta` pixels within what its cards need; whether it moved.
+    fn scroll_settings(&mut self, layout: &Layout, delta: f32) -> bool {
+        let max = layout.window_settings.max_scroll;
+        let next = (self.settings.scroll.min(max) + delta).clamp(0.0, max);
+        if (next - self.settings.scroll).abs() < 0.5 {
+            return false;
+        }
+        self.settings.scroll = next;
+        true
+    }
+
     fn board_heading(&self) -> String {
         match self.description() {
             Some(board) => format!("{} · {}", board.name, board.chip),
@@ -1602,6 +1637,9 @@ impl FanApp {
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
             T::Apply | T::Revert => !self.pending.is_empty(),
+            t if t.page() == Some(Page::Settings) && self.page == Page::Settings => {
+                layout.window_settings.shows(r) && self.settings_enabled(t)
+            }
             _ => self.settings_enabled(t),
         }
     }
@@ -2729,6 +2767,13 @@ impl App for FanApp {
         let layout = self.layout.take();
         self.on_tick(cx, layout.as_ref());
         self.layout = layout;
+        // With that first look at the status, start a stopped engine as the banner's button
+        // would. The probe for elevated update work runs only for a launch that may start it.
+        let busy = self.auto_start && update::elevated_work_running();
+        if self.auto_start_due(busy) {
+            self.start_engine(cx.proxy());
+            cx.request_redraw_all();
+        }
         self.arm_tick(cx);
         // The toolkit sets no window icon on Windows: ours comes from the embedded resource,
         // once the window is up (the tick tries again if it was not shown yet).
@@ -2989,6 +3034,12 @@ impl FanApp {
                         cx.request_redraw_all();
                     }
                 }
+                if self.page == Page::Settings
+                    && let Some(layout) = layout.as_ref()
+                    && self.scroll_settings(layout, -dy)
+                {
+                    cx.request_redraw_all();
+                }
                 // Scrolling the sensor list when the pointer is over it.
                 if self.page == Page::Sensors
                     && let Some(layout) = layout.as_ref()
@@ -3021,6 +3072,13 @@ impl FanApp {
                 if let Some(layout) = layout.as_ref()
                     && let Some(key @ (KeyName::PageUp | KeyName::PageDown)) = k.name.as_ref()
                 {
+                    if self.page == Page::Settings {
+                        let page = layout.window_settings.view.h * 0.8;
+                        if self.scroll_settings(layout, if *key == KeyName::PageUp { -page } else { page }) {
+                            cx.request_redraw_all();
+                        }
+                        return;
+                    }
                     let count = match self.page {
                         Page::Overview => layout.overview_visible.len(),
                         Page::Fans => layout.f_visible.len(),
@@ -3290,6 +3348,57 @@ mod tests {
     use crate::demo::DemoStatus;
     use mdshared_text::Bitmap;
 
+    /// A window that may start the engine (a real one), on a stopped engine.
+    fn auto_start_app() -> FanApp {
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(DemoStatus::new(Config::example())), None)
+            .with_auto_start(true);
+        app.settings.demo = false;
+        app.step_for_test(None, logic::unix_now_ms());
+        assert_eq!(app.view, EngineView::Off);
+        app
+    }
+
+    /// The first look at a stopped engine starts it, once: a tray Exit later, with the window
+    /// still open, is a deliberate stop that the window leaves alone.
+    #[test]
+    fn a_tray_exit_after_the_window_opened_does_not_start_the_engine_again() {
+        let mut app = auto_start_app();
+        assert!(app.auto_start_due(false), "a stopped engine is started when the window opens");
+        // The engine comes up, runs, and is exited from the tray.
+        let now = logic::unix_now_ms();
+        let mut demo = DemoStatus::new(Config::example());
+        let mut block = demo.poll().unwrap();
+        block.unix_ms = now;
+        app.step_for_test(Some(block), now);
+        assert!(app.view.alive());
+        block.state = fanctl_core::status::EngineState::Stopped as u32;
+        block.set_message("exit from the tray; every fan is on BIOS control");
+        app.step_for_test(Some(block), now + 1000);
+        assert_eq!(app.view, EngineView::Off);
+        assert!(!app.auto_start_due(false), "the stop stays a stop");
+        assert!(!app.starting);
+    }
+
+    #[test]
+    fn the_setting_the_demo_and_update_work_keep_the_engine_stopped() {
+        let mut app = auto_start_app();
+        app.settings.prefs.start_engine_on_open = false;
+        assert!(!app.auto_start_due(false));
+        let mut app = auto_start_app();
+        app.settings.demo = true;
+        assert!(!app.auto_start_due(false));
+        let mut app = auto_start_app().with_auto_start(false);
+        assert!(!app.auto_start_due(false), "a smoke run or the demo launch");
+        let mut app = auto_start_app();
+        assert!(!app.auto_start_due(true), "Setup or a helper is running");
+        let mut app = auto_start_app();
+        app.show_update_record_for_test("version=9.9.9\r\nexit=1\r\n");
+        app.settings.result_at_start = true;
+        assert!(!app.auto_start_due(false), "a failed update shown at start");
+        // Decided once: a later look does not start it either.
+        assert!(!app.auto_start_due(false));
+    }
+
     /// The pending-release chip reads whole in the compact fan card, where chips are narrowest.
     #[test]
     fn the_pending_release_chip_fits_the_compact_fan_row() {
@@ -3436,7 +3545,21 @@ mod tests {
                         }
                     }
                     Page::Settings => {
-                        assert!(l.window_settings.about.bottom() <= h);
+                        // The cards scroll: at the end of the page About ends inside the window.
+                        let s = &l.window_settings;
+                        assert!(s.max_scroll >= 0.0 && s.view.bottom() <= h);
+                        app.settings.scroll = s.max_scroll;
+                        let end = Layout::compute(&mut p, &app, w, h);
+                        assert!(end.window_settings.about.bottom() <= h, "{w}x{h}: About past the bottom");
+                        if s.max_scroll > 0.0 {
+                            assert!(end.window_settings.about.bottom() >= end.window_settings.view.bottom() - 17.0);
+                        }
+                        app.settings.scroll = 0.0;
+                        assert!(l.window_settings.appearance.bottom() <= l.window_settings.engine.y);
+                        assert!(l.window_settings.engine.bottom() <= l.window_settings.updates.y);
+                        let start = l.rect_of(T::StartEngineOnOpen).unwrap();
+                        assert!(l.window_settings.engine.contains(start.cx(), start.cy()));
+                        assert_eq!(start.right(), l.rect_of(T::CheckUpdates).unwrap().right());
                         assert!(l.window_settings.appearance.bottom() <= l.window_settings.updates.y);
                         assert!(l.window_settings.updates.bottom() <= l.window_settings.configuration.y);
                         assert!(l.window_settings.configuration.bottom() <= l.window_settings.about.y);

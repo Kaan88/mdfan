@@ -1,6 +1,6 @@
 # Releasing mdfan
 
-The repository owner publishes a Windows x64 installer, a standalone updater manifest and a Hub catalog manifest from the same build. Check the [first-release review](review/REVIEW-2026-12-12.md) and [board verification record](boards/msi-mpg-z790-carbon-wifi.md) before selecting a release commit. Record which manual-write, restore, upgrade and uninstall checks the board owner actually completed.
+The repository owner publishes a Windows x64 installer, a standalone updater manifest and a Hub catalog manifest from the same build. Check the [first-release review](review/REVIEW-2026-12-12.md), the [round-two outcomes](review/REVIEW-R2-2026-12-12.md) with their [deferred items](review/RELEASE-DEFERRED.md) and [board verification record](boards/msi-mpg-z790-carbon-wifi.md) before selecting a release commit. Record which manual-write, restore, upgrade and uninstall checks the board owner actually completed.
 
 ## Prepare and verify
 

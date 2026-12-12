@@ -25,6 +25,26 @@ pub(super) const TARGETS: [T; 10] = [
     T::ConfigFolder,
 ];
 
+/// The Updates card's status line: its size, its top inside the card (below the toggle, or
+/// below the title when updates are managed or unavailable) and the room kept under it.
+const STATUS_SIZE: f32 = 13.0;
+const STATUS_TOP: f32 = 85.0;
+const STATUS_TOP_FIXED: f32 = 53.0;
+const STATUS_BOTTOM: f32 = 14.0;
+
+/// What the Updates card's status line says, and whether it is an error.
+fn status_text(state: &State) -> (&str, bool) {
+    if state.managed {
+        ("Updates are managed by Hub", false)
+    } else if state.demo {
+        ("Updates are unavailable in demo mode.", false)
+    } else if let Some(err) = &state.save_error {
+        (err.as_str(), true)
+    } else {
+        (state.status.as_str(), state.error)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub path: Option<PathBuf>,
@@ -64,14 +84,17 @@ impl Areas {
     pub(super) fn new(p: &mut Painter, l: &Layout, state: &State) -> Self {
         let width = l.width.min(760.0);
         let appearance = Rect::new(l.left, l.head.bottom() + 8.0, width, 100.0);
+        // The status line wraps: the card grows with the lines it really takes.
+        let (status, _) = status_text(state);
+        let status_h = if status.is_empty() { 0.0 } else { p.paragraph_height(Face::Ui, STATUS_SIZE, width - 32.0, status) };
         let update_height = if !state.can_update() {
-            82.0
+            (STATUS_TOP_FIXED + status_h + 10.0).max(82.0)
         } else if state.offer.is_some() {
             142.0
-        } else if state.status.is_empty() && state.save_error.is_none() {
+        } else if status.is_empty() {
             96.0
         } else {
-            124.0
+            (STATUS_TOP + status_h + STATUS_BOTTOM).max(124.0)
         };
         let updates = Rect::new(l.left, appearance.bottom() + 12.0, width, update_height);
         let configuration = Rect::new(l.left, updates.bottom() + 12.0, width, 90.0);
@@ -280,20 +303,12 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
             );
         }
     }
-    let (status, error) = if state.managed {
-        ("Updates are managed by Hub", false)
-    } else if state.demo {
-        ("Updates are unavailable in demo mode.", false)
-    } else if let Some(err) = &state.save_error {
-        (err.as_str(), true)
-    } else {
-        (state.status.as_str(), state.error)
-    };
-    let status_y = a.updates.y + if state.can_update() { 85.0 } else { 53.0 };
-    let status_clip = p.clip(Rect::new(x, status_y, width, 34.0));
+    let (status, error) = status_text(state);
+    let status_y = a.updates.y + if state.can_update() { STATUS_TOP } else { STATUS_TOP_FIXED };
+    let status_clip = p.clip(Rect::new(x, status_y, width, (a.updates.bottom() - status_y - 4.0).max(0.0)));
     p.paragraph_wrapped(
         Face::Ui,
-        13.0,
+        STATUS_SIZE,
         x,
         status_y,
         width,
@@ -545,6 +560,27 @@ mod tests {
         assert_eq!(app.page, super::super::Page::Settings);
         assert_eq!(app.rail.selected(), Some(super::super::Page::Settings.index() as u32));
         assert!(app.settings.error && app.settings.status.contains("Setup exited with code 1"));
+    }
+
+    #[test]
+    fn a_long_update_status_fits_inside_the_updates_card() {
+        use crate::logic::{H, MIN_H, MIN_W, W};
+        use mdshared_text::Bitmap;
+        let config = Config::example();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.show_update_record_for_test("version=9.9.9\r\nexit=1\r\n");
+        for (w, h) in [(MIN_W, MIN_H), (W, H)] {
+            let mut bmp = Bitmap::new(w as u32, h as u32);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let l = Layout::compute(&mut p, &app, w, h);
+            let a = &l.window_settings;
+            let text_w = a.updates.w - 32.0;
+            let lines = p.paragraph_height(Face::Ui, STATUS_SIZE, text_w, &app.settings.status);
+            assert!(lines > STATUS_SIZE * 2.0, "{w}x{h}: the test text should wrap");
+            assert!(a.updates.y + STATUS_TOP + lines <= a.updates.bottom() - 4.0, "{w}x{h}: status cut off");
+            assert!(a.updates.bottom() <= a.configuration.y, "{w}x{h}: Updates card overlaps Configuration");
+        }
     }
 
     #[test]

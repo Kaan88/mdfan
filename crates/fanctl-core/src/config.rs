@@ -687,6 +687,15 @@ mod tests {
     }
 
     #[test]
+    fn serialized_text_matches_the_committed_example() {
+        // Pins the exact text the toml crate writes (float, array and table layout), so a
+        // dependency bump that would rewrite saved configurations differently fails here.
+        let committed = include_str!("../../../docs/config.example.toml").replace("\r\n", "\n");
+        let body: Vec<&str> = committed.lines().skip_while(|line| line.starts_with('#') || line.is_empty()).collect();
+        assert_eq!(Config::generic().to_toml().trim_end(), body.join("\n").trim_end());
+    }
+
+    #[test]
     fn the_example_config_is_the_generic_default() {
         let text = include_str!("../../../docs/config.example.toml");
         let expected = Config::from_toml(text).unwrap();

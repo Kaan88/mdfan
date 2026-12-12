@@ -204,6 +204,17 @@ fn accepts_bom_ignores_unknown_keys_and_round_trips_valid_config() {
 }
 
 #[test]
+fn saved_configs_parse_back_equal_and_serialize_unchanged() {
+    let imported = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap().config;
+    for config in [Config::generic(), Config::example(), imported] {
+        let text = config.to_toml();
+        let back = Config::from_toml_for_board(&text, Some(TEST_BOARD)).unwrap();
+        assert_eq!(back, config);
+        assert_eq!(back.to_toml(), text);
+    }
+}
+
+#[test]
 fn gives_a_clear_error_for_malformed_or_unrecognised_files() {
     let malformed = from_json(b"{\n  \"FanControl\": [}", Some(TEST_BOARD)).unwrap_err();
     assert!(malformed.contains("Invalid Fan Control JSON"));

@@ -129,6 +129,26 @@ mod tests {
     }
 
     #[test]
+    fn preferences_round_trip_with_their_saved_text_unchanged() {
+        let prefs = Preferences {
+            backdrop: Backdrop::Mica,
+            automatic_updates: false,
+            last_automatic_check: 1_700_000_000,
+            place: Some(r"x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\.\DISPLAY1".into()),
+            shown_update_failure: "a1".into(),
+        };
+        let text = toml::to_string(&prefs).unwrap();
+        // Backslashes in the window place are written as a literal string.
+        assert_eq!(
+            text,
+            "backdrop = \"mica\"\nautomatic_updates = false\nlast_automatic_check = 1700000000\n\
+             place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n"
+        );
+        let back: Preferences = toml::from_str(&text).unwrap();
+        assert_eq!(toml::to_string(&back).unwrap(), text);
+    }
+
+    #[test]
     fn a_failed_update_record_is_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window.toml");

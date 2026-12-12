@@ -316,6 +316,11 @@ mod render {
                 let mut failed = fresh_app();
                 failed.show_update_record_for_test("version=9.9.9\r\nexit=1\r\n");
                 render(&mut failed, Page::Settings, &format!("settings-update-failed{tag}"), dark, &dir, size);
+
+                // 9. Settings after a check found a newer PawnIO release.
+                let mut pawnio = fresh_app();
+                pawnio.show_pawnio_for_test(Some("2.2.0.0"), "2.3.0");
+                render(&mut pawnio, Page::Settings, &format!("settings-pawnio{tag}"), dark, &dir, size);
             }
         }
     }

@@ -19,6 +19,8 @@ pub struct Preferences {
     pub place: Option<String>,
     /// The fingerprint of the last failed-update record this user was shown.
     shown_update_failure: String,
+    /// The fingerprint of the last PawnIO install record this user was shown.
+    shown_pawnio_report: String,
 }
 
 impl Default for Preferences {
@@ -29,6 +31,7 @@ impl Default for Preferences {
             last_automatic_check: 0,
             place: None,
             shown_update_failure: String::new(),
+            shown_pawnio_report: String::new(),
         }
     }
 }
@@ -57,6 +60,15 @@ impl Preferences {
             return false;
         }
         self.shown_update_failure = fingerprint.to_owned();
+        true
+    }
+
+    /// The same for the PawnIO helper's install record.
+    pub fn claim_pawnio_report(&mut self, fingerprint: &str) -> bool {
+        if self.shown_pawnio_report == fingerprint {
+            return false;
+        }
+        self.shown_pawnio_report = fingerprint.to_owned();
         true
     }
 
@@ -136,13 +148,15 @@ mod tests {
             last_automatic_check: 1_700_000_000,
             place: Some(r"x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\.\DISPLAY1".into()),
             shown_update_failure: "a1".into(),
+            shown_pawnio_report: "b2".into(),
         };
         let text = toml::to_string(&prefs).unwrap();
         // Backslashes in the window place are written as a literal string.
         assert_eq!(
             text,
             "backdrop = \"mica\"\nautomatic_updates = false\nlast_automatic_check = 1700000000\n\
-             place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n"
+             place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
+             shown_pawnio_report = \"b2\"\n"
         );
         let back: Preferences = toml::from_str(&text).unwrap();
         assert_eq!(toml::to_string(&back).unwrap(), text);
@@ -155,6 +169,9 @@ mod tests {
         assert!(edit(&path, |prefs| prefs.claim_update_failure("a1")).unwrap());
         assert!(!edit(&path, |prefs| prefs.claim_update_failure("a1")).unwrap());
         assert!(edit(&path, |prefs| prefs.claim_update_failure("b2")).unwrap(), "a later failure is new");
+        // PawnIO records are claimed separately from mdfan's own.
+        assert!(edit(&path, |prefs| prefs.claim_pawnio_report("b2")).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_pawnio_report("b2")).unwrap());
     }
 
     #[test]
@@ -165,5 +182,18 @@ mod tests {
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
         assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + DAY - 1)).unwrap());
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now + DAY)).unwrap());
+    }
+
+    #[test]
+    fn hourly_polls_while_open_check_once_a_day_and_not_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        let start = DAY * 1000 + 17;
+        // A window open for three days, polling every hour from its start.
+        let checks: Vec<u64> = (0..=72).map(|hour| start + hour * 3600)
+            .filter(|&now| edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap()).collect();
+        assert_eq!(checks, [start, start + DAY, start + 2 * DAY, start + 3 * DAY]);
+        edit(&path, |prefs| prefs.automatic_updates = false).unwrap();
+        assert!(!edit(&path, |prefs| prefs.claim_automatic_check(start + 10 * DAY)).unwrap());
     }
 }

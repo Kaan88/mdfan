@@ -9,16 +9,18 @@ use mdshared_ui::host::Cx;
 use mdshared_ui::{glyph, platform, toggle, tokens};
 
 use super::{FanApp, Layout, Message, T, ui};
+use crate::pawnio::{self, Decision, Installed};
 use crate::{update, window_settings};
 
 const APPEARANCE_OPTIONS: [Backdrop; 3] = [Backdrop::Acrylic, Backdrop::Mica, Backdrop::Off];
-pub(super) const TARGETS: [T; 10] = [
+pub(super) const TARGETS: [T; 11] = [
     T::Backdrop(Backdrop::Acrylic),
     T::Backdrop(Backdrop::Mica),
     T::Backdrop(Backdrop::Off),
     T::AutoUpdates,
     T::InstallUpdate,
     T::CheckUpdates,
+    T::InstallPawnIo,
     T::Import,
     T::Repository,
     T::LogsFolder,
@@ -31,6 +33,63 @@ const STATUS_SIZE: f32 = 13.0;
 const STATUS_TOP: f32 = 85.0;
 const STATUS_TOP_FIXED: f32 = 53.0;
 const STATUS_BOTTOM: f32 = 14.0;
+/// The PawnIO row under the update controls: its title's baseline and its detail's top.
+const PAWNIO_TITLE: f32 = 24.0;
+const PAWNIO_DETAIL: f32 = 32.0;
+const PAWNIO_DETAIL_SIZE: f32 = 12.0;
+
+/// While the window is open, how often it looks whether the next 24-hour check is due. The
+/// due time itself is wall-clock time in the window settings, so sleep does not delay it.
+pub(super) const CHECK_TIMER: &str = "update-check";
+pub(super) const CHECK_POLL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// What the Updates card's PawnIO row says.
+#[derive(Debug, PartialEq)]
+pub(super) struct PawnIoLines {
+    title: String,
+    detail: String,
+    error: bool,
+    button: Option<String>,
+}
+
+/// The PawnIO row, or `None` when there is nothing to show (demo mode, or before any check).
+fn pawnio_lines(state: &State) -> Option<PawnIoLines> {
+    if state.demo {
+        return None;
+    }
+    let check = state.pawnio.as_ref();
+    let title = match check.map(|check| &check.installed) {
+        Some(Installed::Version(version)) => format!("PawnIO driver {version}"),
+        Some(Installed::Missing) => "PawnIO driver is not installed".to_owned(),
+        Some(Installed::Unreadable) => "PawnIO driver, version unreadable".to_owned(),
+        None => "PawnIO driver".to_owned(),
+    };
+    let offer = check.and_then(pawnio::Check::offer);
+    let (detail, error) = if let Some(version) = state.pawnio_installing {
+        (format!("Installing PawnIO {version}… The BIOS runs the fans until the engine starts again."), false)
+    } else if let Some((note, error)) = &state.pawnio_note {
+        (note.clone(), *error)
+    } else {
+        match check {
+            None if state.pawnio_busy => ("Checking for PawnIO updates…".to_owned(), false),
+            None => return None,
+            Some(check) => match (&check.release, check.decision()) {
+                (Err(error), _) => (error.clone(), true),
+                (Ok(release), Some(Decision::Offer { missing: true })) => {
+                    (format!("mdfan needs it to reach the fans. PawnIO {} is available.", release.version), true)
+                }
+                (Ok(release), Some(Decision::Offer { missing: false })) => (format!("PawnIO {} is available.", release.version), false),
+                (Ok(_), Some(Decision::Current)) => ("Up to date.".to_owned(), false),
+                (Ok(release), Some(Decision::TooOld)) => {
+                    (format!("Too old to update here. Install PawnIO {} from pawnio.eu.", release.version), false)
+                }
+                (Ok(_), _) => ("Its version could not be read, so no update is offered.".to_owned(), false),
+            },
+        }
+    };
+    let button = offer.filter(|_| state.pawnio_installing.is_none()).map(|version| format!("Install PawnIO {version}"));
+    Some(PawnIoLines { title, detail, error, button })
+}
 
 /// What the Updates card's status line says, and whether it is an error.
 fn status_text(state: &State) -> (&str, bool) {
@@ -58,6 +117,12 @@ pub(super) struct State {
     pub save_error: Option<String>,
     link_error: Option<String>,
     launch_guard: Option<mdshared_app::single_mutex::Guard>,
+    /// The last PawnIO check, and whether a check or an install is running.
+    pawnio: Option<pawnio::Check>,
+    pawnio_busy: bool,
+    pawnio_installing: Option<pawnio::Version>,
+    /// The last install's result, or why it could not start: text and whether it is an error.
+    pawnio_note: Option<(String, bool)>,
 }
 
 impl State {
@@ -76,6 +141,9 @@ pub(super) struct Areas {
     automatic: Rect,
     check: Rect,
     install: Rect,
+    pawnio_row: Rect,
+    pawnio_install: Rect,
+    pawnio_detail_w: f32,
     import: Rect,
     links: [Rect; 3],
 }
@@ -96,7 +164,15 @@ impl Areas {
         } else {
             (STATUS_TOP + status_h + STATUS_BOTTOM).max(124.0)
         };
-        let updates = Rect::new(l.left, appearance.bottom() + 12.0, width, update_height);
+        // The PawnIO row sits under the rest of the card; its detail wraps beside its button.
+        let pawnio = pawnio_lines(state);
+        let pawnio_button_w = pawnio.as_ref().and_then(|lines| lines.button.as_deref())
+            .map_or(0.0, |label| button::width(p, label, Kind::Primary).min(220.0));
+        let pawnio_detail_w = width - 32.0 - if pawnio_button_w > 0.0 { pawnio_button_w + 12.0 } else { 0.0 };
+        let pawnio_h = pawnio.as_ref().map_or(0.0, |lines| {
+            (PAWNIO_DETAIL + p.paragraph_height(Face::Ui, PAWNIO_DETAIL_SIZE, pawnio_detail_w, &lines.detail) + 14.0).max(58.0)
+        });
+        let updates = Rect::new(l.left, appearance.bottom() + 12.0, width, update_height + pawnio_h);
         let configuration = Rect::new(l.left, updates.bottom() + 12.0, width, 90.0);
         let about = Rect::new(l.left, configuration.bottom() + 12.0, width, 110.0);
         let right = appearance.right() - 16.0;
@@ -121,8 +197,14 @@ impl Areas {
                 super::import::LABEL,
                 Kind::Secondary,
             ),
+            pawnio_row: Rect::new(l.left, updates.bottom() - pawnio_h, width, pawnio_h),
+            pawnio_detail_w,
             ..Self::default()
         };
+        if pawnio_button_w > 0.0 {
+            let row = out.pawnio_row;
+            out.pawnio_install = Rect::new(right - pawnio_button_w, row.y + (row.h - button::HEIGHT) / 2.0, pawnio_button_w, button::HEIGHT);
+        }
         if state.can_update() {
             let center_y = updates.y + 62.0;
             let check_w = button::width(p, "Check now", Kind::Secondary);
@@ -161,6 +243,7 @@ impl Areas {
             T::AutoUpdates => self.automatic,
             T::CheckUpdates => self.check,
             T::InstallUpdate => self.install,
+            T::InstallPawnIo => self.pawnio_install,
             T::Import => self.import,
             T::Repository => self.links[0],
             T::LogsFolder => self.links[1],
@@ -261,7 +344,7 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
             12.0,
             x,
             a.automatic.cy() + 12.0,
-            "At startup, at most once every 24 hours.",
+            "mdfan and PawnIO, at startup and every 24 hours.",
             pal.muted,
             label_width,
         );
@@ -305,7 +388,8 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     }
     let (status, error) = status_text(state);
     let status_y = a.updates.y + if state.can_update() { STATUS_TOP } else { STATUS_TOP_FIXED };
-    let status_clip = p.clip(Rect::new(x, status_y, width, (a.updates.bottom() - status_y - 4.0).max(0.0)));
+    let status_bottom = if a.pawnio_row.h > 0.0 { a.pawnio_row.y } else { a.updates.bottom() };
+    let status_clip = p.clip(Rect::new(x, status_y, width, (status_bottom - status_y - 4.0).max(0.0)));
     p.paragraph_wrapped(
         Face::Ui,
         STATUS_SIZE,
@@ -319,6 +403,24 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     p.restore(status_clip);
     if let Some(notes) = state.offer.as_ref().and_then(|offer| offer.notes.as_deref()) {
         p.text(Face::Ui, 12.0, x, a.updates.y + 126.0, notes, pal.muted, width);
+    }
+    if let Some(lines) = pawnio_lines(state) {
+        let row = a.pawnio_row;
+        ui::divider(p, pal, x, row.y, width);
+        p.text(Face::Ui, 13.0, x, row.y + PAWNIO_TITLE, &lines.title, pal.text, a.pawnio_detail_w);
+        p.paragraph_wrapped(
+            Face::Ui,
+            PAWNIO_DETAIL_SIZE,
+            x,
+            row.y + PAWNIO_DETAIL,
+            a.pawnio_detail_w,
+            &lines.detail,
+            if lines.error { pal.danger } else { pal.muted },
+            Wrap::Words,
+        );
+        if let Some(label) = &lines.button {
+            button::draw(p, pal, a.pawnio_install, label, Kind::Primary, app.button_look(T::InstallPawnIo, l, focused));
+        }
     }
 
     button::draw(
@@ -364,8 +466,12 @@ impl FanApp {
 
     pub(super) fn settings_enabled(&self, t: T) -> bool {
         match t {
-            T::InstallUpdate => self.pending.is_empty() && self.wizard.is_none() && self.settings.can_update() && !self.settings.busy,
-            T::CheckUpdates => self.settings.can_update() && !self.settings.busy,
+            T::InstallUpdate => self.pending.is_empty() && self.wizard.is_none() && self.settings.can_update()
+                && !self.settings.busy && !self.settings.pawnio_busy,
+            T::CheckUpdates => self.settings.can_update() && !self.settings.busy && !self.settings.pawnio_busy,
+            T::InstallPawnIo => self.pending.is_empty() && self.wizard.is_none() && !self.settings.demo
+                && !self.settings.busy && !self.settings.pawnio_busy
+                && self.settings.pawnio.as_ref().and_then(pawnio::Check::offer).is_some(),
             T::AutoUpdates => self.settings.can_update(),
             _ => true,
         }
@@ -384,9 +490,12 @@ impl FanApp {
 
     pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
         self.refresh_hub();
-        if !self.settings.demo
-            && let Some((fingerprint, failed)) = update::failed_update()
-            && self.claim_update_failure(&fingerprint)
+        if self.settings.demo {
+            return;
+        }
+        cx.timer_at(CHECK_TIMER, cx.now() + CHECK_POLL);
+        if let Some((fingerprint, failed)) = update::failed_update()
+            && self.claim_record(&fingerprint, window_settings::Preferences::claim_update_failure)
         {
             // Reported by the elevated waiter after the window closed for the update: open on
             // Settings once so the result is the first thing shown. Later starts check for
@@ -394,13 +503,28 @@ impl FanApp {
             self.show_update_failure(failed);
             return;
         }
-        if !self.settings.can_update() {
+        if let Some((fingerprint, report)) = pawnio::last_report()
+            && report.worth_showing_at_start()
+            && self.claim_record(&fingerprint, window_settings::Preferences::claim_pawnio_report)
+        {
+            // A failed PawnIO install, or one that needs a restart, that no window showed yet.
+            self.settings.pawnio_note = Some((report.message, !report.ok));
+            self.go_to_page(super::Page::Settings);
+        }
+        self.automatic_check(cx);
+    }
+
+    /// Checks mdfan (unless Hub manages it) and PawnIO when the automatic check is on and 24
+    /// hours have passed since the last one: at startup, then from the hourly timer.
+    pub(super) fn automatic_check(&mut self, cx: &mut Cx<'_, Message>) {
+        if self.settings.demo || self.settings.busy || self.settings.pawnio_busy {
             return;
         }
+        self.refresh_hub();
         let Some(path) = &self.settings.path else { return };
         let now = updater::unix_now();
         match window_settings::edit(path, |prefs| prefs.claim_automatic_check(now)) {
-            Ok(true) => self.begin_update_work(cx, "Checking for updates…", update::check),
+            Ok(true) => self.begin_checks(cx),
             Ok(false) => {}
             Err(err) => self.settings.save_error = Some(format!("Could not save window settings. {err}")),
         }
@@ -414,11 +538,11 @@ impl FanApp {
         self.go_to_page(super::Page::Settings);
     }
 
-    /// Whether this failed-update record has not been shown yet; it is marked as shown. If the
+    /// Whether this result record has not been shown yet; it is marked as shown. If the
     /// preferences cannot record that, it is shown (and the save error reported).
-    fn claim_update_failure(&mut self, fingerprint: &str) -> bool {
+    fn claim_record(&mut self, fingerprint: &str, claim: fn(&mut window_settings::Preferences, &str) -> bool) -> bool {
         let Some(path) = &self.settings.path else { return true };
-        match window_settings::edit(path, |prefs| prefs.claim_update_failure(fingerprint)) {
+        match window_settings::edit(path, |prefs| claim(prefs, fingerprint)) {
             Ok(new) => new,
             Err(err) => {
                 self.settings.save_error = Some(format!("Could not save window settings. {err}"));
@@ -446,7 +570,16 @@ impl FanApp {
             }
             T::CheckUpdates => {
                 self.settings.offer = None;
-                self.begin_update_work(cx, "Checking for updates…", update::check);
+                self.settings.pawnio_note = None;
+                self.begin_checks(cx);
+            }
+            T::InstallPawnIo => {
+                self.commit_numbers(|_| true);
+                if self.pending.is_empty() && self.wizard.is_none()
+                    && let Some(version) = self.settings.pawnio.as_ref().and_then(pawnio::Check::offer)
+                {
+                    self.begin_pawnio_install(cx, version);
+                }
             }
             T::InstallUpdate => {
                 self.commit_numbers(|_| true);
@@ -475,22 +608,73 @@ impl FanApp {
         cx.request_redraw_all();
     }
 
-    fn begin_update_work(
-        &mut self,
-        cx: &mut Cx<'_, Message>,
-        status: &str,
-        work: impl FnOnce() -> update::Event + Send + 'static,
-    ) {
-        self.settings.busy = true;
-        self.settings.status = status.to_owned();
-        self.settings.error = false;
+    /// Checks for an mdfan release (unless Hub manages mdfan's updates) and a PawnIO release,
+    /// in that order, on a thread of their own.
+    fn begin_checks(&mut self, cx: &mut Cx<'_, Message>) {
+        let mdfan = self.settings.can_update();
+        if mdfan {
+            self.settings.busy = true;
+            self.settings.status = "Checking for updates…".to_owned();
+            self.settings.error = false;
+        }
+        self.settings.pawnio_busy = true;
         let proxy = cx.proxy();
         if let Err(err) = std::thread::Builder::new().name("mdfan-update".into()).spawn(move || {
-            proxy.send(Message::Update(work()));
+            if mdfan {
+                proxy.send(Message::Update(update::check()));
+            }
+            proxy.send(Message::PawnIo(pawnio::check()));
         }) {
             self.settings.busy = false;
+            self.settings.pawnio_busy = false;
             self.settings.error = true;
             self.settings.status = format!("Could not start the update task. {err}");
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Hands "install PawnIO" to the elevated helper and waits for it on another thread. The
+    /// helper decides the release and does every check itself.
+    fn begin_pawnio_install(&mut self, cx: &mut Cx<'_, Message>, version: pawnio::Version) {
+        match pawnio::launch() {
+            Ok(launched) => {
+                self.settings.pawnio_busy = true;
+                self.settings.pawnio_installing = Some(version);
+                self.settings.pawnio_note = None;
+                let proxy = cx.proxy();
+                let waiter = std::thread::Builder::new().name("mdfan-pawnio".into())
+                    .spawn(move || proxy.send(Message::PawnIo(pawnio::wait(launched))));
+                if let Err(err) = waiter {
+                    self.settings.pawnio_busy = false;
+                    self.settings.pawnio_installing = None;
+                    self.settings.pawnio_note = Some((format!("The PawnIO install started, but mdfan cannot wait for it. {err}"), true));
+                }
+            }
+            Err(err) => self.settings.pawnio_note = Some((err, true)),
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn pawnio_finished(&mut self, cx: &mut Cx<'_, Message>, event: pawnio::Event) {
+        self.settings.pawnio_busy = false;
+        match event {
+            pawnio::Event::Checked(check) => self.settings.pawnio = Some(check),
+            pawnio::Event::Installed(result) => {
+                self.settings.pawnio_installing = None;
+                self.settings.pawnio_note = Some(match result {
+                    Ok(report) => {
+                        // Shown here: the next start need not show it again.
+                        if let Some((fingerprint, _)) = pawnio::last_report() {
+                            self.claim_record(&fingerprint, window_settings::Preferences::claim_pawnio_report);
+                        }
+                        (report.message, !report.ok)
+                    }
+                    Err(err) => (err, true),
+                });
+                if let Some(check) = &mut self.settings.pawnio {
+                    check.installed = pawnio::installed();
+                }
+            }
         }
         cx.request_redraw_all();
     }
@@ -544,6 +728,12 @@ impl FanApp {
     pub fn show_update_record_for_test(&mut self, record: &str) {
         self.show_update_failure(update::failed_update_for_test(record).expect("a failed-update record"));
     }
+
+    /// Settings after a PawnIO check found `installed` (`None`: missing) and `release`.
+    pub fn show_pawnio_for_test(&mut self, installed: Option<&str>, release: &str) {
+        let installed = installed.map_or(Installed::Missing, |v| Installed::Version(pawnio::Version::parse(v).unwrap()));
+        self.settings.pawnio = Some(pawnio::Check { installed, release: Ok(pawnio::Release::for_test(release)) });
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +769,96 @@ mod tests {
             let lines = p.paragraph_height(Face::Ui, STATUS_SIZE, text_w, &app.settings.status);
             assert!(lines > STATUS_SIZE * 2.0, "{w}x{h}: the test text should wrap");
             assert!(a.updates.y + STATUS_TOP + lines <= a.updates.bottom() - 4.0, "{w}x{h}: status cut off");
+            assert!(a.updates.bottom() <= a.configuration.y, "{w}x{h}: Updates card overlaps Configuration");
+        }
+    }
+
+    fn live_app() -> FanApp {
+        let config = Config::example();
+        let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
+        app.settings.demo = false;
+        app.settings.managed = false;
+        app
+    }
+
+    #[test]
+    fn the_pawnio_row_offers_only_a_newer_release() {
+        let mut app = live_app();
+        assert_eq!(pawnio_lines(&app.settings), None, "nothing before the first check");
+        app.show_pawnio_for_test(Some("2.2.0.0"), "2.3.0");
+        let lines = pawnio_lines(&app.settings).unwrap();
+        assert_eq!(lines.title, "PawnIO driver 2.2.0");
+        assert_eq!(lines.detail, "PawnIO 2.3.0 is available.");
+        assert_eq!(lines.button.as_deref(), Some("Install PawnIO 2.3.0"));
+        assert!(app.settings_enabled(T::InstallPawnIo));
+        app.show_pawnio_for_test(Some("2.3.0"), "2.3.0");
+        let lines = pawnio_lines(&app.settings).unwrap();
+        assert_eq!((lines.detail.as_str(), lines.button), ("Up to date.", None));
+        assert!(!app.settings_enabled(T::InstallPawnIo));
+        app.show_pawnio_for_test(None, "2.3.0");
+        let lines = pawnio_lines(&app.settings).unwrap();
+        assert_eq!(lines.title, "PawnIO driver is not installed");
+        assert!(lines.error && lines.button.is_some(), "{lines:?}");
+        app.show_pawnio_for_test(Some("2.0.0"), "2.3.0");
+        assert!(pawnio_lines(&app.settings).unwrap().button.is_none(), "too old to upgrade in place");
+        app.settings.pawnio = Some(pawnio::Check { installed: Installed::Unreadable, release: Ok(pawnio::Release::for_test("2.3.0")) });
+        assert!(pawnio_lines(&app.settings).unwrap().button.is_none(), "unreadable installed version");
+        app.settings.pawnio = Some(pawnio::Check { installed: Installed::Missing, release: Err("offline".into()) });
+        let lines = pawnio_lines(&app.settings).unwrap();
+        assert!(lines.error && lines.detail == "offline" && lines.button.is_none(), "{lines:?}");
+    }
+
+    #[test]
+    fn hub_leaves_the_pawnio_offer_and_demo_hides_it() {
+        let mut app = live_app();
+        app.show_pawnio_for_test(Some("2.2.0"), "2.3.0");
+        app.settings.managed = true;
+        assert!(!app.settings_enabled(T::CheckUpdates) && !app.settings_enabled(T::InstallUpdate));
+        assert!(app.settings_enabled(T::InstallPawnIo));
+        assert!(pawnio_lines(&app.settings).unwrap().button.is_some());
+        app.settings.demo = true;
+        assert_eq!(pawnio_lines(&app.settings), None);
+        assert!(!app.settings_enabled(T::InstallPawnIo));
+    }
+
+    #[test]
+    fn a_pawnio_install_is_refused_with_pending_edits_or_other_update_work() {
+        let mut app = live_app();
+        app.show_pawnio_for_test(Some("2.2.0"), "2.3.0");
+        app.edit.poll_interval_ms = 3500;
+        app.after_edit();
+        assert!(!app.settings_enabled(T::InstallPawnIo));
+        app.do_revert();
+        assert!(app.settings_enabled(T::InstallPawnIo));
+        app.settings.busy = true;
+        assert!(!app.settings_enabled(T::InstallPawnIo));
+        app.settings.busy = false;
+        app.settings.pawnio_busy = true;
+        app.settings.pawnio_installing = Some(pawnio::Version::parse("2.3.0").unwrap());
+        assert!(!app.settings_enabled(T::InstallPawnIo) && !app.settings_enabled(T::InstallUpdate) && !app.settings_enabled(T::CheckUpdates));
+        let lines = pawnio_lines(&app.settings).unwrap();
+        assert!(lines.detail.starts_with("Installing PawnIO 2.3.0") && lines.button.is_none(), "{lines:?}");
+    }
+
+    #[test]
+    fn the_pawnio_row_fits_inside_the_updates_card() {
+        use crate::logic::{H, MIN_H, MIN_W, W};
+        use mdshared_text::Bitmap;
+        let mut app = live_app();
+        app.show_pawnio_for_test(Some("2.2.0"), "2.3.0");
+        app.go_to_page(super::super::Page::Settings);
+        app.settings.pawnio_note = Some(("The PawnIO installer failed with code 1603. PawnIO 2.2.0 is still installed. The engine did not start again: start it from Overview, and see the engine log.".into(), true));
+        for (w, h) in [(MIN_W, MIN_H), (W, H)] {
+            let mut bmp = Bitmap::new(w as u32, h as u32);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let l = Layout::compute(&mut p, &app, w, h);
+            let a = &l.window_settings;
+            assert!(a.pawnio_row.y >= a.updates.y + STATUS_TOP && a.pawnio_row.bottom() <= a.updates.bottom() + 0.5, "{w}x{h}");
+            let detail = p.paragraph_height(Face::Ui, PAWNIO_DETAIL_SIZE, a.pawnio_detail_w, &app.settings.pawnio_note.as_ref().unwrap().0);
+            assert!(a.pawnio_row.y + PAWNIO_DETAIL + detail <= a.updates.bottom() - 4.0, "{w}x{h}: detail cut off");
+            assert!(a.pawnio_install.right() <= a.updates.right() - 15.0 && a.pawnio_install.y > a.pawnio_row.y, "{w}x{h}");
+            assert!(a.pawnio_install.x > a.updates.x + 16.0 + a.pawnio_detail_w, "{w}x{h}: button overlaps the text");
             assert!(a.updates.bottom() <= a.configuration.y, "{w}x{h}: Updates card overlaps Configuration");
         }
     }

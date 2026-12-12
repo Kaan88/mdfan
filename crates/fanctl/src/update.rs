@@ -6,6 +6,7 @@ use std::io::{self, BufRead};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::OpenMutexW;
-use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub const REPO: &str = "https://github.com/Kaan88/mdfan";
@@ -112,7 +113,7 @@ fn powershell() -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn protected_window() -> Result<PathBuf, String> {
+pub(crate) fn protected_window() -> Result<PathBuf, String> {
     let result = powershell()?.arg(concat!(
         include_str!("../../../installer/check-install-tree.ps1"),
         "\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\nGet-ProtectedEnginePath"
@@ -124,7 +125,7 @@ fn protected_window() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn update_guard(name: &str) -> Result<single_mutex::Guard, String> {
+pub(crate) fn update_guard(name: &str) -> Result<single_mutex::Guard, String> {
     match single_mutex::acquire(name) {
         Instance::First(guard) if guard.held() => Ok(guard),
         _ => Err("Another update is active or the update lock is unavailable.".into()),
@@ -136,7 +137,7 @@ pub fn install(offer: &Offer) -> Event {
     Event::Installed((|| {
         let guard = update_guard("mdfan-update")?;
         ensure_setup_idle()?;
-        launch_helper(&protected_window()?, &offer.version)?;
+        launch_helper(&protected_window()?, &format!("--install-update {}", offer.version), false)?;
         Ok(guard)
     })())
 }
@@ -199,7 +200,7 @@ pub fn failed_update_for_test(text: &str) -> Option<String> {
 }
 
 /// FNV-1a of the record; the waiter writes a timestamp into it, so each attempt differs.
-fn record_fingerprint(text: &str) -> String {
+pub(crate) fn record_fingerprint(text: &str) -> String {
     let hash = text.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
     format!("{hash:016x}")
 }
@@ -228,7 +229,7 @@ fn verify_setup(path: &Path, setup: &Download) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_setup_idle() -> Result<(), String> {
+pub(crate) fn ensure_setup_idle() -> Result<(), String> {
     // Inno Setup holds this mutex while installing, including after the updating window exits.
     let name = wide(SETUP_MUTEX);
     let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
@@ -244,16 +245,18 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn setup_command(path: &Path, version: &Version) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
-    (wide(path), wide("runas"), wide(format!("--install-update {version}")))
+fn setup_command(path: &Path, parameters: &str) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    (wide(path), wide("runas"), wide(parameters))
 }
 
-fn launch_helper(path: &Path, version: &Version) -> Result<(), String> {
-    let (file, verb, parameters) = setup_command(path, version);
+/// Asks Windows to start the installed helper elevated with `parameters`. With `keep_process`
+/// the helper's process handle is returned (when Windows gives one) so the caller can wait.
+pub(crate) fn launch_helper(path: &Path, parameters: &str, keep_process: bool) -> Result<Option<OwnedHandle>, String> {
+    let (file, verb, parameters) = setup_command(path, parameters);
     let directory = wide(path.parent().ok_or("Could not locate the protected mdfan installation.")?);
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if keep_process { SEE_MASK_NOCLOSEPROCESS } else { 0 },
         lpFile: file.as_ptr(),
         lpVerb: verb.as_ptr(),
         lpParameters: parameters.as_ptr(),
@@ -268,10 +271,11 @@ fn launch_helper(path: &Path, version: &Version) -> Result<(), String> {
         let error = (ShellExecuteExW(&mut launch) == 0).then(io::Error::last_os_error);
         CoUninitialize();
         if let Some(error) = error {
-            return Err(format!("Could not start mdfan Setup. {error}"));
+            return Err(format!("Could not start the mdfan update helper. {error}"));
         }
     }
-    Ok(())
+    // SAFETY: with SEE_MASK_NOCLOSEPROCESS a non-null hProcess is a handle the caller owns.
+    Ok((keep_process && !launch.hProcess.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(launch.hProcess) }))
 }
 
 pub fn open_folder(path: Option<PathBuf>) -> Result<(), String> {
@@ -349,10 +353,11 @@ windows-x86_64.size: 3\n";
     #[test]
     fn setup_command_keeps_the_executable_separate_from_parameters() {
         let path = Path::new(r"C:\Program Files\mdfan\mdfan.exe");
-        let (file, verb, args) = setup_command(path, &Version::parse("1.2.3").unwrap());
+        let (file, verb, args) = setup_command(path, "--install-update 1.2.3");
         assert_eq!(file, wide(path));
         assert_eq!(verb, wide("runas"));
         assert_eq!(args, wide("--install-update 1.2.3"));
+        assert_eq!(setup_command(path, crate::pawnio::HELPER_ARG).2, wide("--install-pawnio"));
         assert_eq!(SETUP_ARGS, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE");
     }
 

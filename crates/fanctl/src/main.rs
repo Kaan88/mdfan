@@ -15,6 +15,7 @@ mod app;
 mod demo;
 mod engine;
 mod logic;
+mod pawnio;
 mod relaunch;
 #[cfg(test)]
 mod shots;
@@ -112,6 +113,14 @@ fn main() {
             .and_then(|version| update::install_selected(&version));
         if let Err(error) = result {
             tell(&format!("Update stopped: {error}"), true);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some(pawnio::HELPER_ARG) {
+        // The window that started this shows the result from the helper's record.
+        if let Err(error) = pawnio::run_helper() {
+            tell(&format!("PawnIO install stopped: {error}"), true);
             std::process::exit(1);
         }
         return;

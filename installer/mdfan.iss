@@ -100,6 +100,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [UninstallDelete]
 ; Written by the standalone updater's waiter after Setup exits.
 Type: files; Name: "{app}\update-result.txt"
+; Written by the window's PawnIO install helper (mdfan.exe --install-pawnio).
+Type: files; Name: "{app}\pawnio-result.txt"
 ; Staged by PrepareToInstall and deleted after it ran; listed in case Setup was interrupted.
 Type: files; Name: "{app}\PawnIO_setup.exe"
 

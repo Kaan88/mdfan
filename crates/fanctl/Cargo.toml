@@ -16,6 +16,7 @@ mdshared-fetch = { workspace = true }
 mdshared-text = { workspace = true }
 mdshared-ui = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
 toml = "1.2.3"
 windows = { version = "0.101", features = [
@@ -25,6 +26,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell",
 ] }
 windows-sys = { workspace = true, features = [
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",

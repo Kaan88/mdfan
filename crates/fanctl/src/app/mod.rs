@@ -71,6 +71,7 @@ const WAIT: Duration = Duration::from_secs(3);
 pub enum Message {
     Started(Result<(), String>),
     Update(update::Event),
+    PawnIo(crate::pawnio::Event),
     ImportReady(Result<fanctl_core::fancontrol_import::Import, String>),
 }
 
@@ -166,6 +167,7 @@ pub enum T {
     AutoUpdates,
     CheckUpdates,
     InstallUpdate,
+    InstallPawnIo,
     Import,
     Repository,
     LogsFolder,
@@ -351,7 +353,7 @@ impl T {
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
-            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            T::Backdrop(_) | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate | T::InstallPawnIo
             | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
             | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
@@ -2720,6 +2722,7 @@ impl App for FanApp {
                 cx.request_redraw_all();
             }
             Message::Update(event) => self.update_finished(cx, event),
+            Message::PawnIo(event) => self.pawnio_finished(cx, event),
             Message::ImportReady(result) => {
                 self.show_import(result);
                 self.update_ime(cx);
@@ -2751,6 +2754,11 @@ impl App for FanApp {
                 }
             }
             "close" => cx.exit(),
+            settings::CHECK_TIMER => {
+                self.automatic_check(cx);
+                cx.timer_at(settings::CHECK_TIMER, cx.now() + settings::CHECK_POLL);
+                cx.request_redraw_all();
+            }
             "place" => {
                 if let Some(value) = self.saver.capture(cx.now(), cx.window()) {
                     self.save_place(value);

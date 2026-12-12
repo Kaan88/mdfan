@@ -733,6 +733,7 @@ dependencies = [
  "mdshared-text",
  "mdshared-ui",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "windows 0.101.0",

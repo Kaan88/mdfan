@@ -1461,9 +1461,9 @@ impl FanApp {
             Ok(()) => {
                 let result = self.save_configuration();
                 match result {
-                    Ok(()) => {
+                    Ok(conflict) => {
                         self.saved = self.edit.clone();
-                        self.errors.clear();
+                        self.errors = conflict.into_iter().collect();
                         self.fresh = false;
                         self.load_error = None;
                     }

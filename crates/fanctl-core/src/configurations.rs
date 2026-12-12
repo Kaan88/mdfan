@@ -78,6 +78,16 @@ impl fmt::Display for Name {
     }
 }
 
+/// What a compare-and-save wrote.
+#[derive(Debug)]
+pub struct Saved {
+    /// The bytes now in the configuration file.
+    pub bytes: Vec<u8>,
+    /// File name of a version another program wrote between the comparison and the
+    /// replacement, kept in the configs folder. [`Configurations::list`] ignores it.
+    pub conflict: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Configurations {
     root: PathBuf,
@@ -185,8 +195,22 @@ impl Configurations {
         self.save_snapshot(name, config, backup, None).map(drop)
     }
 
-    /// An expected snapshot of None denotes a file the editor could not read.
-    pub fn save_snapshot(&self, name: &Name, config: &Config, backup: bool, expected: Option<Option<&[u8]>>) -> io::Result<Vec<u8>> {
+    /// An expected snapshot of None denotes a file the editor could not read. With a snapshot,
+    /// a version another program writes after the comparison is kept beside the configuration
+    /// and named in [`Saved::conflict`].
+    pub fn save_snapshot(&self, name: &Name, config: &Config, backup: bool, expected: Option<Option<&[u8]>>) -> io::Result<Saved> {
+        self.save_snapshot_racing(name, config, backup, expected, || {})
+    }
+
+    /// `race` runs after the comparison and before the replacement, for tests.
+    fn save_snapshot_racing(
+        &self,
+        name: &Name,
+        config: &Config,
+        backup: bool,
+        expected: Option<Option<&[u8]>>,
+        race: impl FnOnce(),
+    ) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let path = self.path(name);
         if let Some(expected) = expected {
@@ -207,8 +231,14 @@ impl Configurations {
             write_atomic(&backup, &bytes)?;
         }
         let bytes = config.to_toml().into_bytes();
-        write_atomic(&path, &bytes)?;
-        Ok(bytes)
+        let conflict = match expected {
+            Some(expected) => replace_preserving(&path, name, &bytes, expected, race)?,
+            None => {
+                write_atomic(&path, &bytes)?;
+                None
+            }
+        };
+        Ok(Saved { bytes, conflict })
     }
 
     pub fn rename(&self, old: &Name, new: &Name) -> io::Result<()> {
@@ -298,7 +328,9 @@ pub fn parse_config(bytes: &[u8], board: Option<&BoardDescription>) -> io::Resul
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Write `bytes` to a new file beside `path` and flush it. The temporary name has no `.toml`
+/// extension, so `list` never shows it.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let (tmp, mut file) = loop {
         let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{id}", std::process::id()));
@@ -310,11 +342,140 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let published = written.and_then(|()| fs::rename(&tmp, path));
+    match written {
+        Ok(()) => Ok(tmp),
+        Err(error) => {
+            let _ = fs::remove_file(tmp);
+            Err(error)
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = write_temp(path, bytes)?;
+    let published = fs::rename(&tmp, path);
     if published.is_err() {
         let _ = fs::remove_file(tmp);
     }
     published
+}
+
+/// Replace a configuration without losing a version another program wrote after the caller
+/// compared the file with `expected`. The current file is moved aside under a conflict name,
+/// then the new file is moved into place. Neither move overwrites, so a file written to either
+/// name in between survives. The moved-aside file is deleted when it still holds `expected`;
+/// otherwise its name is returned. Each move is a rename, so readers see the old file, no file
+/// for a moment, or the new file, never a partial one. The new file keeps the permissions it
+/// inherited from the folder, as with a plain rename.
+fn replace_preserving(
+    path: &Path,
+    name: &Name,
+    bytes: &[u8],
+    expected: Option<&[u8]>,
+    race: impl FnOnce(),
+) -> io::Result<Option<String>> {
+    let tmp = write_temp(path, bytes)?;
+    race();
+    let result = displace_and_publish(path, name, &tmp, expected);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn displace_and_publish(path: &Path, name: &Name, tmp: &Path, expected: Option<&[u8]>) -> io::Result<Option<String>> {
+    let stamp = local_timestamp();
+    let mut displaced = None;
+    for attempt in 1..=100 {
+        // A dot in the stem is not a valid configuration name, so `list` ignores these files.
+        let suffix = if attempt == 1 { String::new() } else { format!("-{attempt}") };
+        let candidate = path.with_file_name(format!("{name}.conflict-{stamp}{suffix}.toml"));
+        match move_no_replace(path, &candidate) {
+            Ok(()) => {
+                displaced = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break, // nothing to move aside
+            Err(e) => return Err(io::Error::new(e.kind(), format!("Could not move {name}.toml aside to replace it: {e}"))),
+        }
+        if attempt == 100 {
+            return Err(io::Error::other(format!("Could not find a free name to move {name}.toml aside")));
+        }
+    }
+    let kept = |displaced: &Path| {
+        let same = File::open(displaced)
+            .and_then(|file| read_bounded(file, MAX_CONFIG_BYTES))
+            .is_ok_and(|bytes| Some(bytes.as_slice()) == expected);
+        if same {
+            let _ = fs::remove_file(displaced);
+            None
+        } else {
+            displaced.file_name().map(|file| file.to_string_lossy().into_owned())
+        }
+    };
+    if let Err(error) = move_no_replace(tmp, path) {
+        let Some(displaced) = displaced else { return Err(error) };
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            // Another program wrote the name between the two moves. Its file stays.
+            let mut message = format!("Another program saved {name}.toml during Apply. Revert the draft to load it.");
+            if let Some(file) = kept(&displaced) {
+                message.push_str(&format!(" The version before it is kept as {file}."));
+            }
+            return Err(io::Error::other(message));
+        }
+        if move_no_replace(&displaced, path).is_ok() {
+            return Err(error);
+        }
+        let file = displaced.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("Could not save {name}.toml: {error}. The previous file is kept as {file}."),
+        ));
+    }
+    Ok(displaced.and_then(|displaced| kept(&displaced)))
+}
+
+/// Rename without replacing an existing destination.
+#[cfg(windows)]
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: both are NUL-terminated wide strings that outlive the call. Flags 0: no replace,
+    // no copy across volumes.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
+#[cfg(windows)]
+fn local_timestamp() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: GetLocalTime only fills the struct.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        GetLocalTime(&mut time);
+        time
+    };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+fn local_timestamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs()).to_string()
 }
 
 #[cfg(test)]
@@ -405,6 +566,112 @@ mod tests {
         assert_eq!(store.active().unwrap(), quiet);
         store.delete(&broken).unwrap();
         assert!(!store.path(&broken).exists());
+    }
+
+    fn config_dir_entries(store: &Configurations) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(store.root.join("configs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn apply_without_interference_leaves_no_conflict_file() {
+        let test = TestStore::new();
+        let store = &test.0;
+        store.initialize(&Config::generic()).unwrap();
+        let name = Name::default();
+        let before = store.contents(&name).unwrap();
+        let saved = store.save_snapshot(&name, &Config::example(), false, Some(Some(&before))).unwrap();
+        assert!(saved.conflict.is_none());
+        assert_eq!(store.contents(&name).unwrap(), saved.bytes);
+        assert_eq!(config_dir_entries(store), ["Default.toml"]);
+        // A file that did not exist when compared is created the same way.
+        let new = Name::parse("New").unwrap();
+        assert!(store.save_snapshot(&new, &Config::generic(), false, Some(None)).unwrap().conflict.is_none());
+        assert_eq!(config_dir_entries(store), ["Default.toml", "New.toml"]);
+    }
+
+    #[test]
+    fn an_external_edit_during_apply_is_kept_under_a_conflict_name_and_not_listed() {
+        let test = TestStore::new();
+        let store = &test.0;
+        store.initialize(&Config::generic()).unwrap();
+        let name = Name::default();
+        let path = store.path(&name);
+        let listed = store.list().unwrap();
+        // An editor that rewrites the file in place, then one that renames a new file over it.
+        type Edit = fn(&Path, &[u8]);
+        let edits: [(&[u8], Edit); 2] = [
+            (b"# rewritten in place\n", |path, bytes| fs::write(path, bytes).unwrap()),
+            (b"# replaced by rename\n", |path, bytes| {
+                let other = path.with_file_name("editor-save.tmp");
+                fs::write(&other, bytes).unwrap();
+                fs::rename(other, path).unwrap();
+            }),
+        ];
+        let mut kept = Vec::new();
+        for (external, edit) in edits {
+            let before = store.contents(&name).unwrap();
+            let saved = store
+                .save_snapshot_racing(&name, &Config::example(), false, Some(Some(&before)), || edit(&path, external))
+                .unwrap();
+            let conflict = saved.conflict.expect("the displaced edit is reported");
+            assert!(conflict.starts_with("Default.conflict-") && conflict.ends_with(".toml"), "{conflict}");
+            assert_eq!(fs::read(store.root.join("configs").join(&conflict)).unwrap(), external);
+            assert_eq!(store.contents(&name).unwrap(), saved.bytes, "the Apply stays in effect");
+            assert!(!kept.contains(&conflict), "a second conflict gets its own name");
+            kept.push(conflict);
+        }
+        assert_eq!(store.list().unwrap(), listed);
+        let mut expected = kept.clone();
+        expected.push("Default.toml".into());
+        expected.sort();
+        assert_eq!(config_dir_entries(store), expected);
+        for file in &kept {
+            assert!(Name::parse(Path::new(file).file_stem().unwrap().to_str().unwrap()).is_err());
+        }
+        // A rename or create still treats the name as free of the conflict files.
+        store.create(&Name::parse("Night").unwrap(), &Config::generic()).unwrap();
+        assert_eq!(store.list().unwrap().len(), listed.len() + 1);
+    }
+
+    #[test]
+    fn a_file_deleted_during_apply_is_recreated_without_a_conflict() {
+        let test = TestStore::new();
+        let store = &test.0;
+        store.initialize(&Config::generic()).unwrap();
+        let name = Name::default();
+        let path = store.path(&name);
+        let before = store.contents(&name).unwrap();
+        let saved = store
+            .save_snapshot_racing(&name, &Config::example(), false, Some(Some(&before)), || fs::remove_file(&path).unwrap())
+            .unwrap();
+        assert!(saved.conflict.is_none());
+        assert_eq!(store.load(&name, None).unwrap(), Config::example());
+        assert_eq!(config_dir_entries(store), ["Default.toml"]);
+    }
+
+    #[test]
+    fn a_name_written_between_the_two_moves_is_never_overwritten() {
+        let test = TestStore::new();
+        let store = &test.0;
+        store.initialize(&Config::generic()).unwrap();
+        let name = Name::default();
+        let path = store.path(&name);
+        let before = store.contents(&name).unwrap();
+        let tmp = write_temp(&path, b"new").unwrap();
+        // Simulate the first move, then another program creating the name.
+        let aside = path.with_file_name("aside");
+        fs::rename(&path, &aside).unwrap();
+        fs::write(&path, b"# other program").unwrap();
+        assert_eq!(move_no_replace(&tmp, &path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"# other program");
+        assert_eq!(fs::read(&aside).unwrap(), before);
+        fs::remove_file(tmp).unwrap();
+        fs::remove_file(aside).unwrap();
     }
 
     #[test]

@@ -308,18 +308,26 @@ impl FanApp {
     }
 
     fn switch_configuration(&mut self, name: Name, apply: bool) {
+        let mut conflict = Vec::new();
         if apply && !self.pending.is_empty() {
             self.do_apply();
             if !self.pending.is_empty() {
                 self.configurations.as_mut().unwrap().error = Some(self.errors.join(" "));
                 return;
             }
+            conflict = std::mem::take(&mut self.errors); // a notice from a successful Apply
         }
         let manager = self.configurations.as_ref().unwrap();
         let Some(store) = &manager.store else { return };
         match store.select_snapshot(&name, self.description()) {
-            Ok((config, bytes)) => self.install_configuration(name, config, bytes),
-            Err(error) => self.configurations.as_mut().unwrap().error = Some(format!("{name}.toml: {error}")),
+            Ok((config, bytes)) => {
+                self.install_configuration(name, config, bytes);
+                self.errors = conflict;
+            }
+            Err(error) => {
+                self.configurations.as_mut().unwrap().error = Some(format!("{name}.toml: {error}"));
+                self.errors = conflict;
+            }
         }
     }
 
@@ -352,17 +360,22 @@ impl FanApp {
         }
     }
 
-    pub(super) fn save_configuration(&mut self) -> io::Result<()> {
+    /// Returns a notice when another program changed the file during the save: its version
+    /// is kept under a conflict name and the applied edits stay.
+    pub(super) fn save_configuration(&mut self) -> io::Result<Option<String>> {
         let Some(manager) = &mut self.configurations else {
-            return Ok(());
+            return Ok(None);
         }; // demo edits stay in memory
         let store = manager
             .store
             .as_ref()
             .ok_or_else(|| io::Error::other("No %APPDATA% directory"))?;
-        manager.bytes = Some(store.save_snapshot(&manager.current, &self.edit, self.load_error.is_some(), Some(manager.bytes.as_deref()))?);
+        let saved = store.save_snapshot(&manager.current, &self.edit, self.load_error.is_some(), Some(manager.bytes.as_deref()))?;
+        manager.bytes = Some(saved.bytes);
         manager.revision = self.edit.revision();
-        Ok(())
+        Ok(saved.conflict.map(|file| {
+            format!("Saved, but another program changed {}.toml meanwhile. Its version is kept as {file}.", manager.current)
+        }))
     }
 
     pub(super) fn editing_configuration(&self) -> Option<&Name> {

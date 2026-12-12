@@ -117,6 +117,7 @@ Type: files; Name: "{app}\update-result.txt"
 ; --relaunch-unelevated, or Setup when that could not run).
 Type: files; Name: "{app}\update-setup.log"
 Type: files; Name: "{app}\update-relaunch.txt"
+Type: files; Name: "{app}\update-relaunch.txt.tmp"
 ; Written by the window's PawnIO install helper (mdfan.exe --install-pawnio).
 Type: files; Name: "{app}\pawnio-result.txt"
 ; Staged by PrepareToInstall and deleted after it ran; listed in case Setup was interrupted.
@@ -675,13 +676,26 @@ begin
   Result := ExpandConstant('{app}\update-relaunch.txt');
 end;
 
-// What Setup records when mdfan.exe --relaunch-unelevated could not record it itself.
+// What Setup records when mdfan.exe --relaunch-unelevated could not record it itself. UTF-8, as
+// the window reads it: the reason can hold Windows' localized error text. The at= line makes each
+// attempt's record differ, so the window shows a repeated failure again. Written to a temporary
+// file and renamed, so the window never reads half a record.
 procedure RecordRelaunchFailure(Why: String);
+var
+  Line, Temp: String;
 begin
   Log('The window was not reopened: ' + Why);
-  if not FileExists(RelaunchRecord) then
-    SaveStringToFile(RelaunchRecord, 'version={#AppVersion}' + #13#10 + 'relaunch=failed' + #13#10
-      + 'error=' + Why + #13#10, False);
+  if FileExists(RelaunchRecord) then Exit; // The helper recorded it.
+  Line := Why;
+  StringChangeEx(Line, #13, ' ', True);
+  StringChangeEx(Line, #10, ' ', True);
+  Temp := RelaunchRecord + '.tmp';
+  if not (SaveStringToFile(Temp, Utf8Encode('version={#AppVersion}' + #13#10 + 'relaunch=failed' + #13#10
+            + 'error=' + Line + #13#10 + 'at=' + GetDateTimeString('yyyymmddhhnnsszzz', '-', ':') + #13#10), False)
+          and RenameFile(Temp, RelaunchRecord)) then begin
+    Log('Could not write ' + RelaunchRecord);
+    DeleteFile(Temp);
+  end;
 end;
 
 // Keeps Setup's log of an update beside the programs as update-setup.log. Setup logs into the

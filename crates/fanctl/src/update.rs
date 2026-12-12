@@ -36,6 +36,10 @@ pub const RELAUNCH_FILE: &str = "update-relaunch.txt";
 /// Setup's log of the last standalone update, in the installation folder: Setup logs into the
 /// staging folder, which is removed after it, and copies the log here at exit (best effort).
 pub const SETUP_LOG: &str = "update-setup.log";
+/// How much of a result record is read: the records are a few short lines.
+const MAX_RECORD_BYTES: u64 = 8 * 1024;
+/// How much of a recorded reason the window shows.
+const MAX_REASON_CHARS: usize = 300;
 /// Where the updater asks Setup to log: inside the update's own new staging folder, so no other
 /// program can hold the file open and make Setup stop because it cannot create its log.
 const STAGED_SETUP_LOG: &str = "setup.log";
@@ -219,7 +223,7 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
 /// than the version it installed. The window shows each record once.
 pub fn failed_update() -> Option<(String, String)> {
     let dir = std::env::current_exe().ok()?.parent()?.to_owned();
-    let text = fs::read_to_string(dir.join(RESULT_FILE)).ok()?;
+    let text = record_text(&read_record(&dir.join(RESULT_FILE)).ok()?);
     let message = failed_update_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)?;
     Some((record_fingerprint(&text), message))
 }
@@ -258,9 +262,40 @@ pub fn relaunch_record(version: &str, outcome: &Result<(), String>, at_ms: u64) 
 /// for a record without the field.
 pub fn failed_relaunch() -> Option<(String, String)> {
     let dir = std::env::current_exe().ok()?.parent()?.to_owned();
-    let text = fs::read_to_string(dir.join(RELAUNCH_FILE)).ok()?;
-    let message = failed_relaunch_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)?;
+    let bytes = read_record(&dir.join(RELAUNCH_FILE)).ok()?;
+    relaunch_failure(&bytes, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)
+}
+
+/// The first [`MAX_RECORD_BYTES`] of a result record.
+fn read_record(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A record as text: UTF-8, with anything else (Setup's ANSI text from an older build, a cut
+/// character at the cap) replaced rather than refused, and without a byte-order mark.
+fn record_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
+}
+
+fn relaunch_failure(bytes: &[u8], current: &Version) -> Option<(String, String)> {
+    let text = record_text(bytes);
+    let message = failed_relaunch_message(&text, current)?;
     Some((record_fingerprint(&text), message))
+}
+
+/// A recorded reason as one line of plain text: control characters become spaces, runs of
+/// spaces one, and at most [`MAX_REASON_CHARS`] characters are kept.
+fn plain_reason(text: &str) -> String {
+    let text = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(MAX_REASON_CHARS) {
+        Some((end, _)) => format!("{}\u{2026}", text[..end].trim_end()),
+        None => text,
+    }
 }
 
 fn failed_relaunch_message(text: &str, current: &Version) -> Option<String> {
@@ -268,7 +303,7 @@ fn failed_relaunch_message(text: &str, current: &Version) -> Option<String> {
     if version != *current || record_field(text, "relaunch")? != "failed" {
         return None;
     }
-    let why = record_field(text, "error").filter(|error| !error.is_empty())
+    let why = record_field(text, "error").map(plain_reason).filter(|error| !error.is_empty())
         .map_or_else(String::new, |error| format!(" ({})", error.trim_end_matches('.')));
     Some(format!(
         "mdfan {version} was installed, but the window could not be reopened after the update{why}. Setup's log is {SETUP_LOG} in the installation folder."
@@ -469,6 +504,45 @@ windows-x86_64.size: 3\n";
         assert_eq!(failed_relaunch_message("version=1.2.3\r\nexit=0\r\nat=5\r\n", &current), None);
         assert_eq!(failed_relaunch_message("garbage", &current), None);
         assert_ne!(record_fingerprint(&failed), record_fingerprint(&relaunch_record("1.2.3", &Err("x".into()), 9)));
+    }
+
+    #[test]
+    fn a_reopen_record_is_read_capped_and_lossily() {
+        let current = Version::parse("1.2.3").unwrap();
+        // Setup's ANSI text from an older build, or any stray byte, still reads.
+        let bytes = b"version=1.2.3\r\nrelaunch=failed\r\nerror=Zugriff verweigert \xfc\r\nat=1\r\n";
+        let (_, message) = relaunch_failure(bytes, &current).expect("invalid UTF-8 is read lossily");
+        assert!(message.contains("(Zugriff verweigert \u{fffd})"), "{message}");
+        // A byte-order mark does not hide the first field.
+        assert!(relaunch_failure(b"\xef\xbb\xbfversion=1.2.3\r\nrelaunch=failed\r\n", &current).is_some());
+        // Control characters do not reach the window, and the reason is bounded.
+        let noisy = b"version=1.2.3\r\nrelaunch=failed\r\nerror=a\x07b\x1b[31mc\rd\te\r\n";
+        let (_, message) = relaunch_failure(noisy, &current).unwrap();
+        assert!(message.contains("(a b [31mc d e)"), "{message}");
+        let long = format!("version=1.2.3\r\nrelaunch=failed\r\nerror={}\r\n", "x".repeat(5000));
+        let (_, message) = relaunch_failure(long.as_bytes(), &current).unwrap();
+        assert!(message.chars().count() < MAX_REASON_CHARS + 200, "{}", message.len());
+        assert!(message.contains("x\u{2026})"), "{message}");
+        // Setup's own records differ by their `at`, so a repeated failure is shown again.
+        let setup = |at: &str| format!("version=1.2.3\r\nrelaunch=failed\r\nerror=same\r\nat={at}\r\n");
+        let first = relaunch_failure(setup("20261213120000").as_bytes(), &current).unwrap();
+        let second = relaunch_failure(setup("20261213120001").as_bytes(), &current).unwrap();
+        assert_eq!(first.1, second.1);
+        assert_ne!(first.0, second.0);
+    }
+
+    #[test]
+    fn an_oversized_record_is_read_only_up_to_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RELAUNCH_FILE);
+        let mut text = b"version=1.2.3\r\nrelaunch=failed\r\nerror=".to_vec();
+        text.resize(1024 * 1024, b'y');
+        fs::write(&path, &text).unwrap();
+        let bytes = read_record(&path).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_RECORD_BYTES);
+        let (_, message) = relaunch_failure(&bytes, &Version::parse("1.2.3").unwrap()).unwrap();
+        assert!(message.chars().count() < MAX_REASON_CHARS + 200);
+        assert!(read_record(&dir.path().join("missing.txt")).is_err());
     }
 
     #[test]

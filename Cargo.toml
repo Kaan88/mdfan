@@ -15,7 +15,7 @@ mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2e
 mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d", features = ["host"] }
-windows-sys = { version = "0.60", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

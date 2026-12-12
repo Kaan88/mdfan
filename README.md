@@ -24,7 +24,7 @@ The engine checks the motherboard's firmware identity and the detected chip befo
 
 ## Requirements
 
-- **Windows 11, x64.**
+- **Windows 10 or 11, x64.** mdfan is developed and tested on Windows 11. On Windows 10 (and Windows 11 before 22H2) the window has no Mica/Acrylic backdrop and draws its chrome in a flat colour instead; Windows 10 itself has not been tested.
 - **[PawnIO](https://pawnio.eu)** installed in its default Program Files folder. Setup refuses to run without it, and the engine will not load a `PawnIOLib.dll` that non-administrators can change.
 - **An administrator account with UAC on.** Install from the account that will use mdfan and approve the UAC prompt for that same account. The engine reads configurations and writes its log with that account's limited desktop token; with UAC off, or when a standard account is elevated with another account's credentials, it stays on BIOS control and says why.
 - **Fan Control closed.** Exit Fan Control and remove it from your startup programs. mdfan stays paused while `FanControl.exe` runs.

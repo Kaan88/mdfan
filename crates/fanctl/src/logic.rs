@@ -701,6 +701,21 @@ pub fn fan_rows(
         .collect()
 }
 
+/// The rows of a stopped engine by its readable hand-back record: a header the record lists may
+/// still be under manual control ("Unconfirmed"); every other one was confirmed back on BIOS
+/// control. No engine reads the hardware, so duty and speed stay empty.
+pub fn mark_recorded(rows: &mut [FanRow], mask: u32) {
+    for (index, row) in rows.iter_mut().enumerate() {
+        let (chip, tone) = if mask & (1 << index) != 0 {
+            ("Unconfirmed", RowTone::Warn)
+        } else {
+            ("BIOS control", RowTone::Outline)
+        };
+        row.chip = chip.into();
+        row.tone = tone;
+    }
+}
+
 /// "6 of 8 on mdfan control", or "all 8 on BIOS control".
 pub fn fan_summary(rows: &[FanRow]) -> String {
     let driven = rows.iter().filter(|r| matches!(r.duty, Duty::Engine(_))).count();
@@ -788,7 +803,7 @@ pub struct Live<'a> {
     pub unconfirmed: bool,
     /// The engine's durable hand-back record (`PendingHeaders`): a mask of header indices that
     /// may still be under manual control, 0 when every header is confirmed on BIOS control, or
-    /// why it could not be read. Read only while the engine is off and left no message.
+    /// why it could not be read. Read only while the engine is off.
     pub hand_back: Option<Result<u32, &'a str>>,
 }
 
@@ -1023,13 +1038,27 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         .map(|(i, tile)| BuiltIn::BOTH.get(i).map_or(tile.label.as_str(), |b| b.source()))
         .collect();
     hist.retain(&keys);
-    let rows = fan_rows(config, status, view, &missing, live.headers);
+    let mut rows = fan_rows(config, status, view, &missing, live.headers);
+    // A stopped engine's hand-back record says which headers it may have left manual.
+    let recorded = match (view, live.hand_back) {
+        (EngineView::Off, Some(Ok(mask))) => Some(mask),
+        _ => None,
+    };
+    if let Some(mask) = recorded {
+        mark_recorded(&mut rows, mask);
+    }
     let banner = stall_banner(live, &rows).or_else(|| banner(live, &missing));
     let fault = matches!(view, EngineView::Running) && banner.as_ref().is_some_and(|b| b.severity == Severity::Error);
     Overview {
         badge: if fault { Some(Badge { label: "Check engine".into(), tone: StatusTone::Error }) } else { badge(view, &missing) },
         banner,
-        summary: if rows.is_empty() { String::new() } else if !view.reading() {
+        summary: if rows.is_empty() { String::new() } else if recorded.is_some() {
+            if rows.iter().any(|r| r.chip == "Unconfirmed") {
+                "Check header ownership".into()
+            } else {
+                format!("all {} on BIOS control", rows.len())
+            }
+        } else if !view.reading() {
             "Header ownership unconfirmed".into()
         } else if rows.iter().any(|r| r.chip == "Manual" || r.chip == "Unconfirmed") {
             "Check header ownership".into()

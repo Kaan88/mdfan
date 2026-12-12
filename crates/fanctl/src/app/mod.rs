@@ -502,7 +502,7 @@ pub struct FanApp {
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
     start_error: Option<String>,
-    /// The hand-back record, read while the engine is off and left no message, and when.
+    /// The hand-back record, read while the engine is off, and when.
     hand_back: Option<(Result<u32, String>, Instant)>,
     pause_sent: Option<Instant>,
     resume_sent: Option<Instant>,
@@ -2396,11 +2396,11 @@ impl FanApp {
         self.read_hand_back(&view, now);
     }
 
-    /// Reads the hand-back record while the engine is off and left no message: at once when
-    /// it goes off, then every [`HAND_BACK_EVERY`]. Forgotten while an engine publishes, so the
-    /// next stop reads it afresh.
+    /// Reads the hand-back record while the engine is off: at once when it goes off, then
+    /// every [`HAND_BACK_EVERY`]. Forgotten while an engine publishes, so the next stop reads
+    /// it afresh.
     fn read_hand_back(&mut self, view: &EngineView, now: Instant) {
-        if *view != EngineView::Off || logic::stopped_message(self.status.as_ref()).is_some() {
+        if *view != EngineView::Off {
             self.hand_back = None;
         } else if self.hand_back.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= HAND_BACK_EVERY) {
             self.hand_back = Some((self.source.hand_back(), now));
@@ -3342,8 +3342,8 @@ mod tests {
         assert!(l.fan_card.bottom() <= h, "the fan card is pushed past the window");
     }
 
-    /// The window reads the hand-back record only while the engine is off and left no message,
-    /// and forgets it once an engine publishes.
+    /// The window reads the hand-back record only while the engine is off, and forgets it once
+    /// an engine publishes.
     #[test]
     fn the_hand_back_record_is_read_only_while_the_engine_is_off() {
         let demo = DemoStatus::new(Config::example()).with_hand_back(Ok(1 << 6));

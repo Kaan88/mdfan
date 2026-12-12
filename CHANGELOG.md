@@ -4,7 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- A window opened after the engine stopped no longer warns about a forced stop when every header is back on BIOS control: it reads the hand-back record instead, and names any header the record still lists.
+- With the engine stopped, Overview's banner and Fan Headers card follow the hand-back record instead of always reporting header ownership as unconfirmed: when every header is back on BIOS control they say so, and otherwise they name only the headers the record still lists. Previously a window opened after a clean exit warned about a forced stop.
 
 ## 0.2.0 - 2026-12-12
 

@@ -747,6 +747,52 @@ fn an_unused_or_briefly_missing_raw_input_shows_no_reading_not_the_failsafe() {
     assert!(model.tiles.iter().all(|t| t.failsafe.is_none()));
 }
 
+/// A stopped engine's card follows its hand-back record when it can be read: every header it
+/// does not list is on BIOS control, and every one it lists is unconfirmed. Without a readable
+/// record nothing is claimed.
+#[test]
+fn a_stopped_engines_card_follows_the_hand_back_record() {
+    let config = Config::example();
+    let mut hist = Histories::new();
+    let card = |hand_back, status| {
+        let model = overview(&Live { hand_back, ..live(&config, status, &EngineView::Off, &NO_WATCH) }, &mut Histories::new());
+        assert!(model.rows.iter().all(|r| !r.clickable && r.duty == Duty::None && r.speed == Speed::None));
+        model
+    };
+    // Not read yet, or unreadable: as before.
+    for hand_back in [None, Some(Err("access denied"))] {
+        let model = card(hand_back, None);
+        assert_eq!(model.summary, "Header ownership unconfirmed");
+        assert_eq!(model.rows[0].chip, "CPU \u{b7} off");
+        assert!(model.rows[5..].iter().all(|r| (r.chip.as_str(), r.tone) == ("Unconfirmed", RowTone::Outline)));
+    }
+    // Every header confirmed back on BIOS control.
+    let model = card(Some(Ok(0)), None);
+    assert_eq!(model.summary, "all 8 on BIOS control");
+    assert!(model.rows.iter().all(|r| (r.chip.as_str(), r.tone) == ("BIOS control", RowTone::Outline)));
+    // SYS_FAN2 and SYS_FAN5 recorded: exactly those are unconfirmed.
+    let model = card(Some(Ok((1 << 3) | (1 << 6))), None);
+    assert_eq!(model.summary, "Check header ownership");
+    for (index, row) in model.rows.iter().enumerate() {
+        let expected = if index == 3 || index == 6 { ("Unconfirmed", RowTone::Warn) } else { ("BIOS control", RowTone::Outline) };
+        assert_eq!((row.chip.as_str(), row.tone), expected, "{}", row.header);
+    }
+    // A clean stop's message does not change the rule.
+    let mut block = running(NOW);
+    block.state = EngineState::Stopped as u32;
+    block.set_message("Stopped; every fan is on BIOS control");
+    assert_eq!(card(None, Some(&block)).summary, "Header ownership unconfirmed");
+    let model = card(Some(Ok(0)), Some(&block));
+    assert_eq!(model.summary, "all 8 on BIOS control");
+    assert!(model.rows.iter().all(|r| r.chip == "BIOS control"));
+    // A live engine's own report wins over the record.
+    let block = example_block(NOW);
+    let running = Live { hand_back: Some(Ok(1 << 6)), ..live(&config, Some(&block), &EngineView::Running, &NO_WATCH) };
+    let model = overview(&running, &mut hist);
+    assert_eq!(model.rows[6].chip, "BIOS control");
+    assert_eq!(model.summary, "5 of 8 on mdfan control");
+}
+
 #[test]
 fn without_an_engine_nothing_is_lost_and_nothing_drives() {
     let config = Config::example();

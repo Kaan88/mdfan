@@ -2,12 +2,12 @@
 //! window, its timer and the message loop, and the system folders.
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateEventW, OpenEventW, EVENT_MODIFY_STATE, SetEvent, WaitForSingleObject, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE, SetEvent, WaitForSingleObject, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
     OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -141,18 +141,20 @@ impl Drop for StopEvent {
     }
 }
 
+const STOP_EVENT_NAME: &str = "Global\\mdfan-request-stop";
+
 pub fn create_stop_event() -> std::io::Result<StopEvent> {
-    create_named_stop_event("Global\\mdfan-request-stop")
+    create_named_stop_event(STOP_EVENT_NAME)
 }
 
+/// Made with the machine-wide objects' security ([`fanctl_core::object_security`]). The caller
+/// holds the writer lease, so an existing event is never a live engine's: another program's.
 fn create_named_stop_event(name: &str) -> std::io::Result<StopEvent> {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    let name = wide(name);
-    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
-    let error = unsafe { GetLastError() };
-    if handle.is_null() { return Err(std::io::Error::from_raw_os_error(error as i32)); }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if error == ERROR_ALREADY_EXISTS { return Err(std::io::Error::other("conflicting stop event")); }
+    use fanctl_core::object_security::{Created, create_event};
+    let handle = match create_event(name)? {
+        Created::New(handle) => handle,
+        Created::Existing(_) => return Err(std::io::Error::other("conflicting stop event")),
+    };
     STOP_EVENT.with_borrow_mut(|slot| {
         if slot.is_some() { return Err(std::io::Error::other("duplicate stop event")); }
         *slot = Some(handle);
@@ -166,11 +168,8 @@ pub fn stop_requested() -> bool {
 }
 
 pub fn signal_stop() -> std::io::Result<()> {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle, AsRawHandle};
-    let name = wide("Global\\mdfan-request-stop");
-    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
-    if event.is_null() { return Err(std::io::Error::last_os_error()); }
-    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    use std::os::windows::io::AsRawHandle;
+    let event = fanctl_core::object_security::open_event(STOP_EVENT_NAME, EVENT_MODIFY_STATE)?;
     if unsafe { SetEvent(event.as_raw_handle()) } == 0 { return Err(std::io::Error::last_os_error()); }
     Ok(())
 }

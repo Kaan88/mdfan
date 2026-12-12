@@ -51,7 +51,7 @@ sparklines differ slightly on every run.
 |---|---|
 | `crates/fanctl-core` | Board table and Windows firmware identity in `board.rs`, TOML config, status block and control messages, and the system-built environment for programs started elevated (`child_env.rs`) |
 | `crates/fanctl-core/src/configurations.rs` | Validated configuration names, migration, selector, locking and atomic saves shared by window and engine |
-| `crates/fanctl-core/src/ownership.rs` | Machine-wide writer lease, maintenance barrier and the `PendingHeaders` hand-back record |
+| `crates/fanctl-core/src/ownership.rs`, `object_security.rs` | Machine-wide writer lease, maintenance barrier and the `PendingHeaders` hand-back record; the owner and DACL of those named objects and the check for a name another program took first |
 | `crates/fanctl-core/src/status.rs`, `history.rs`, `control.rs` | Versioned status v3, history v1 and window messages. Keep layout, reader checks and writer permissions in sync |
 | `crates/fanctl-core/src/fancontrol_import.rs` | Pure converter from Fan Control JSON to a board-validated mdfan config and import notes |
 | `crates/fanctl-hw` | PawnIO and ISA mutex, the PawnIO DLL permission check (`protect.rs`), `Chip` discovery and driver modules, CPUID-selected CPU temperature readers, NVML GPU temperature |

@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs;
-use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -375,20 +375,13 @@ struct Maintenance {
 
 impl Maintenance {
     fn begin() -> Result<Maintenance, String> {
-        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
-        let name = wide(r"Global\mdfan-file-maintenance");
-        // SAFETY: the name is NUL-terminated; a non-null result is a new handle we own.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        let error = unsafe { GetLastError() };
-        if handle.is_null() {
-            return Err("The maintenance lock is unavailable.".into());
+        use fanctl_core::object_security::{Created, create_mutex, is_squatted};
+        match create_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER) {
+            Ok(Created::New(handle)) => Ok(Maintenance { _mutex: handle }),
+            Ok(Created::Existing(_)) => Err("Another mdfan maintenance operation is active.".into()),
+            Err(error) if is_squatted(&error) => Err(error.to_string()),
+            Err(_) => Err("The maintenance lock is unavailable.".into()),
         }
-        let handle = Maintenance { _mutex: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) } };
-        if error == ERROR_ALREADY_EXISTS {
-            return Err("Another mdfan maintenance operation is active.".into());
-        }
-        Ok(handle)
     }
 }
 

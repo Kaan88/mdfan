@@ -8,6 +8,8 @@ pub mod control;
 pub mod fancontrol_import;
 pub mod history;
 #[cfg(windows)]
+pub mod object_security;
+#[cfg(windows)]
 pub mod ownership;
 #[cfg(windows)]
 pub mod section_security;

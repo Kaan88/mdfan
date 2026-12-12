@@ -514,17 +514,22 @@ pub fn run() -> ExitCode {
         win::message_box(&format!("mdfan's engine could not start:\n\n{error}"), true);
         return ExitCode::FAILURE;
     }
+    // Another engine holding the lease is a quiet exit; a name another program took is shown.
+    let refused = |error: std::io::Error| {
+        log::write(&error.to_string());
+        if fanctl_core::object_security::is_squatted(&error) {
+            win::message_box(&format!("mdfan's engine could not start, and the fans stay under BIOS control:\n\n{error}"), true);
+        }
+        ExitCode::FAILURE
+    };
     let _writer = match fanctl_core::ownership::acquire_writer() {
         Ok(lease) => lease,
-        Err(error) => { log::write(&error.to_string()); return ExitCode::FAILURE; }
+        Err(error) => return refused(error),
     };
     // Declared after the lease, so it closes before the lease on every return below.
     let _stop_event = match win::create_stop_event() {
         Ok(event) => event,
-        Err(error) => {
-            log::write(&error.to_string());
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return refused(error),
     };
     match Section::create() {
         Ok(section) => SECTION.with_borrow_mut(|slot| *slot = Some(section)),

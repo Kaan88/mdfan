@@ -5,6 +5,11 @@ motherboard's fan controller through the PawnIO driver. Bugs that let an uneleva
 program influence what the engine runs, loads, reads or writes, or that can leave fans stopped
 or stuck at a fixed speed, are treated as security issues.
 
+The engine's machine-wide named objects (writer lease, maintenance lock, stop request) admit
+only SYSTEM and Administrators. A non-administrator program that creates one of those names
+before mdfan can still keep the engine or Setup from starting until it ends; mdfan detects this
+from the object's owner and says so instead of waiting silently.
+
 ## Reporting a vulnerability
 
 Please report privately through GitHub: **Security → Report a vulnerability** on this

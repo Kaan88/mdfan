@@ -141,15 +141,34 @@ function CloseMaintenanceMutex(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 function OpenWriterMutex(DesiredAccess: Cardinal; InheritHandle: Integer; Name: String): THandle;
   external 'OpenMutexW@kernel32.dll stdcall';
+function ParseDescriptor(Sddl: String; Revision: Cardinal; var Descriptor: THandle; Size: THandle): Boolean;
+  external 'ConvertStringSecurityDescriptorToSecurityDescriptorW@advapi32.dll stdcall';
+function SetObjectSecurity(Handle: THandle; Information: Cardinal; Descriptor: THandle): Boolean;
+  external 'SetKernelObjectSecurity@advapi32.dll stdcall';
+function FreeDescriptor(Memory: THandle): THandle;
+  external 'LocalFree@kernel32.dll stdcall';
 
+// The barrier gets the security the engine gives its machine-wide objects (object_security.rs):
+// owner Administrators, full access for SYSTEM and Administrators only, so no other program can
+// open or hold it, and the engine recognises it as an administrator's. A name that already exists
+// is refused; if no Setup or mdfan update is running, a non-administrator program holds it.
 function BeginMaintenance(): Boolean;
+var
+  Descriptor: THandle;
 begin
   Maintenance := CreateMaintenanceMutex(0, 0, 'Global\mdfan-file-maintenance');
-  Result := Maintenance <> 0;
-  if Result and (DLLGetLastError = 183) then begin
+  Result := (Maintenance <> 0) and (DLLGetLastError <> 183);
+  if Result then begin
+    Descriptor := 0;
+    // 1 = SDDL_REVISION_1; 5 = OWNER_ and DACL_SECURITY_INFORMATION.
+    Result := ParseDescriptor('O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)', 1, Descriptor, 0)
+      and SetObjectSecurity(Maintenance, 5, Descriptor);
+    if Descriptor <> 0 then FreeDescriptor(Descriptor);
+    if not Result then Log('Setup could not secure its maintenance lock.');
+  end;
+  if not Result and (Maintenance <> 0) then begin
     CloseMaintenanceMutex(Maintenance);
     Maintenance := 0;
-    Result := False;
   end;
 end;
 
@@ -577,7 +596,9 @@ begin
     Exit;
   end;
   if not BeginMaintenance() then begin
-    Result := 'Another maintenance operation is already active.';
+    Result := 'Another maintenance operation is already active. If no other mdfan setup or update '
+      + 'is running, a program that is not running as an administrator holds the lock '
+      + '(Global\mdfan-file-maintenance): end it or restart the computer, then run this setup again.';
     Exit;
   end;
   // An upgrade: stop the old engine (it hands the fans back to the BIOS and exits) before its

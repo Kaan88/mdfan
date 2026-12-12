@@ -1,49 +1,46 @@
 //! Machine-wide write exclusion and recovery state shared by the privileged writers.
 use std::io;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError};
+use std::os::windows::io::OwnedHandle;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 use windows_sys::w;
 
+use crate::object_security::{self, Created, Found};
+
+pub const WRITER_LEASE: &str = "Global\\mdfan-hardware-writer";
+pub const MAINTENANCE_BARRIER: &str = "Global\\mdfan-file-maintenance";
+
 /// The handle's lifetime is the lease. Opening an existing object never grants ownership.
+/// A lease another program created first is an error that says so ([`object_security`]).
 pub fn acquire() -> io::Result<OwnedHandle> {
-    acquire_named(w!("Global\\mdfan-hardware-writer"))
+    acquire_named(WRITER_LEASE)
 }
 
 /// A new writer checks the maintenance barrier after taking its lease. Setup holds the
 /// barrier from before requesting hand-back until every program file is in place.
 pub fn acquire_writer() -> io::Result<OwnedHandle> {
     let lease = acquire()?;
-    check_maintenance(w!("Global\\mdfan-file-maintenance"))?;
+    check_maintenance(MAINTENANCE_BARRIER)?;
     Ok(lease)
 }
 
-fn check_maintenance(name: *const u16) -> io::Result<()> {
-    let handle = unsafe { OpenMutexW(0x0010_0000, 0, name) }; // SYNCHRONIZE
-    if handle.is_null() {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(()); }
-        return Err(error);
+/// A barrier that an administrator, SYSTEM or this account did not make is ignored: Setup and
+/// the PawnIO helper refuse to start while another program holds the name, so no maintenance
+/// can be in progress behind it. Callers run elevated, so "access denied" is such a barrier.
+fn check_maintenance(name: &str) -> io::Result<()> {
+    match object_security::find_mutex(name)? {
+        Found::Absent | Found::Squatted => Ok(()),
+        Found::Trusted => Err(io::Error::other("mdfan installation or removal is in progress")),
     }
-    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-    Err(io::Error::other("mdfan installation or removal is in progress"))
 }
 
-fn acquire_named(name: *const u16) -> io::Result<OwnedHandle> {
-    // SAFETY: name points to a terminated string, Windows returns a new owned handle.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name) };
-    let error = unsafe { GetLastError() };
-    if handle.is_null() {
-        return Err(io::Error::from_raw_os_error(error as i32));
+fn acquire_named(name: &str) -> io::Result<OwnedHandle> {
+    match object_security::create_mutex(name)? {
+        Created::New(handle) => Ok(handle),
+        Created::Existing(_) => Err(io::Error::new(io::ErrorKind::WouldBlock, "another mdfan hardware writer is active")),
     }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if error == ERROR_ALREADY_EXISTS {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "another mdfan hardware writer is active"));
-    }
-    Ok(handle)
 }
 
 /// Persist the recovery obligation before the first manual write. A killed process cannot
@@ -79,19 +76,37 @@ mod tests {
     use super::*;
     #[test]
     fn maintenance_blocks_new_writers_until_files_are_in_place() {
-        let name: Vec<u16> = format!("Local\\mdfan-test-gate-{}\0", std::process::id()).encode_utf16().collect();
-        let gate = acquire_named(name.as_ptr()).unwrap();
-        assert!(check_maintenance(name.as_ptr()).is_err());
+        let name = format!("Local\\mdfan-test-gate-{}", std::process::id());
+        let gate = acquire_named(&name).unwrap();
+        assert!(check_maintenance(&name).is_err());
         drop(gate);
-        check_maintenance(name.as_ptr()).unwrap();
+        check_maintenance(&name).unwrap();
     }
 
     #[test]
     fn another_writer_cannot_enter_until_the_lease_drops() {
-        let name: Vec<u16> = format!("Local\\mdfan-test-{}\0", std::process::id()).encode_utf16().collect();
-        let first = acquire_named(name.as_ptr()).unwrap();
-        assert_eq!(acquire_named(name.as_ptr()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let name = format!("Local\\mdfan-test-{}", std::process::id());
+        let first = acquire_named(&name).unwrap();
+        assert_eq!(acquire_named(&name).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(first);
-        acquire_named(name.as_ptr()).unwrap();
+        acquire_named(&name).unwrap();
+    }
+
+    #[test]
+    fn a_squatted_lease_is_an_error_but_a_squatted_barrier_is_ignored() {
+        use std::os::windows::io::FromRawHandle;
+        let name = format!("Local\\mdfan-test-squat-{}", std::process::id());
+        let descriptor = object_security::Descriptor::parse("D:P(A;;GA;;;SY)(A;;0x100000;;;OW)").unwrap();
+        let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_ptr(),
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let raw = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(&attributes, 0, wide.as_ptr()) };
+        assert!(!raw.is_null());
+        let _squatter = unsafe { OwnedHandle::from_raw_handle(raw) };
+        assert!(object_security::is_squatted(&acquire_named(&name).unwrap_err()));
+        check_maintenance(&name).unwrap();
     }
 }

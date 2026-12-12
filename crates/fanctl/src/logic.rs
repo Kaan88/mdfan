@@ -921,7 +921,6 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
     missing.retain(|source| used.iter().any(|&k| profile_lost(config, k, &[*source]).is_some())
         && live.watch[source.at()].ago_ms(live.now_ms).is_none_or(|age| age > 3000));
     let alive = view.alive();
-    let controlling = view.controlling();
     let no_reading = match view {
         EngineView::Starting => "waiting for the first reading",
         EngineView::Off | EngineView::Failed(_) => "waiting for the engine",
@@ -931,7 +930,9 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         .into_iter()
         .map(|b| {
             let value = status.map(|s| b.value(s)).filter(|v| v.is_finite());
-            let lost = controlling && status.is_some() && value.is_none();
+            // Only an input an assigned profile reads, missing past the grace the banner gives
+            // it, is counted as 100 \u{b0}C; an unused or briefly missing one just has no reading.
+            let lost = missing.contains(&b);
             let slot = hist.slot(b.source());
             Tile {
                 label: b.label().to_string(),

@@ -611,6 +611,38 @@ fn a_lost_reading_is_marked_with_its_last_value_and_what_it_touches() {
     assert_eq!((loss.last, loss.ago_ms), (None, None));
 }
 
+/// A raw input the engine reports missing is counted as 100 \u{b0}C only when an assigned profile
+/// reads it and it has been missing past the banner's grace. An unused input, or one missing
+/// for a moment, shows no reading instead of the failsafe claim.
+#[test]
+fn an_unused_or_briefly_missing_raw_input_shows_no_reading_not_the_failsafe() {
+    let mut block = example_block(NOW);
+    block.gpu_core = f32::NAN;
+    let mut hist = Histories::new();
+    // Briefly missing: the last good reading is within the three-second grace.
+    let config = Config::example();
+    let watch = watching(None, Some((70.3, NOW - 1_000)));
+    let model = overview(&live(&config, Some(&block), &EngineView::Running, &watch), &mut hist);
+    let gpu = &model.tiles[1];
+    assert_eq!((gpu.value, gpu.lost), (None, None));
+    assert_eq!(gpu.hint, "no reading");
+    assert!(model.tiles.iter().all(|t| t.failsafe.is_none()));
+    // Past the grace it is a loss, counted as 100 \u{b0}C.
+    let watch = watching(None, Some((70.3, NOW - 4_000)));
+    let model = overview(&live(&config, Some(&block), &EngineView::Running, &watch), &mut hist);
+    assert!(model.tiles[1].lost.is_some());
+    // Unused: no assigned profile reads the GPU, however long it has been missing.
+    let mut config = Config::example();
+    for channel in &mut config.channels {
+        channel.profile = channel.profile.take().filter(|p| p == "CPU");
+    }
+    let model = overview(&live(&config, Some(&block), &EngineView::Running, &NO_WATCH), &mut hist);
+    let gpu = &model.tiles[1];
+    assert_eq!((gpu.value, gpu.lost), (None, None));
+    assert_eq!(gpu.hint, "no reading");
+    assert!(model.tiles.iter().all(|t| t.failsafe.is_none()));
+}
+
 #[test]
 fn without_an_engine_nothing_is_lost_and_nothing_drives() {
     let config = Config::example();

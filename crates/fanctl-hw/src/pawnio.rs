@@ -162,18 +162,23 @@ impl PawnDll {
         crate::protect::verify_protected_file(&path).map_err(|error| protection_error(&path, error))?;
         let library =
             unsafe { Library::new(&path) }.map_err(PawnError::DllLoad)?;
+        Self::resolve(library)
+    }
+
+    /// Resolve the four PawnIOLib exports from an already loaded `library`.
+    fn resolve(library: Library) -> Result<Self, PawnError> {
         unsafe {
             let open: Symbol<PawnioOpenFn> = library
-                .get(b"pawnio_open")
+                .get(c"pawnio_open")
                 .map_err(|e| PawnError::Symbol("pawnio_open", e))?;
             let load: Symbol<PawnioLoadFn> = library
-                .get(b"pawnio_load")
+                .get(c"pawnio_load")
                 .map_err(|e| PawnError::Symbol("pawnio_load", e))?;
             let execute: Symbol<PawnioExecuteFn> = library
-                .get(b"pawnio_execute")
+                .get(c"pawnio_execute")
                 .map_err(|e| PawnError::Symbol("pawnio_execute", e))?;
             let close: Symbol<PawnioCloseFn> = library
-                .get(b"pawnio_close")
+                .get(c"pawnio_close")
                 .map_err(|e| PawnError::Symbol("pawnio_close", e))?;
             Ok(Self {
                 open: *open,
@@ -412,4 +417,15 @@ fn a_refused_library_and_a_failed_check_are_reported_differently() {
     let unchecked = protection_error(path, ProtectionError::Unchecked("Access is denied.".into())).to_string();
     assert!(unchecked.contains("could not be checked") && unchecked.contains("Access is denied."), "{unchecked}");
     assert!(!unchecked.contains("non-administrators") && !unchecked.contains("Reinstall"), "{unchecked}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_library_without_the_pawnio_exports_reports_the_first_missing_one() {
+    // The test executable itself exports none of the PawnIOLib functions, so no
+    // driver or DLL is loaded here.
+    let this = libloading::os::windows::Library::this().unwrap().into();
+    let Err(error) = PawnDll::resolve(this) else { panic!("the test executable has no PawnIO exports") };
+    assert!(matches!(error, PawnError::Symbol("pawnio_open", libloading::Error::GetProcAddress { .. })), "{error:?}");
+    assert_eq!(error.to_string(), "missing PawnIO export pawnio_open: GetProcAddress failed");
 }

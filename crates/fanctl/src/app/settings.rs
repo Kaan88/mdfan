@@ -148,6 +148,14 @@ impl State {
     }
 }
 
+/// The result records a window start may show: the waiter's failed update, a failed reopen
+/// after an update, and the PawnIO helper's report, each with its fingerprint.
+pub(super) struct StartRecords {
+    pub update: Option<(String, String)>,
+    pub relaunch: Option<(String, String)>,
+    pub pawnio: Option<(String, pawnio::Report)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Areas {
     pub appearance: Rect,
@@ -564,7 +572,20 @@ impl FanApp {
             return;
         }
         cx.timer_at(CHECK_TIMER, cx.now() + CHECK_POLL);
-        if let Some((fingerprint, failed)) = update::failed_update()
+        let records = StartRecords {
+            update: update::failed_update(),
+            relaunch: update::failed_relaunch(),
+            pawnio: pawnio::last_report(),
+        };
+        if self.show_record_at_start(records) {
+            self.automatic_check(cx);
+        }
+    }
+
+    /// Shows the first result record no window showed yet, each one once. Returns whether the
+    /// automatic check may run now (not when this start shows an update result).
+    pub(super) fn show_record_at_start(&mut self, records: StartRecords) -> bool {
+        if let Some((fingerprint, failed)) = records.update
             && self.claim_record(&fingerprint, window_settings::Preferences::claim_update_failure)
         {
             // Reported by the elevated waiter after the window closed for the update: open on
@@ -572,19 +593,19 @@ impl FanApp {
             // updates as usual.
             self.settings.result_at_start = true;
             self.show_update_failure(failed);
-            return;
+            return false;
         }
-        if let Some((fingerprint, message)) = update::failed_relaunch()
-            && self.claim_record(&fingerprint, window_settings::Preferences::claim_update_failure)
+        if let Some((fingerprint, message)) = records.relaunch
+            && self.claim_record(&fingerprint, window_settings::Preferences::claim_relaunch_failure)
         {
             // The update worked, but Setup could not reopen the window: said once, as a note.
             // The engine was started by Setup, so this does not hold back starting it.
             self.settings.status = message;
             self.settings.error = false;
             self.go_to_page(super::Page::Settings);
-            return;
+            return false;
         }
-        if let Some((fingerprint, report)) = pawnio::last_report()
+        if let Some((fingerprint, report)) = records.pawnio
             && report.worth_showing_at_start()
             && self.claim_record(&fingerprint, window_settings::Preferences::claim_pawnio_report)
         {
@@ -593,7 +614,7 @@ impl FanApp {
             self.settings.pawnio_note = Some((report.message, !report.ok));
             self.go_to_page(super::Page::Settings);
         }
-        self.automatic_check(cx);
+        true
     }
 
     /// Checks mdfan (unless Hub manages it) and PawnIO when the automatic check is on and 24
@@ -866,6 +887,31 @@ mod tests {
         app.settings.demo = false;
         app.settings.managed = false;
         app
+    }
+
+    #[test]
+    fn a_failed_update_and_a_failed_reopen_are_each_shown_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        let update = "The update to mdfan 9.9.9 failed: Setup exited with code 1.";
+        let reopen = "mdfan 9.9.9 was installed, but the window could not be reopened after the update.";
+        // Consecutive window starts with both records still beside the programs.
+        let shown: Vec<_> = (0..4)
+            .map(|_| {
+                let mut app = live_app();
+                app.settings.path = Some(path.clone());
+                let check = app.show_record_at_start(StartRecords {
+                    update: Some(("a1".into(), update.into())),
+                    relaunch: Some(("b2".into(), reopen.into())),
+                    pawnio: None,
+                });
+                (app.settings.status.clone(), check)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [(update.to_owned(), false), (reopen.to_owned(), false), (String::new(), true), (String::new(), true)]
+        );
     }
 
     #[test]

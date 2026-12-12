@@ -23,6 +23,9 @@ pub struct Preferences {
     shown_update_failure: String,
     /// The fingerprint of the last PawnIO install record this user was shown.
     shown_pawnio_report: String,
+    /// The fingerprint of the last failed-reopen record (`update-relaunch.txt`) this user was
+    /// shown. Its own field: sharing the failed update's would show the two in turn forever.
+    shown_relaunch_failure: String,
 }
 
 impl Default for Preferences {
@@ -35,6 +38,7 @@ impl Default for Preferences {
             place: None,
             shown_update_failure: String::new(),
             shown_pawnio_report: String::new(),
+            shown_relaunch_failure: String::new(),
         }
     }
 }
@@ -63,6 +67,15 @@ impl Preferences {
             return false;
         }
         self.shown_update_failure = fingerprint.to_owned();
+        true
+    }
+
+    /// The same for a failed reopen of the window after an update.
+    pub fn claim_relaunch_failure(&mut self, fingerprint: &str) -> bool {
+        if self.shown_relaunch_failure == fingerprint {
+            return false;
+        }
+        self.shown_relaunch_failure = fingerprint.to_owned();
         true
     }
 
@@ -171,6 +184,7 @@ mod tests {
             place: Some(r"x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\.\DISPLAY1".into()),
             shown_update_failure: "a1".into(),
             shown_pawnio_report: "b2".into(),
+            shown_relaunch_failure: "c3".into(),
         };
         let text = toml::to_string(&prefs).unwrap();
         // Backslashes in the window place are written as a literal string.
@@ -178,7 +192,7 @@ mod tests {
             text,
             "backdrop = \"mica\"\nautomatic_updates = false\nstart_engine_on_open = false\nlast_automatic_check = 1700000000\n\
              place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
-             shown_pawnio_report = \"b2\"\n"
+             shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n"
         );
         let back: Preferences = toml::from_str(&text).unwrap();
         assert_eq!(toml::to_string(&back).unwrap(), text);
@@ -194,6 +208,21 @@ mod tests {
         // PawnIO records are claimed separately from mdfan's own.
         assert!(edit(&path, |prefs| prefs.claim_pawnio_report("b2")).unwrap());
         assert!(!edit(&path, |prefs| prefs.claim_pawnio_report("b2")).unwrap());
+        // And failed reopens separately from both.
+        assert!(edit(&path, |prefs| prefs.claim_relaunch_failure("b2")).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_relaunch_failure("b2")).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_update_failure("b2")).unwrap());
+    }
+
+    #[test]
+    fn a_window_toml_from_before_the_reopen_field_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        fs::write(&path, "backdrop = \"mica\"\nshown_update_failure = \"a1\"\nshown_pawnio_report = \"b2\"\n").unwrap();
+        let mut prefs = Preferences::load(&path);
+        assert_eq!(prefs.backdrop, Backdrop::Mica);
+        assert!(!prefs.claim_update_failure("a1"), "earlier claims are kept");
+        assert!(prefs.claim_relaunch_failure("a1"), "the new field starts empty");
     }
 
     #[test]

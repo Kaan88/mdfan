@@ -718,8 +718,8 @@ begin
   Source := ExpandConstant('{log}');
   Dest := ExpandConstant('{app}\update-setup.log');
   if (Source = '') or (CompareText(Source, Dest) = 0) then Exit;
-  // These lines reach only the staged log, which the waiter removes; they show while an update
-  // runs, and in the log of a Setup that was not started by the updater.
+  // These lines reach only the staged log, which the waiter removes after Setup exits: they can
+  // be read only while the update is still running.
   if not LoadStringFromLockedFile(Source, Text) then
     Log('Could not read this log to copy it to ' + Dest)
   else if not SaveStringToFile(Dest, Text, False) then

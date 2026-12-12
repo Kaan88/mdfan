@@ -142,6 +142,17 @@ impl From<String> for WriteFailure {
 /// One outcome per header index found in the durable pending mask.
 pub type Reconciled = Vec<(usize, Result<(), String>)>;
 
+/// How [`Daemon::stop`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The hand-back ran to its end, whatever it could confirm.
+    Clean,
+    /// The hand-back panicked; the retry confirmed every recorded header on BIOS control.
+    PanicRecovered,
+    /// The hand-back panicked and the retry left a header unconfirmed or could not check.
+    PanicUnconfirmed,
+}
+
 /// Why reconciliation did not hand anything back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileError {
@@ -876,6 +887,81 @@ impl<B: Board> Daemon<B> {
         &self.block
     }
 
+    /// [`Daemon::shutdown`], with one more hand-back if it panics. The panic is logged (and by
+    /// the process's panic hook), then every header still in the durable record gets
+    /// [`Daemon::hand_back_after_panic`]. The caller decides the exit code from the outcome.
+    pub fn stop(&mut self, why: &str) -> (StopOutcome, StatusBlock) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *self.shutdown(why))) {
+            Ok(block) => (StopOutcome::Clean, block),
+            Err(_) => {
+                (self.log)(&format!("the hand-back at exit panicked ({why}); retrying every header in the recovery record"));
+                let outcome = if self.hand_back_after_panic(why) { StopOutcome::PanicRecovered } else { StopOutcome::PanicUnconfirmed };
+                (outcome, self.block)
+            }
+        }
+    }
+
+    /// The single retry after `shutdown` panicked. Its bookkeeping is not trusted: the durable
+    /// record decides what is handed back, through the startup hand-back path (release to
+    /// automatic mode, confirm by readback, and only then clear the record bit). Returns
+    /// whether every recorded header and every header this engine saved is confirmed on BIOS
+    /// control. A deferred check (bus busy, Fan Control running) or a panic counts as unconfirmed.
+    fn hand_back_after_panic(&mut self, why: &str) -> bool {
+        let result = if self.description.is_some() {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.board.reconcile_recorded()))
+                .unwrap_or_else(|_| Err(ReconcileError::Failed("the retry panicked".into())))
+        } else {
+            Ok(Vec::new()) // No board description: nothing was taken or checked at start.
+        };
+        let mut unconfirmed = 0u32;
+        let mut failure = None;
+        match result {
+            Ok(outcomes) => {
+                for (index, outcome) in outcomes {
+                    match outcome {
+                        Ok(()) => {
+                            if let Some(slot) = self.saved.get_mut(index) {
+                                *slot = None;
+                            }
+                            (self.log)(&format!("{}: verified automatic control by the retry", self.header_label(index)));
+                        }
+                        Err(error) => {
+                            unconfirmed |= 1u32.checked_shl(index as u32).unwrap_or(0);
+                            failure.get_or_insert(format!("{}: {error}", self.header_label(index)));
+                        }
+                    }
+                }
+            }
+            Err(ReconcileError::Deferred(error) | ReconcileError::Failed(error)) => {
+                // The record was not read: no header can be shown as on BIOS control.
+                let count = self.description.map_or(0, |board| board.headers.len());
+                unconfirmed = (0..count).fold(0, |mask, index| mask | (1 << index));
+                failure = Some(error);
+            }
+        }
+        // A header this engine saved but the record did not list was not retried.
+        for channel in (0..CHANNEL_COUNT).filter(|&channel| self.saved[channel].is_some()) {
+            unconfirmed |= 1 << channel;
+            failure.get_or_insert_with(|| format!("{}: not in the recovery record", self.header_name(channel)));
+        }
+        self.mode = Mode::Paused(Pause::User);
+        self.block.state = EngineState::Stopped as u32;
+        let confirmed = failure.is_none();
+        let text = match failure {
+            None => format!("{why}; the hand-back panicked, and a retry confirmed every recorded header on BIOS control"),
+            Some(error) => format!("{why}; the hand-back panicked and its retry failed ({error}): run `fanctl-poc release all` as administrator"),
+        };
+        self.block.set_message(&text);
+        (self.log)(&text);
+        for (channel, status) in self.block.channels.iter_mut().enumerate() {
+            status.applied_duty = f32::NAN;
+            status.identify = 0;
+            status.stalled = 0;
+            status.manual = if unconfirmed & (1 << channel) != 0 { 2 } else { 0 };
+        }
+        confirmed
+    }
+
     fn fill_daemon_status(&mut self, now: Instant, unix_ms: u64, snapshot: Option<&Snapshot>) {
         self.block.tick = self.ticks;
         self.block.unix_ms = unix_ms;
@@ -1023,6 +1109,8 @@ mod tests {
         failing_restores: u32,
         /// Reconciliation cannot get the bus lock.
         reconcile_bus_busy: bool,
+        /// Reconciliation panics.
+        panic_reconciling: bool,
     }
 
     /// Board calls during the measured interval. Driver costs below assume an idle EC,
@@ -1095,6 +1183,7 @@ mod tests {
             Ok(())
         }
         fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError> {
+            assert!(!self.panic_reconciling, "injected reconcile panic");
             if self.reconcile_bus_busy {
                 return Err(ReconcileError::Deferred("the bus is busy".into()));
             }
@@ -1837,6 +1926,79 @@ mod tests {
         assert_eq!(run.board().manual, 1);
         assert_eq!(block.channels[0].manual, 1);
         assert!(block.message().contains("could not be given back"));
+    }
+
+    /// A log that panics on a failed hand-back: a panic out of `shutdown` itself, after its
+    /// per-header catch, with the taken headers still manual and recorded.
+    fn panics_on_failed_hand_back(line: &str) {
+        quiet(line);
+        assert!(!line.contains("back to the BIOS failed"), "injected panic in the hand-back at exit");
+    }
+
+    /// Five headers taken and recorded, every restore failing, and a log that panics then.
+    fn panicking_stop(fake: Fake) -> Run {
+        let mut run = Run::new(fake);
+        run.tick();
+        run.ops();
+        assert_eq!(run.board().recorded, 0b1_1111);
+        run.board().fail_restores = true;
+        run.daemon.log = panics_on_failed_hand_back;
+        run
+    }
+
+    #[test]
+    fn a_stop_without_a_panic_is_clean() {
+        let mut run = Run::new(warm());
+        run.tick();
+        let (outcome, block) = run.daemon.stop("stop event");
+        assert_eq!(outcome, StopOutcome::Clean);
+        assert_eq!(block.state(), EngineState::Stopped);
+        assert_eq!(run.board().recorded, 0);
+    }
+
+    #[test]
+    fn a_panicked_hand_back_is_retried_from_the_record_with_confirmed_readback() {
+        let mut run = panicking_stop(warm());
+        let (outcome, block) = run.daemon.stop("Windows is ending the session");
+        assert_eq!(outcome, StopOutcome::PanicRecovered);
+        assert_eq!(logged("the hand-back at exit panicked (Windows is ending the session)"), 1);
+        assert_eq!(run.ops(), CONTROLLED.iter().map(|&index| Op::Release(index)).collect::<Vec<_>>());
+        assert_eq!(run.board().recorded, 0, "every record cleared after a confirmed readback");
+        assert_eq!(run.board().manual, 0);
+        assert_eq!(block.state(), EngineState::Stopped);
+        assert!(block.message().contains("retry confirmed every recorded header"));
+        assert!(block.channels.iter().all(|channel| channel.manual == 0));
+        assert!(run.daemon.saved.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_retry_that_cannot_confirm_a_header_keeps_its_record() {
+        let mut run = panicking_stop(Fake { reconcile_fails: 1 << 2, ..warm() });
+        let (outcome, block) = run.daemon.stop("stop event");
+        assert_eq!(outcome, StopOutcome::PanicUnconfirmed);
+        assert_eq!(run.ops(), [0, 1, 3, 4].map(Op::Release));
+        assert_eq!(run.board().recorded, 1 << 2, "only confirmed headers lose their record");
+        assert_eq!(run.board().manual, 1 << 2);
+        assert_eq!(block.channels[2].manual, 2);
+        assert_eq!(block.channels.iter().filter(|channel| channel.manual != 0).count(), 1);
+        assert!(block.message().contains("fanctl-poc release all"));
+        assert!(run.daemon.saved[2].is_some());
+    }
+
+    #[test]
+    fn a_deferred_or_panicking_retry_writes_nothing_and_keeps_every_record() {
+        // Fan Control started meanwhile (the retry defers), or the retry itself panics.
+        let breaks: [fn(&mut Fake); 2] = [|fake| fake.fan_control = true, |fake| fake.panic_reconciling = true];
+        for break_retry in breaks {
+            let mut run = panicking_stop(warm());
+            break_retry(run.board());
+            let (outcome, block) = run.daemon.stop("stop event");
+            assert_eq!(outcome, StopOutcome::PanicUnconfirmed);
+            assert_eq!(run.ops(), vec![]);
+            assert_eq!(run.board().recorded, 0b1_1111);
+            assert!(block.channels[..TEST_BOARD.headers.len()].iter().all(|channel| channel.manual == 2));
+            assert_eq!(block.state(), EngineState::Stopped);
+        }
     }
 
     #[test]

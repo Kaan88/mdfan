@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::board::RealBoard;
 use crate::config_worker::ConfigWorker;
-use crate::daemon::{Daemon, Mode, Request};
+use crate::daemon::{Daemon, Mode, Request, StopOutcome};
 use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
@@ -52,6 +52,8 @@ thread_local! {
     static QUIT_REASON: Cell<&'static str> = const { Cell::new("the message loop ended") };
     /// How the stop was asked for; `None` until something asks.
     static QUIT_KIND: Cell<Option<Stop>> = const { Cell::new(None) };
+    /// How the hand-back at shutdown ended; a panic in it is retried once.
+    static STOP_OUTCOME: Cell<StopOutcome> = const { Cell::new(StopOutcome::Clean) };
 }
 
 /// A header was still under manual control after the hand-back at shutdown.
@@ -100,7 +102,9 @@ fn apply_requests(daemon: &mut Daemon<RealBoard>, now: Instant) {
 /// (RestartOnFailure), and that restart would take the writer lease from the recovery tool or
 /// resume control after the user stopped it. The log, the status block and the HKLM
 /// `PendingHeaders` record carry an unconfirmed hand-back instead, and `stop`, `uninstall` and
-/// Setup check that record, not this exit code.
+/// Setup check that record, not this exit code. The exception is a hand-back that panicked and
+/// whose retry left a recorded header unconfirmed: that exits 1, like any other panic, and the
+/// restarted engine hands the recorded headers back before anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Deliberate,
@@ -110,10 +114,13 @@ enum Stop {
 
 /// The process exit code. A panic out of the message loop, a failure, or a loop that ended
 /// without anything asking it to (`GetMessageW` failed) is 1, so the logon task restarts the
-/// engine; a deliberate stop is 0 whatever the hand-back result.
-fn exit_code(requested: Option<Stop>, loop_panicked: bool) -> u8 {
-    match (requested, loop_panicked) {
-        (Some(Stop::Deliberate), false) => 0,
+/// engine; a deliberate stop is 0 whatever the hand-back result, unless the hand-back panicked
+/// and its retry could not confirm every recorded header. A panicked hand-back whose retry
+/// confirmed them all keeps the deliberate stop's 0: a restart would only undo the stop.
+fn exit_code(requested: Option<Stop>, loop_panicked: bool, stop: StopOutcome) -> u8 {
+    match (requested, loop_panicked, stop) {
+        (_, _, StopOutcome::PanicUnconfirmed) => 1,
+        (Some(Stop::Deliberate), false, _) => 0,
         _ => 1,
     }
 }
@@ -138,13 +145,22 @@ fn record_quit(reason: &'static str, stop: Stop) {
 
 /// Every fan back to the BIOS and `Stopped` published, once. Safe to call from the window
 /// procedure: when a tick holds the daemon at that moment (it never should), it is skipped and
-/// logged rather than panicking.
+/// logged rather than panicking. A panic in the hand-back is caught in [`Daemon::stop`], which
+/// retries once from the durable record; the outcome goes to [`exit_code`]. Nothing here can be
+/// poisoned: the daemon is in a `RefCell`, which unwinding releases, and the ISA bus guard is
+/// dropped while unwinding (a Windows mutex the same thread could take again anyway). The
+/// writer lease stays held by [`run`] throughout. The retry waits at most one bus timeout,
+/// which keeps it within the end-of-session time.
 fn shutdown(reason: &str) {
     if SHUT_DOWN.swap(true, Ordering::SeqCst) {
         return;
     }
     let block = DAEMON.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut daemon) => Some(daemon.as_mut().map(|daemon| *daemon.shutdown(reason))),
+        Ok(mut daemon) => Some(daemon.as_mut().map(|daemon| {
+            let (outcome, block) = daemon.stop(reason);
+            STOP_OUTCOME.set(outcome);
+            block
+        })),
         Err(_) => {
             log::write("shutdown: the engine was busy; the fans could not be handed back from here");
             SHUT_DOWN.store(false, Ordering::SeqCst);
@@ -533,7 +549,10 @@ pub fn run() -> ExitCode {
     win::kill_timer(hwnd, CONFIG_TIMER);
     let reason = if outcome.is_err() { "the engine hit an error" } else { QUIT_REASON.get() };
     shutdown(reason);
-    let code = exit_code(QUIT_KIND.get(), outcome.is_err());
+    let code = exit_code(QUIT_KIND.get(), outcome.is_err(), STOP_OUTCOME.get());
+    if code == 0 && STOP_OUTCOME.get() == StopOutcome::PanicRecovered {
+        log::write("exiting with code 0 (a deliberate stop): the hand-back panicked, and its retry confirmed every recorded header on BIOS control");
+    }
     if code == 0 && HEADERS_LEFT_MANUAL.load(Ordering::SeqCst) {
         // Exit 0 so the logon task does not restart the engine before the recovery tool runs.
         log::write("exiting with code 0 (a deliberate stop) although a header is unconfirmed on BIOS control; run `fanctl-poc release all` as administrator");
@@ -682,16 +701,29 @@ mod tests {
         let mut block = StatusBlock::default();
         block.channels[0].manual = 1;
         assert!(any_header_manual(&block));
-        assert_eq!(exit_code(Some(Stop::Deliberate), false), 0);
+        let clean = StopOutcome::Clean;
+        assert_eq!(exit_code(Some(Stop::Deliberate), false, clean), 0);
         // A deliberate stop with every header handed back.
         assert!(!any_header_manual(&StatusBlock::default()));
-        assert_eq!(exit_code(Some(Stop::Deliberate), false), 0);
+        assert_eq!(exit_code(Some(Stop::Deliberate), false, clean), 0);
         // A panic: out of the message loop, or caught in the window procedure.
-        assert_eq!(exit_code(Some(Stop::Deliberate), true), 1);
-        assert_eq!(exit_code(None, true), 1);
-        assert_eq!(exit_code(Some(Stop::Failed), false), 1);
+        assert_eq!(exit_code(Some(Stop::Deliberate), true, clean), 1);
+        assert_eq!(exit_code(None, true, clean), 1);
+        assert_eq!(exit_code(Some(Stop::Failed), false, clean), 1);
         // The control timer could not be armed (Stop::Failed), or the loop ended unasked.
-        assert_eq!(exit_code(None, false), 1);
+        assert_eq!(exit_code(None, false, clean), 1);
+    }
+
+    #[test]
+    fn a_panicked_hand_back_exits_non_zero_unless_its_retry_confirmed_every_header() {
+        // Stop event or end of session: the retry confirmed every recorded header.
+        assert_eq!(exit_code(Some(Stop::Deliberate), false, StopOutcome::PanicRecovered), 0);
+        // The retry left one unconfirmed: a failed exit, so the restarted engine hands it back.
+        assert_eq!(exit_code(Some(Stop::Deliberate), false, StopOutcome::PanicUnconfirmed), 1);
+        // A failure stays a failure whatever the retry did.
+        assert_eq!(exit_code(Some(Stop::Failed), false, StopOutcome::PanicRecovered), 1);
+        assert_eq!(exit_code(Some(Stop::Deliberate), true, StopOutcome::PanicRecovered), 1);
+        assert_eq!(exit_code(None, false, StopOutcome::PanicUnconfirmed), 1);
     }
 
     #[test]
@@ -702,6 +734,6 @@ mod tests {
         record_quit("the control timer could not be armed", Stop::Failed);
         record_quit("Windows is ending the session", Stop::Deliberate);
         assert_eq!(QUIT_REASON.get(), "the control timer could not be armed");
-        assert_eq!(exit_code(QUIT_KIND.get(), false), 1);
+        assert_eq!(exit_code(QUIT_KIND.get(), false, StopOutcome::Clean), 1);
     }
 }

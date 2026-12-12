@@ -33,7 +33,7 @@ The engine checks the motherboard's firmware identity and the detected chip befo
 
 Download `mdfan-setup-<version>.exe` from [GitHub Releases](https://github.com/Kaan88/mdfan/releases) and run it. If PawnIO is missing, Setup installs it first with PawnIO's own installer, and it updates an older PawnIO the same way. Setup then installs into `Program Files\mdfan` (the only accepted folder), verifies that only administrators can change it, registers the **mdfan engine** logon task and starts the engine. Uninstalling mdfan leaves PawnIO installed, because other programs use it too.
 
-Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a first install the configuration store gets the board's default configuration. To upgrade, run a newer setup or use **Settings → Updates** in the window; save pending edits first. Details: [Using mdfan](docs/USING-MDFAN.md#settings-and-updates).
+Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a first install the configuration store gets the board's default configuration. To upgrade, run a newer setup or use **Settings → Updates** in the window; save pending edits first. The same card shows the installed PawnIO version and offers a newer official PawnIO release. Details: [Using mdfan](docs/USING-MDFAN.md#settings-and-updates).
 
 ## First run
 

@@ -48,6 +48,10 @@ The Windows setup bundles `PawnIO_setup.exe`, the official PawnIO installer from
 SHA-256 are pinned in `installer/pawnio.ini`, and the build checks the download against them. Setup runs it only when
 PawnIO is missing or older than that release. Uninstalling mdfan leaves PawnIO installed.
 
+The window's **Settings → Updates** can also install a newer PawnIO release. It downloads the same unmodified
+`PawnIO_setup.exe` from that repository's latest release and runs it only after Windows confirms namazso's
+Authenticode signature; mdfan does not redistribute that copy.
+
 The PawnIO driver is licensed GPL-2.0-or-later with a special exception described in its README. Its source is at
 <https://github.com/namazso/PawnIO>. The PawnIO.Setup repository has no licence file; the installer itself states
 "This installer can be redistributed unmodified."

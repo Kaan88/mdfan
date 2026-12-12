@@ -7,69 +7,109 @@
 
 # mdfan for Windows
 
-mdfan controls motherboard fan headers from temperature curves. A small elevated Rust engine reads sensors, sets fan duty, and owns the tray icon. Open the separate window to see readings and edit settings. Closing the window keeps the engine running.
+mdfan sets motherboard fan speeds from temperature curves. A small elevated engine, `mdfan-engine.exe`, starts at logon, reads the CPU (and optionally GPU) temperature, drives the fan headers you assign and owns the tray icon. The window, `mdfan.exe`, shows the readings and edits the settings; closing it leaves the engine running. Every header you do not assign stays on the motherboard's own (BIOS) fan control.
 
-**Hardware verification before the first release.** Diagnostic temperature, RPM, PWM and mode reads have been compared with HWiNFO. Manual writes, BIOS hand-back and the engine driving fans are **built and unit-tested, not run on hardware**. The board owner’s first control and restoration checks are still pending. [Board evidence](docs/boards/msi-mpg-z790-carbon-wifi.md) · [First review and fixes](docs/review/REVIEW-2026-12-12.md) · [GPT Pro review and fixes](docs/review/GPT-PRO-2026-12-12.md) · [Round-two reviews and fixes](docs/review/REVIEW-R2-2026-12-12.md) · [Deferred items](docs/review/RELEASE-DEFERRED.md)
+> [!WARNING]
+> **mdfan is new and has been checked on one board only.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. Manual fan writes, the hand-back to BIOS control and the engine driving fans are **built and unit-tested, not yet run on hardware**. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
 
-## Supported hardware
+## Supported board
 
 | Component | Support |
 |---|---|
-| Operating system | Windows 10 or 11, x64 |
-| Motherboard | MSI MPG Z790 CARBON WIFI (MS-7D89), Nuvoton NCT6687D. CPU_FAN, PUMP_FAN and six SYS_FAN headers |
-| CPU temperature | Intel package temperature via PawnIO. The reference system used an i7-14700KF |
-| GPU temperature | Optional NVIDIA device 0 via NVML in the NVIDIA driver. The default configuration uses only the CPU |
+| Motherboard | MSI MPG Z790 CARBON WIFI (MS-7D89) with the Nuvoton NCT6687D: CPU_FAN, PUMP_FAN and SYS_FAN1–6 |
+| CPU temperature | Intel CPU package temperature through PawnIO |
+| GPU temperature | Optional: NVIDIA device 0 through NVML in the NVIDIA driver. The default configuration uses only the CPU |
 
-Both motherboard firmware identity and chip detection must match. An unknown board, mismatched chip or failure opening the hardware leaves the engine in a failed state with a reason and no fan commands. The board-porting guide lists the exact identification and owner verification steps. [Adding a board](docs/ADDING-A-BOARD.md)
+The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any other board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
 
-## Install and first run
+## Requirements
 
-1. Install the [PawnIO driver](https://pawnio.eu). Setup checks its 64-bit uninstall registry entry. Keep its default Program Files location: before loading `PawnIOLib.dll`, the engine and the recovery CLI check that the DLL and every folder above it can be changed only by administrators, and refuse to start control otherwise. The log says whether the DLL was refused (reinstall PawnIO into its default folder) or its permissions could not be read.
-2. Exit Fan Control and disable its logon startup before letting mdfan take the fans. If switching back later, pause or exit mdfan **before** opening Fan Control.
-3. Run the release asset `mdfan-setup-<version>.exe` from the account that will use the controller. Approve elevation for that same account: the engine reads configurations and writes its log with a limited desktop token of the same account, so with UAC disabled (an elevated Explorer) or with over-the-shoulder elevation from a standard account it stays on BIOS control and reports that a limited desktop token for the same account is required. Setup requires the protected Program Files\mdfan folder and verifies its permissions before upgrading. A fresh configuration store receives the board defaults. If an existing selection cannot load at startup, headers stay on BIOS control until a valid file is accepted. Setup copies the window, engine and recovery CLI, registers the **mdfan engine** logon task and requests its first start.
-4. Open **mdfan** from Start or the tray. Check the engine state and board on Overview. The default assigns CPU_FAN and PUMP_FAN to separate curves on a 20-second CPU average. System headers stay with the BIOS until assigned. The demo screenshot below uses additional assignments and sensors.
-5. On Fans, use **Find my fans** to identify connections. Choose profiles, minimum duties and **No tach** where appropriate, review the pending edits, then choose **Apply**. Check the measured RPM and PWM on the running engine. [Window and engine guide](docs/USING-MDFAN.md)
+- **Windows 11, x64.**
+- **[PawnIO](https://pawnio.eu)** installed in its default Program Files folder. Setup refuses to run without it, and the engine will not load a `PawnIOLib.dll` that non-administrators can change.
+- **An administrator account with UAC on.** Install from the account that will use mdfan and approve the UAC prompt for that same account. The engine reads configurations and writes its log with that account's limited desktop token; with UAC off, or when a standard account is elevated with another account's credentials, it stays on BIOS control and says why.
+- **Fan Control closed.** Exit Fan Control and remove it from your startup programs. mdfan stays paused while `FanControl.exe` runs.
 
-![Overview with example temperatures and fan readings](crates/fanctl/screenshots/overview.png)
+## Install
 
-## How profiles work
+1. Install PawnIO.
+2. Download `mdfan-setup-<version>.exe` from [GitHub Releases](https://github.com/Kaan88/mdfan/releases) and run it. Setup installs into `Program Files\mdfan` (the only accepted folder), verifies that only administrators can change it, registers the **mdfan engine** logon task and starts the engine.
 
-A **profile** combines one input sensor, a temperature-to-duty curve and response settings. Several fans can share it. For example, a curve that requests 40% at 60 °C and 60% at 70 °C targets 50% at 65 °C. Each fan applies its own minimum after the response settings. A controlled pump has a hardware-role minimum of 50%. For sustained rises and falls, step-by-step examples and missing readings, see [How profiles work](docs/PROFILES.md).
+Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a first install the configuration store gets the board's default configuration. To upgrade, run a newer setup or use **Settings → Updates** in the window; save pending edits first. Details: [Using mdfan](docs/USING-MDFAN.md#settings-and-updates).
+
+## First run
+
+1. Open **mdfan** from Start or the tray icon. On **Overview**, check that the engine is running and the board is recognised.
+2. The default configuration drives CPU_FAN and PUMP_FAN from a 20-second CPU average (CPU at least 30%, pump at least 60%) and leaves SYS_FAN1–6 on BIOS control.
+3. On **Fans**, use **Find my fans** to learn which header drives which fan. Name the fans, choose a profile, a minimum duty and **No tach** where needed, then choose **Apply**.
+4. Check the measured RPM and duty on Overview. A controlled pump never goes below 50%.
+
+![Overview with example temperatures and fan readings (demo data)](crates/fanctl/screenshots/overview.png)
+
+## Give the fans back to the BIOS
+
+- **For a while:** **Pause** on Overview, or **Pause control (fans back to BIOS)** in the tray menu, hands every header back to BIOS control until you resume.
+- **For this session:** **Exit (fans back to BIOS)** in the engine's tray menu hands back every header and ends the engine. It stays stopped until your next logon or until you choose **Start the engine** in the window. If a header could not be handed back, the engine says so in its log and in the window and still exits; run the recovery command below.
+- **Uninstall:** remove **mdfan** in Windows **Installed apps**. After you confirm, the uninstaller stops the engine, checks that every header was handed back and removes the logon task. If it cannot confirm that, it stops with "Uninstall stopped. The engine could not confirm hand-back and task removal." and deletes no file, so the recovery tool stays installed. Run the recovery command, then uninstall again. Your configurations are kept.
+
+The engine also hands the headers back when Windows suspends, when Fan Control starts and when the session ends.
+
+**After a crash or a forced stop**, a header can stay at its last manual speed. The engine records every header before it first writes to it. At its next start it hands each recorded header back and confirms BIOS control before it controls anything. If it cannot confirm one, the window shows **Header recovery needed** with the header's name, the tray tooltip says "header recovery needed", and the engine makes no manual writes. Then:
+
+1. Exit the engine from its tray icon (**Exit (fans back to BIOS)**). This counts as a deliberate stop, so Task Scheduler does not restart it.
+2. Close Fan Control if it is running.
+3. Open an administrator terminal in the mdfan folder and run:
+
+   ```powershell
+   cd "$env:ProgramFiles\mdfan"
+   .\fanctl-poc.exe release all
+   ```
+
+   It prints one line per header. Check the result with `.\fanctl-poc.exe --once`: every header should read `auto`.
+4. Choose **Start the engine** in the window, or sign out and in again.
+
+If `release all` reports a failure, restart the computer and check that the fans are on BIOS control. More detail: [Engine, tray and recovery](docs/USING-MDFAN.md#engine-tray-and-recovery).
+
+![Overview when a header's hand-back could not be confirmed (demo data)](crates/fanctl/screenshots/overview-recovery.png)
+
+## Screenshots
+
+All screenshots use demo data, rendered headless by the test suite.
 
 | Curves | Fans |
 |---|---|
-| ![Editing a profile](crates/fanctl/screenshots/curves-dark.png) | ![Assigning headers and speed signals](crates/fanctl/screenshots/fans.png) |
+| ![Editing a profile's curve and response](crates/fanctl/screenshots/curves-dark.png) | ![Assigning headers, minimum duties and speed signals](crates/fanctl/screenshots/fans.png) |
+| **Find my fans** | **Sensors and history** |
+| ![Find my fans summary before applying](crates/fanctl/screenshots/find-fans-summary.png) | ![Derived sensors and the history graph](crates/fanctl/screenshots/sensors.png) |
+| **Configurations** | **A missing sensor** |
+| ![Saved configurations](crates/fanctl/screenshots/configurations-dark.png) | ![GPU reading lost: affected fans at full duty](crates/fanctl/screenshots/overview-sensor-missing.png) |
 
-## Upgrade, uninstall and recover
+## Documentation
 
-Save pending window edits before upgrading. Run the newer installer, or use **Settings → Updates**. Under Hub management, update through Hub. Setup asks an existing installed engine to stop before replacing its files, then registers and starts the updated engine. Confirm the new engine state on Overview. [Update and configuration details](docs/USING-MDFAN.md)
+- [Using mdfan](docs/USING-MDFAN.md): configurations, Find my fans, stall alerts, sensors and history, Fan Control import, the engine and tray, recovery, settings and updates.
+- [How profiles work](docs/PROFILES.md): curves, response settings, and what happens when a sensor disappears.
+- [Config reference](docs/CONFIG.md): every TOML field, its default and its limits. The [example TOML](docs/config.example.toml) is the board's default configuration.
+- [MSI MPG Z790 CARBON WIFI](docs/boards/msi-mpg-z790-carbon-wifi.md): headers, registers and the verification record.
+- [Adding a board](docs/ADDING-A-BOARD.md), [Releasing](docs/RELEASING.md), [Engine CPU per tick](docs/PERFORMANCE.md).
+- Review records: [first review](docs/review/REVIEW-2026-12-12.md), [GPT Pro review](docs/review/GPT-PRO-2026-12-12.md), [round-two to round-four reviews](docs/review/REVIEW-R2-2026-12-12.md) and [items deferred past the first release](docs/review/RELEASE-DEFERRED.md). [Fan Control observations](docs/FANCONTROL-FINDINGS.md) record the earlier comparison.
 
-The engine also hands back its headers on Windows suspend and checks coexistence again after wake. To hand control back for this session, use **Exit** in the engine tray menu. To uninstall, exit the engine, check the log for restoration failures, then remove **mdfan** in Windows Installed apps. Before its confirmation prompt the uninstaller only checks the installation folder; cancelling there changes nothing. After you confirm, it stops the engine and removes the logon task, and it ends without deleting any file, including the recovery tools, unless hand-back and task removal both succeed. Stop and upgrade also check for outstanding per-header recovery records. User configurations are kept.
+Setup installs this README too. Its links work on [GitHub](https://github.com/Kaan88/mdfan#readme).
 
-**Recovery after a forced exit or a failed hand-back.** A killed process can leave headers at their last manual duty. At its next start the engine first hands back every header recorded as outstanding, including headers the current configuration does not assign, and clears each record only after an automatic-mode readback. If a header cannot be confirmed, the engine makes no manual writes, retries every five seconds and shows **Header recovery needed** in the window and the tray; exit it from the tray before running the recovery command. Tray Exit counts as a deliberate stop, so the logon task does not restart the engine while you recover. With the engine stopped and Fan Control closed, the board owner can run the following from an administrator PowerShell in the mdfan installation folder. Check the output for each header and verify automatic mode with `.\fanctl-poc.exe --once`. If restoration fails, reboot and verify BIOS control.
-
-```powershell
-.\fanctl-poc.exe release all
-```
-
-## Files and guides
-
-Setup includes this README. For its linked guides and screenshots, open the [repository documentation](https://github.com/Kaan88/mdfan#readme).
+## Files
 
 | Location | Contents |
 |---|---|
-| `%ProgramFiles%\mdfan` | Required installation folder, including `mdfan.exe`, `mdfan-engine.exe` and `fanctl-poc.exe` |
+| `%ProgramFiles%\mdfan` | `mdfan.exe` (window), `mdfan-engine.exe` (engine) and `fanctl-poc.exe` (diagnostics and recovery) |
 | `%APPDATA%\mdfan\configs\<name>.toml` | One complete configuration per file |
-| `%APPDATA%\mdfan\active.txt` | Selected configuration name |
-| `%APPDATA%\mdfan\config.toml` | Original file kept when migrating to `configs\Default.toml` |
+| `%APPDATA%\mdfan\active.txt` | The selected configuration's name |
+| `%APPDATA%\mdfan\config.toml` | An older single configuration, kept after it is copied to `configs\Default.toml` |
 | `%APPDATA%\mdfan\window.toml` | Window preferences and placement |
-| `%LOCALAPPDATA%\mdfan\engine.log` | Startup, config, control and error log. Rotates to `engine.old.log` at log initialization if over 1 MiB |
+| `%LOCALAPPDATA%\mdfan\engine.log` | Engine log. At startup a log over 1 MiB moves to `engine.old.log` |
+| `HKLM\SOFTWARE\mdfan`, value `PendingHeaders` | Headers whose hand-back is not yet confirmed. Upgrade and uninstall check it |
 
-- [Using mdfan](docs/USING-MDFAN.md) covers configuration switching, Identify, stall alerts, Sensors and history, Fan Control import, Settings and the engine.
-- [Config reference](docs/CONFIG.md) describes all engine TOML fields. [Example TOML](docs/config.example.toml) matches the Z790 Carbon startup default.
-- [Contributor instructions](AGENTS.md) cover the crate map and hardware-free checks. Build with `cargo build --release` on Windows with the MSVC toolchain and Windows SDK. Run the built `mdfan.exe --demo` to explore with sample data and in-memory fan edits.
-- [Releasing](docs/RELEASING.md) describes building the installer and its two manifests. [Fan Control observations](docs/FANCONTROL-FINDINGS.md) document the historical comparison. [PLAN.md](PLAN.md), [APP-PLAN.md](APP-PLAN.md) and the [mockups](mockups/README.md) are historical design material.
+## Building and contributing
+
+Build on Windows with the Rust MSVC toolchain and the Windows SDK: `cargo build --release`. `mdfan.exe --demo` runs the window on sample data with in-memory edits and touches no hardware. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request; report security problems privately as described in [SECURITY.md](SECURITY.md).
 
 ## Licence and attribution
 
-GPL-3.0-or-later. The engine ports algorithms from CoolerControl and the hardware layer ports published LibreHardwareMonitor code. mdfan is an independent project. Contributions must use published sources or external observations and respect the prohibition on decompiling Fan Control or vendor tools. [Licence](LICENSE) · [Third-party notices](NOTICE.md)
+GPL-3.0-or-later. The engine ports algorithms from CoolerControl, and the hardware layer ports published LibreHardwareMonitor code. mdfan is an independent project. Contributions must use published sources or outside observation; decompiling Fan Control or vendor tools is not allowed. [Licence](LICENSE) · [Third-party notices](NOTICE.md)

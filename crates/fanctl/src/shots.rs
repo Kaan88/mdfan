@@ -170,16 +170,16 @@ mod render {
         app
     }
 
-    /// An engine that publishes but controls nothing (`EngineState::Failed`), with the message
-    /// the daemon writes for that case. No header is manual except `unconfirmed`, whose mode the
-    /// engine never reports as BIOS control.
-    fn not_controlling(message: &str, unconfirmed: Option<usize>, now: u64) -> FanApp {
+    /// An engine that publishes but controls nothing (`state`: `Failed` or `Starting`), with the
+    /// message the daemon writes for that case. No header is manual except `unconfirmed`, whose
+    /// mode the engine never reports as BIOS control.
+    fn not_controlling(state: EngineState, message: &str, unconfirmed: Option<usize>, now: u64) -> FanApp {
         let mut app = fresh_app();
         let mut demo = DemoStatus::new(Config::example());
         prime(&mut app, &mut demo, 62, now - 1000);
         let mut block = demo.poll().unwrap();
         block.unix_ms = now;
-        block.state = EngineState::Failed as u32;
+        block.state = state as u32;
         block.set_message(message);
         for (index, channel) in block.channels.iter_mut().enumerate() {
             channel.manual = if unconfirmed == Some(index) { 2 } else { 0 };
@@ -246,6 +246,7 @@ mod render {
                 // and its hand-back could not be confirmed at startup). The text is the daemon's.
                 let now = logic::unix_now_ms();
                 let mut recovery = not_controlling(
+                    EngineState::Failed,
                     "Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator. \
                      No manual writes until then; retrying. Unconfirmed on BIOS control: SYS_FAN5 \
                      (SYS_FAN5: header is still manual).",
@@ -257,12 +258,24 @@ mod render {
                 // 4c. Overview (the selected configuration could not be loaded at startup).
                 let now = logic::unix_now_ms();
                 let mut unavailable = not_controlling(
+                    EngineState::Failed,
                     "Configuration unavailable. mdfan controls no fan; every header reads BIOS control. \
                      Default.toml: profile \"Case\": temperatures must strictly increase",
                     None,
                     now,
                 );
                 render(&mut unavailable, Page::Overview, &format!("overview-config-unavailable{tag}"), dark, &dir, size);
+
+                // 4d. Overview (headers recorded by an earlier process cannot be checked yet
+                // because Fan Control is running: still starting, nothing written).
+                let now = logic::unix_now_ms();
+                let mut waiting = not_controlling(
+                    EngineState::Starting,
+                    "Checking headers recorded by an earlier process: Fan Control is running. No manual writes until then.",
+                    None,
+                    now,
+                );
+                render(&mut waiting, Page::Overview, &format!("overview-starting-recorded{tag}"), dark, &dir, size);
 
                 // 5. Curves (Case profile with 2 unsaved changes).
                 let now = logic::unix_now_ms();

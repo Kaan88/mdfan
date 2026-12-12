@@ -843,7 +843,13 @@ pub fn banner(live: &Live, missing: &[BuiltIn]) -> Option<Banner> {
         EngineView::Starting => Banner {
             severity: Severity::Info,
             title: "The engine is starting".into(),
-            message: "Waiting for the first control tick.".into(),
+            // The engine says why it is still starting (for example headers recorded by an
+            // earlier process that cannot be checked yet); the generic text only when it is silent.
+            message: live
+                .status
+                .map(|block| block.message().trim())
+                .filter(|message| !message.is_empty())
+                .map_or_else(|| "Waiting for the first control tick.".into(), str::to_string),
             action: None,
         },
         EngineView::Running => return None,

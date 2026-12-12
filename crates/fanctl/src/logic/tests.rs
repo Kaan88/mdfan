@@ -370,7 +370,20 @@ fn a_starting_engine_is_news_not_trouble() {
     let bar = banner(&live(&config, Some(&block), &EngineView::Starting, &NO_WATCH), &[]).unwrap();
     assert_eq!(bar.severity, Severity::Info);
     assert_eq!(bar.title, "The engine is starting");
+    assert_eq!(bar.message, "Waiting for the first control tick.");
     assert!(bar.action.is_none());
+}
+
+#[test]
+fn a_starting_engine_shows_why_it_is_still_waiting() {
+    let config = Config::example();
+    let mut block = running(NOW);
+    block.state = EngineState::Starting as u32;
+    let why = "Checking headers recorded by an earlier process: Fan Control is running. No manual writes until then.";
+    block.set_message(why);
+    let bar = banner(&live(&config, Some(&block), &EngineView::Starting, &NO_WATCH), &[]).unwrap();
+    assert_eq!(bar.title, "The engine is starting");
+    assert_eq!(bar.message, why);
 }
 
 #[test]

@@ -77,7 +77,7 @@ Before its first write to a header, the engine records the header's index in the
 
 At startup, before any other hardware write and while it holds the writer lease and the bus lock, the engine hands back every recorded header, including headers the current configuration does not assign:
 
-- **While Fan Control runs, the process scan is incomplete or the bus stays busy,** it writes nothing, reports that it is still starting and checks again every five seconds. Overview shows **The engine is starting**, the tray "starting", and the log says why ("headers recorded by an earlier process not checked yet").
+- **While Fan Control runs, the process scan is incomplete or the bus stays busy,** it writes nothing, reports that it is still starting and checks again every five seconds. Overview shows **The engine is starting** with the reason, for example "Checking headers recorded by an earlier process: Fan Control is running. No manual writes until then.", and the tray tooltip says "starting".
 - **Each recorded header** gets the complete firmware request, writing back its current command, even when its mode bit already reads automatic. Its record is cleared after a following read confirms automatic mode.
 - **If a header cannot be confirmed, or the records cannot be read,** the engine enters the recovery-needed state: it makes no manual writes, never reports that header as BIOS control and retries every five seconds. Overview shows **Header recovery needed** with the message "Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator", the affected headers and the reason; the tray tooltip says "header recovery needed, see the window".
 

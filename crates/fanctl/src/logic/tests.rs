@@ -91,6 +91,7 @@ fn live<'a>(
         starting: false,
         pausing: false,
         resuming: false,
+        unconfirmed: false,
     }
 }
 
@@ -543,6 +544,32 @@ fn a_lost_sensor_outranks_a_refused_config() {
 }
 
 // ---- the overview model -----------------------------------------------------------------------
+
+#[test]
+fn the_fan_card_marks_a_saved_configuration_the_live_engine_has_not_acknowledged() {
+    let config = Config::example();
+    let block = example_block(NOW);
+    let mut hist = Histories::new();
+    let paused = EngineView::Paused(String::new());
+    let refused = EngineView::ConfigError(String::new());
+    let failed = EngineView::Failed(String::new());
+    for (view, unconfirmed, pending) in [
+        (&EngineView::Running, false, false),
+        (&EngineView::Running, true, true),
+        (&paused, true, true),
+        (&EngineView::Starting, true, true),
+        // A refused file has its own banner; a stopped or failed engine runs no configuration.
+        (&refused, true, false),
+        (&failed, true, false),
+        (&EngineView::Off, true, false),
+    ] {
+        let live = Live { unconfirmed, ..live(&config, Some(&block), view, &NO_WATCH) };
+        assert_eq!(overview(&live, &mut hist).pending, pending, "{view:?} unconfirmed {unconfirmed}");
+    }
+    assert_eq!(fan_card_caption(None, false), "FAN HEADERS");
+    assert_eq!(fan_card_caption(None, true), "FAN HEADERS \u{b7} SAVED CONFIG PENDING");
+    assert_eq!(fan_card_caption(Some((1, 5)), true), "FAN HEADERS 1\u{2013}5 \u{b7} SAVED CONFIG PENDING");
+}
 
 #[test]
 fn unused_gpu_is_quiet_and_running_errors_override_the_healthy_badge() {
@@ -1253,13 +1280,27 @@ fn the_quiet_footer_line_tells_the_truth_about_the_engine() {
         "All changes applied \u{b7} the engine is paused"
     );
     assert_eq!(
-        footer_quiet(&EngineView::Off, false, false),
-        "All changes applied \u{b7} the engine is not running"
-    );
-    assert_eq!(
         footer_quiet(&EngineView::Running, true, false),
         "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them"
     );
+}
+
+#[test]
+fn the_quiet_footer_says_applied_only_with_the_engines_acknowledgement() {
+    let waiting = "Saved on disk \u{b7} waiting for engine confirmation";
+    let paused = EngineView::Paused(String::new());
+    assert_eq!(footer_quiet(&EngineView::Running, false, false), waiting);
+    assert_eq!(footer_quiet(&paused, false, false), waiting);
+    assert_eq!(footer_quiet(&EngineView::Starting, false, false), waiting);
+    assert_eq!(footer_quiet(&EngineView::Starting, false, true), "All changes applied \u{b7} the engine is starting");
+    // Neither a stopped nor a failed engine acknowledges anything now, whatever it last published.
+    for accepted in [false, true] {
+        assert_eq!(footer_quiet(&EngineView::Off, false, accepted), "Saved on disk \u{b7} the engine is not running");
+        assert_eq!(
+            footer_quiet(&EngineView::Failed(String::new()), false, accepted),
+            "Saved on disk \u{b7} the engine is not controlling the fans"
+        );
+    }
 }
 
 // ---- the response settings --------------------------------------------------------------------

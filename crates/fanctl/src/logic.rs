@@ -783,6 +783,9 @@ pub struct Live<'a> {
     pub pausing: bool,
     /// A resume was posted and the engine has not answered yet.
     pub resuming: bool,
+    /// A saved configuration is known and the engine's status does not acknowledge it yet, so
+    /// `config` may not be what the engine runs.
+    pub unconfirmed: bool,
 }
 
 /// The banner the Overview shows, if any. The engine's own troubles come first; a lost sensor
@@ -909,6 +912,8 @@ pub struct Overview {
     pub pausing: bool,
     /// A resume was posted and the engine has not answered yet.
     pub resuming: bool,
+    /// The rows show a saved configuration that the live engine has not acknowledged yet.
+    pub pending: bool,
 }
 
 /// The Overview's model: the header's chip and banner, one tile per temperature, and one row per
@@ -999,6 +1004,8 @@ pub fn overview(live: &Live, hist: &mut Histories) -> Overview {
         pause: view.can_pause(),
         pausing: live.pausing && view.can_pause(),
         resuming: live.resuming && view.can_resume(),
+        // A refused configuration has its own banner; a stopped or failed engine runs nothing.
+        pending: live.unconfirmed && matches!(view, EngineView::Running | EngineView::Paused(_) | EngineView::Starting),
         rows,
         tiles,
     }
@@ -1365,22 +1372,38 @@ pub fn engine_accepted(published: u32, revision: u32, name: &str) -> bool {
 }
 
 /// The footer's one quiet line when nothing is pending. A config file that does not exist yet
-/// is said so: the engine is using its built-in default, not this config.
+/// is said so: the engine is using its built-in default, not this config. "Applied" needs
+/// `accepted`, the engine's acknowledgement of the saved configuration ([`engine_accepted`]);
+/// an engine that is not running or controls nothing cannot give one.
 pub fn footer_quiet(view: &EngineView, fresh: bool, accepted: bool) -> &'static str {
-    if fresh {
-        "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them"
-    } else if matches!(view, EngineView::ConfigError(_)) {
-        "Saved on disk · the engine refused a configuration"
-    } else if view.controlling() && !accepted {
-        "Saved on disk · waiting for engine confirmation"
-    } else if view.controlling() {
-        "All changes applied \u{b7} the engine is using this config"
-    } else if matches!(view, EngineView::Paused(_)) {
-        "All changes applied \u{b7} the engine is paused"
-    } else {
-        "All changes applied \u{b7} the engine is not running"
+    match view {
+        _ if fresh => "No config file yet \u{b7} these are the built-in defaults \u{b7} Apply saves them",
+        EngineView::ConfigError(_) => "Saved on disk \u{b7} the engine refused a configuration",
+        EngineView::Off => "Saved on disk \u{b7} the engine is not running",
+        EngineView::Failed(_) => "Saved on disk \u{b7} the engine is not controlling the fans",
+        _ if !accepted => "Saved on disk \u{b7} waiting for engine confirmation",
+        EngineView::Paused(_) => "All changes applied \u{b7} the engine is paused",
+        EngineView::Starting => "All changes applied \u{b7} the engine is starting",
+        EngineView::Running => "All changes applied \u{b7} the engine is using this config",
     }
 }
+
+/// The fan-header card's caption: the rows shown when not all fit (`shown`, 1-based, end
+/// inclusive), and a pending mark while the engine has not acknowledged the saved configuration
+/// whose names and profiles the rows show.
+pub fn fan_card_caption(shown: Option<(usize, usize)>, pending: bool) -> String {
+    let mut caption = match shown {
+        Some((first, last)) => format!("FAN HEADERS {first}\u{2013}{last}"),
+        None => "FAN HEADERS".into(),
+    };
+    if pending {
+        caption.push_str(SAVED_PENDING);
+    }
+    caption
+}
+
+/// What the fan-header caption adds while the saved configuration is not yet the engine's.
+pub const SAVED_PENDING: &str = " \u{b7} SAVED CONFIG PENDING";
 
 // ---- the response settings --------------------------------------------------------------------
 

@@ -1390,6 +1390,7 @@ impl FanApp {
             starting: self.starting,
             pausing: self.pause_sent.is_some(),
             resuming: self.resume_sent.is_some(),
+            unconfirmed: self.configurations.as_ref().is_some_and(|m| m.revision != 0) && !self.saved_accepted(),
         };
         self.overview = logic::overview(&live, &mut self.hist);
     }
@@ -2280,7 +2281,7 @@ impl FanApp {
                     cx.request_redraw(r);
                 }
             }
-            if old_overview.summary != self.overview.summary {
+            if old_overview.summary != self.overview.summary || old_overview.pending != self.overview.pending {
                 cx.request_redraw(layout.fan_head);
             }
             for (i, (a, b)) in old_overview.rows.iter().zip(&self.overview.rows).enumerate() {
@@ -3279,6 +3280,25 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let cols = logic::fan_cols(Rect::new(0.0, 0.0, 600.0, 22.0));
         assert!(p.measure(Face::Ui, 11.5, logic::RELEASE_PENDING) <= cols.chip_w - 16.0);
+    }
+
+    /// The pending caption and the longest summary share the fan card's head at the minimum
+    /// window without overlapping.
+    #[test]
+    fn the_pending_fan_card_caption_fits_beside_the_summary_at_the_minimum_window() {
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(DemoStatus::new(Config::example())), None)
+            .with_configurations(None, fanctl_core::configurations::Name::default());
+        app.poll_for_test(logic::unix_now_ms());
+        app.go_to_page(Page::Overview);
+        let mut bmp = Bitmap::new(16, 16);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let head = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H).fan_head;
+        let caption = logic::fan_card_caption(Some((1, 8)), true);
+        let caption_w = p.measure(Face::Semibold, 11.0, &caption);
+        for summary in ["Header ownership unconfirmed", "Check header ownership", "8 of 8 on mdfan control"] {
+            assert!(caption_w + 16.0 + p.measure(Face::Ui, 12.0, summary) <= head.w, "{summary}");
+        }
     }
 
     /// At the host's minimum window and at the default size, every page's cards and controls

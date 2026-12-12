@@ -100,11 +100,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
     if l.fan_card.h > 0.0 && !ov.rows.is_empty() {
         ui::card(p, &pal, l.fan_card);
         let head = l.fan_head;
-        let label = if l.overview_visible.len() < ov.rows.len() {
-            format!("FAN HEADERS {}–{}", l.overview_visible.start + 1, l.overview_visible.end)
-        } else {
-            "FAN HEADERS".into()
-        };
+        let shown = (l.overview_visible.len() < ov.rows.len()).then(|| (l.overview_visible.start + 1, l.overview_visible.end));
+        let label = logic::fan_card_caption(shown, ov.pending);
         ui::caption(p, head.x, head.cy(), &label, pal.muted);
         p.text_right(Face::Ui, 12.0, head.right(), head.cy(), &ov.summary, pal.muted);
         // A card too short for its rows loses the bottom of the last ones, not its frame.

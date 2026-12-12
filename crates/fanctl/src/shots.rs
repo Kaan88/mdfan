@@ -213,6 +213,13 @@ mod render {
                 prime(&mut a, &mut demo, 65, now);
                 render(&mut a, Page::Overview, &format!("overview{tag}"), dark, &dir, size);
 
+                // 1b. Overview (a saved configuration the engine has not acknowledged yet).
+                let now = logic::unix_now_ms();
+                let mut unacknowledged = fresh_app().with_configurations(Some(store.clone()), Name::default());
+                let mut demo_u = DemoStatus::new(Config::example());
+                prime(&mut unacknowledged, &mut demo_u, 65, now);
+                render(&mut unacknowledged, Page::Overview, &format!("overview-saved-pending{tag}"), dark, &dir, size);
+
                 // 2. Overview (stopped / engine not running).
                 let now = logic::unix_now_ms();
                 let mut stopped = fresh_app();

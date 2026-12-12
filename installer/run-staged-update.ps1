@@ -15,7 +15,8 @@ try {
 } finally {
     try {
         [IO.File]::Delete($path)
-        [IO.Directory]::Delete($dir)
+        # The folder is also Setup's TEMP: what Setup left there goes with it.
+        [IO.Directory]::Delete($dir, $true)
     } finally {
         # The editor has closed: the next window start reads this and reports a failure.
         if ($env:MDFAN_UPDATE_RESULT) {

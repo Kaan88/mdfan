@@ -103,7 +103,7 @@ fn protected_principal(exe: &std::path::Path) -> Result<String, String> {
     );
     let output = crate::win::powershell_command()
         .map_err(|error| format!("checking installation permissions: {error}"))?
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| format!("checking installation permissions: {error}"))?;

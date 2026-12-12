@@ -19,6 +19,8 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW,
 };
 
+use fanctl_core::child_env;
+
 use crate::update;
 
 /// GitHub's latest-release record: `fetch_file` follows redirects but does not say where they
@@ -349,9 +351,18 @@ pub fn run_helper() -> Result<(), String> {
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn run(program: &Path, args: &str, dir: &Path) -> Result<u32, String> {
-    let status = Command::new(program).raw_arg(args).current_dir(dir).creation_flags(CREATE_NO_WINDOW)
-        .status().map_err(|e| e.to_string())?;
+/// A program the helper starts: the environment comes from the system (`fanctl_core::child_env`),
+/// with the account's profile folders, where the engine writes its log, and `TEMP` in `temp`,
+/// the staging folder under the protected installation. Nothing comes from the user's environment.
+fn helper_command(program: &Path, args: &str, dir: &Path, temp: &Path) -> Result<Command, String> {
+    let mut command = child_env::system_command(program).map_err(|e| e.to_string())?;
+    child_env::for_installer(&mut command, temp).map_err(|e| e.to_string())?;
+    command.raw_arg(args).current_dir(dir).creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+fn run(program: &Path, args: &str, dir: &Path, temp: &Path) -> Result<u32, String> {
+    let status = helper_command(program, args, dir, temp)?.status().map_err(|e| e.to_string())?;
     // A Windows exit code is 32 bits; Rust reports it as i32.
     status.code().map(|code| code as u32).ok_or_else(|| "no exit code".to_owned())
 }
@@ -413,18 +424,18 @@ fn install_in(root: &Path) -> Report {
     };
     // The same hand-back Setup uses: the engine returns every fan to the BIOS and exits, and the
     // durable record must be clear before anything changes the driver.
-    match run(&engine, "stop --quiet", root) {
+    match run(&engine, "stop --quiet", root, staged.path()) {
         Ok(0) => {}
         Ok(_) | Err(_) => return stopped("the engine could not be stopped. See the engine log.".into()),
     }
     if fanctl_core::ownership::pending().ok() != Some(0) {
         return stopped("the BIOS hand-back is unconfirmed. Run the installed recovery tool (fanctl-poc release all), then start the engine from Overview.".into());
     }
-    let exit = run(&setup, INSTALL_ARGS, staged.path());
+    let exit = run(&setup, INSTALL_ARGS, staged.path(), staged.path());
     drop(maintenance);
-    drop(staged);
     let after = installed();
-    let engine_started = restarts(engine_before, &after).then(|| run(&engine, "install --quiet", root).ok() == Some(0));
+    let engine_started = restarts(engine_before, &after).then(|| run(&engine, "install --quiet", root, staged.path()).ok() == Some(0));
+    drop(staged);
     outcome(release.version, &before, exit, &after, engine_before, engine_started)
 }
 
@@ -509,7 +520,8 @@ fn outcome(
 }
 
 /// Downloads the release's installer into a new directory under the protected installation and
-/// checks it there. The directory is removed when the result drops.
+/// checks it there. It is also the `TEMP` of the programs the helper starts, and is removed with
+/// what they left in it when the result drops.
 fn stage(root: &Path, release: &Release) -> Result<tempfile::TempDir, String> {
     let url = download_url(&release.tag);
     let bytes = mdshared_fetch::fetch_file("mdfan", &url, release.size as usize, Duration::from_secs(180))
@@ -689,6 +701,28 @@ mod authenticode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helpers_programs_get_only_the_system_environment() {
+        use fanctl_core::child_env::{assert_clean, envs_of};
+        let root = Path::new(r"C:\Program Files\mdfan");
+        let staged = root.join("pawnio-x");
+        let extra = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"];
+        for (program, args, dir) in [
+            (root.join("mdfan-engine.exe"), "stop --quiet", root),
+            (staged.join(ASSET), INSTALL_ARGS, staged.as_path()),
+            (root.join("mdfan-engine.exe"), "install --quiet", root),
+        ] {
+            let command = helper_command(&program, args, dir, &staged).unwrap();
+            assert_clean(&command, &extra);
+            assert_eq!(command.get_program(), program.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(dir));
+            let envs = envs_of(&command);
+            for name in ["TEMP", "TMP"] {
+                assert!(envs.iter().any(|(k, v)| k == name && v.as_deref() == Some(staged.as_os_str())), "{name}");
+            }
+        }
+    }
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()

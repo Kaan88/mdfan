@@ -5,11 +5,12 @@ use std::fs;
 use std::io::{self, BufRead};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fanctl_core::child_env;
 use mdshared_app::settings;
 use mdshared_app::single_mutex::{self, Instance};
 use mdshared_app::update::{self, Download, Platform, UpdateManifest, Version};
@@ -102,22 +103,37 @@ fn expected_size(setup: &Download) -> Result<usize, String> {
         .ok_or_else(|| "The release lists an invalid setup file size.".into())
 }
 
+/// Windows PowerShell with an environment built from the system (`fanctl_core::child_env`), so
+/// the elevated helper passes nothing from the user's environment to it.
 fn powershell() -> Result<Command, String> {
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buf = [0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len == 0 || len >= buf.len() { return Err("Cannot locate System32".into()); }
-    let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    let mut cmd = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
-    cmd.current_dir(system).creation_flags(0x08000000).args(["-NoProfile", "-NonInteractive", "-Command"]);
+    let mut cmd = child_env::powershell_command().map_err(|e| e.to_string())?;
+    cmd.creation_flags(0x08000000).arg("-Command");
+    Ok(cmd)
+}
+
+/// The waiter that starts the verified Setup and records its exit code. Setup inherits its
+/// environment: the account's profile folders, where Setup and the engine write their logs, and
+/// `TEMP` in the staging folder under the protected installation, where Setup unpacks itself.
+fn waiter_command(setup: &Path, result: &Path, version: &str) -> Result<Command, String> {
+    let staging = setup.parent().ok_or("Missing staging folder")?;
+    let mut cmd = powershell()?;
+    child_env::for_installer(&mut cmd, staging).map_err(|e| e.to_string())?;
+    cmd.arg(include_str!("../../../installer/run-staged-update.ps1")).env("MDFAN_VERIFIED_SETUP", setup)
+        .env("MDFAN_SETUP_ARGS", SETUP_ARGS).env("MDFAN_UPDATE_RESULT", result).env("MDFAN_UPDATE_VERSION", version);
+    Ok(cmd)
+}
+
+fn protected_window_command() -> Result<Command, String> {
+    let mut cmd = powershell()?;
+    cmd.arg(concat!(
+        include_str!("../../../installer/check-install-tree.ps1"),
+        "\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\nGet-ProtectedEnginePath"
+    ));
     Ok(cmd)
 }
 
 pub(crate) fn protected_window() -> Result<PathBuf, String> {
-    let result = powershell()?.arg(concat!(
-        include_str!("../../../installer/check-install-tree.ps1"),
-        "\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\nGet-ProtectedEnginePath"
-    )).output().map_err(|e| e.to_string())?;
+    let result = protected_window_command()?.output().map_err(|e| e.to_string())?;
     if !result.status.success() { return Err("Cannot verify the protected Program Files installation.".into()); }
     let path = PathBuf::from(std::str::from_utf8(&result.stdout).map_err(|e| e.to_string())?.trim())
         .with_file_name("mdfan.exe");
@@ -166,12 +182,9 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
     ensure_setup_idle()?;
     // A system process owns the wait so Setup can replace this helper. Only fixed program
     // text reaches the interpreter. The two paths are native data in the child's environment.
-    let script = include_str!("../../../installer/run-staged-update.ps1");
     let result = root.join(RESULT_FILE);
     let _ = fs::remove_file(&result);
-    let mut waiter = powershell()?.arg(script).env("MDFAN_VERIFIED_SETUP", &path)
-        .env("MDFAN_SETUP_ARGS", SETUP_ARGS).env("MDFAN_UPDATE_RESULT", &result)
-        .env("MDFAN_UPDATE_VERSION", offer.version.to_string())
+    let mut waiter = waiter_command(&path, &result, &offer.version.to_string())?
         .stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let mut line = String::new();
     io::BufReader::new(waiter.stdout.take().unwrap()).read_line(&mut line).map_err(|e| e.to_string())?;
@@ -179,7 +192,7 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
         let _ = waiter.wait();
         return Err("Verified setup could not be started.".into());
     }
-    let _ = dir.keep(); // The waiter's finally block owns these two exact paths.
+    let _ = dir.keep(); // The waiter's finally block removes this folder and what Setup left in it.
     Ok(())
 }
 
@@ -378,9 +391,10 @@ windows-x86_64.size: 3\n";
                 fs::write(&path, b"invalid executable").unwrap();
             }
             let record = root.path().join(RESULT_FILE);
-            let result = powershell().unwrap().arg(include_str!("../../../installer/run-staged-update.ps1"))
-                .env("MDFAN_VERIFIED_SETUP", &path).env("MDFAN_SETUP_ARGS", "/d /c exit 3")
-                .env("MDFAN_UPDATE_RESULT", &record).env("MDFAN_UPDATE_VERSION", "9.9.9").output().unwrap();
+            // Setup leaves files in its TEMP, the staging folder: they go with it.
+            fs::write(dir.join("left-by-setup.tmp"), b"").unwrap();
+            let result = waiter_command(&path, &record, "9.9.9").unwrap()
+                .env("MDFAN_SETUP_ARGS", "/d /c exit 3").output().unwrap();
             assert_eq!(result.status.success(), valid);
             assert!(!dir.exists());
             assert!(sibling.exists());
@@ -392,6 +406,24 @@ windows-x86_64.size: 3\n";
             assert!(failed_update_message(&text, &current).unwrap().contains("9.9.9"));
             assert!(text.contains("at="), "each attempt is distinguishable: {text:?}");
         }
+    }
+
+    #[test]
+    fn the_helpers_programs_get_only_the_system_environment() {
+        use fanctl_core::child_env::{assert_clean, envs_of};
+        let command = protected_window_command().unwrap();
+        assert_clean(&command, &["PSModulePath"]);
+        let args: Vec<_> = command.get_args().take(3).collect();
+        assert_eq!(args, ["-NoProfile", "-NonInteractive", "-Command"]);
+        let stage = Path::new(r"C:\Program Files\mdfan\update-x");
+        let waiter = waiter_command(&stage.join("mdfan-setup-1.2.3.exe"), Path::new(r"C:\Program Files\mdfan\r.txt"), "1.2.3").unwrap();
+        let profile = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PSModulePath"];
+        let ours = ["MDFAN_VERIFIED_SETUP", "MDFAN_SETUP_ARGS", "MDFAN_UPDATE_RESULT", "MDFAN_UPDATE_VERSION"];
+        assert_clean(&waiter, &[&profile[..], &ours[..]].concat());
+        let envs = envs_of(&waiter);
+        let get = |name: &str| envs.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TEMP"), stage.as_os_str());
+        assert_eq!(get("TMP"), stage.as_os_str());
     }
 
     #[test]

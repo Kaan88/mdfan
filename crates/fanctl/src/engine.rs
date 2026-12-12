@@ -44,11 +44,13 @@ pub fn identify(channel: u8, channel_count: usize) -> Option<Command> {
 }
 
 /// The program and arguments that start the engine's task, as the window runs it: without a
-/// console window, and waited for.
-pub fn start_command() -> Process {
-    let mut command = Process::new("schtasks.exe");
+/// console window, and waited for. System32's schtasks with the system's environment, as the
+/// engine starts it, also when the window was started elevated.
+pub fn start_command() -> std::io::Result<Process> {
+    let system = fanctl_core::child_env::system_dir().ok_or_else(|| std::io::Error::other("the system folder could not be found"))?;
+    let mut command = fanctl_core::child_env::system_command(&system.join("schtasks.exe"))?;
     command.args(["/Run", "/TN", TASK_NAME]);
-    command
+    Ok(command)
 }
 
 /// Why `schtasks /Run` could not start the engine, as the banner shows it: what the program
@@ -83,6 +85,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// moment to answer.
 pub fn start() -> Result<(), String> {
     let output = start_command()
+        .map_err(|e| start_error(&e))?
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| start_error(&e))?;
@@ -144,8 +147,10 @@ mod tests {
 
     #[test]
     fn the_start_runs_the_engines_task_by_name() {
-        let command = start_command();
-        assert_eq!(command.get_program().to_string_lossy(), "schtasks.exe");
+        let command = start_command().unwrap();
+        let system = fanctl_core::child_env::system_dir().unwrap();
+        assert_eq!(command.get_program(), system.join("schtasks.exe").as_os_str());
+        fanctl_core::child_env::assert_clean(&command, &[]);
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["/Run", "/TN", "mdfan engine"]);
     }

@@ -48,7 +48,7 @@ Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a
 
 - **For a while:** **Pause** on Overview, or **Pause control (fans back to BIOS)** in the tray menu, hands every header back to BIOS control until you resume.
 - **For this session:** **Exit (fans back to BIOS)** in the engine's tray menu hands back every header and ends the engine. It stays stopped until your next logon or until you choose **Start the engine** in the window. If a header could not be handed back, the engine says so in its log and in the window and still exits; run the recovery command below.
-- **Uninstall:** remove **mdfan** in Windows **Installed apps**. After you confirm, the uninstaller stops the engine, checks that every header was handed back and removes the logon task. If it cannot confirm that, it stops with "Uninstall stopped. The engine could not confirm hand-back and task removal." and deletes no file, so the recovery tool stays installed. Run the recovery command, then uninstall again. Your configurations are kept.
+- **Uninstall:** remove **mdfan** in Windows **Installed apps**. After you confirm, the uninstaller stops the engine, checks that every header was handed back and removes the logon task. If it cannot confirm that, it stops and deletes no file, so the recovery tool stays installed. Run the recovery command, then uninstall again. If a hand-back is still unconfirmed (for example because PawnIO was removed), run the mdfan setup once instead: it installs PawnIO and hands the fans back. Then uninstall. Your configurations are kept.
 
 The engine also hands the headers back when Windows suspends, when Fan Control starts and when the session ends.
 

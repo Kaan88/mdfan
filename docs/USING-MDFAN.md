@@ -73,7 +73,7 @@ Left-click the tray icon to open the window. The right-click menu has **Open mdf
 
 Only one writer can take the headers across all Windows sessions: the engine, `fanctl-poc set` and `fanctl-poc release` share one machine-wide lease, so the recovery command fails with "another mdfan hardware writer is active" while the engine runs. Stop requests reach the engine across sessions. Setup and Uninstall verify the installation tree and block new writers while they replace or remove program files.
 
-Before its first write to a header, the engine records the header's index in the `PendingHeaders` value under `HKLM\SOFTWARE\mdfan`. The record is cleared only when a hand-back completes and a later read shows automatic mode. A killed engine leaves its records behind, and an outstanding record makes `mdfan-engine stop`, `uninstall` and Setup refuse to continue.
+Before its first write to a header, the engine records the header's index in the `PendingHeaders` value under `HKLM\SOFTWARE\mdfan`. The record is cleared only when a hand-back completes and a later read shows automatic mode. A killed engine leaves its records behind, and an outstanding record makes `mdfan-engine stop` and `uninstall` refuse to continue; Setup first tries to clear it with the recovery tool ([below](#setup-upgrade-and-uninstall)).
 
 At startup, before any other hardware write and while it holds the writer lease and the bus lock, the engine hands back every recorded header, including headers the current configuration does not assign:
 
@@ -83,7 +83,7 @@ At startup, before any other hardware write and while it holds the writer lease 
 
 ![Overview in the recovery-needed state (demo data)](../crates/fanctl/screenshots/overview-recovery.png)
 
-To recover: exit the engine from the tray, close Fan Control, then run `.\fanctl-poc.exe release all` in an administrator terminal in the installation folder. The steps are in the [README](../README.md#give-the-fans-back-to-the-bios). `release all` records every board header before it touches any, sends each recorded header the complete firmware request, leaves an unrecorded header that already reads automatic untouched, and prints one line per header. A header's record clears only after its release transaction completes and a later read shows automatic mode; a failed transaction keeps the record even when the mode bit already reads automatic. The command exits 1 and asks you to run it again or reboot when any header fails. `release <idx>` does the same for one header. Both refuse to run while Fan Control runs. If PawnIO has been removed, a leftover record can only be cleared by reinstalling PawnIO and running `release all`.
+To recover: exit the engine from the tray, close Fan Control, then run `.\fanctl-poc.exe release all` in an administrator terminal in the installation folder. The steps are in the [README](../README.md#give-the-fans-back-to-the-bios). `release all` records every board header before it touches any, sends each recorded header the complete firmware request, leaves an unrecorded header that already reads automatic untouched, and prints one line per header. A header's record clears only after its release transaction completes and a later read shows automatic mode; a failed transaction keeps the record even when the mode bit already reads automatic. The command exits 1 and asks you to run it again or reboot when any header fails. `release <idx>` does the same for one header. Both refuse to run while Fan Control runs. If PawnIO has been removed, run the mdfan setup: it installs the bundled PawnIO and runs `release all` for you (below). Running `release all` yourself after reinstalling PawnIO works too.
 
 ### Logon task and exit codes
 
@@ -103,7 +103,13 @@ The engine arms its polling timers before taking any header. A timer failure tri
 
 ### Setup, upgrade and uninstall
 
-Setup accepts only `Program Files\mdfan` and checks that the installation tree contains no files that non-administrators can change and no reparse points. On an upgrade it asks the running engine to stop, then refuses to continue while a header's hand-back is unconfirmed ("Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.").
+Setup accepts only `Program Files\mdfan` and checks that the installation tree contains no files that non-administrators can change and no reparse points. On an upgrade it asks the running engine to stop. If a header's hand-back is still unconfirmed (a nonzero `PendingHeaders`) and no engine or other mdfan writer is left running, Setup repairs it before copying any file:
+
+1. It installs or upgrades PawnIO with the bundled installer, exactly as below. If PawnIO cannot be made available, it stops.
+2. It runs the installed `fanctl-poc.exe release all`, after checking that only administrators can change the installation tree. If the installed tool is missing, it uses the copy inside this setup instead, staged into the installation folder and checked like the PawnIO installer (install-tree check, then SHA-256). The tool needs the writer lease, so Setup lifts its maintenance lock for this one run and takes it again afterwards.
+3. It asks any engine to stop again and reads `PendingHeaders`. Only when the tool exited 0 and the record reads clear does the install continue. Setup never clears the record itself.
+
+Otherwise Setup stops with a message naming the tool, and the tool's output is in `%LOCALAPPDATA%\mdfan\setup-recovery.log` (also in the Setup log). The usual causes are Fan Control running, a header that does not confirm automatic mode, or a PawnIO install that needs a restart first. An unattended setup does the same without prompts and exits with a nonzero code on failure.
 
 Setup bundles the official PawnIO installer. After the old engine has stopped, and before any mdfan file is copied, it compares the installed PawnIO's version with the bundled one:
 
@@ -115,7 +121,7 @@ If the PawnIO installer fails, or PawnIO is still missing or older afterwards, S
 
 After copying the files it registers the logon task and waits for the new engine to report running or paused; a refusal, a timeout or an engine that reports an error at startup makes Setup exit with a nonzero code.
 
-Uninstall only checks the installation folder before its confirmation prompt, so cancelling there changes nothing. After you confirm, it runs `mdfan-engine uninstall --quiet`, which stops the engine, checks the `PendingHeaders` record and removes the logon task; a task that is already gone counts as removed. If that fails, Uninstall stops with "Uninstall stopped. The engine could not confirm hand-back and task removal. The recovery tools remain installed. See the engine log." and deletes no file. Run `fanctl-poc release all`, then uninstall again. User configurations and the log are kept.
+Uninstall only checks the installation folder before its confirmation prompt, so cancelling there changes nothing. After you confirm, it runs `mdfan-engine uninstall --quiet`, which stops the engine, checks the `PendingHeaders` record and removes the logon task; a task that is already gone counts as removed. If that fails, Uninstall stops and deletes no file. When a hand-back record is outstanding, the message asks you to run the mdfan setup once (it installs PawnIO if needed and hands the fans back), then uninstall again: the uninstaller does not carry PawnIO, so it cannot run the recovery itself. Otherwise it says "Uninstall stopped. The engine could not confirm hand-back and task removal. The recovery tools remain installed. See the engine log." User configurations and the log are kept.
 
 For a manual installation, put all three release executables together in `%ProgramFiles%\mdfan`. From an administrator terminal in that folder:
 

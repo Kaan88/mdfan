@@ -46,6 +46,12 @@
   #error Missing Cargo executable paths. Use tools/build-installer.ps1.
 #endif
 
+; The recovery tool's hash, for the copy Setup stages when the installed one is missing.
+#ifndef RecoveryExe
+  #error Missing Cargo executable paths. Use tools/build-installer.ps1.
+#endif
+#define RecoverySha256 LowerCase(GetSHA256OfFile(RecoveryExe))
+
 #ifndef InstallCheck
   #error Compile with tools/build-installer.ps1 to embed the installation ACL policy.
 #endif
@@ -89,6 +95,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; Extracted on demand by PrepareToInstall, never installed or uninstalled with mdfan (other
 ; programs use PawnIO too). First in the list so extracting it decompresses nothing else.
 Source: "{#PawnIoSetup}"; DestName: "PawnIO_setup.exe"; Flags: dontcopy noencryption
+; The recovery tool again, extracted on demand by PrepareToInstall only when a hand-back record
+; is outstanding and the installed copy is missing.
+Source: "{#RecoveryExe}"; DestName: "fanctl-poc-recovery.exe"; Flags: dontcopy noencryption
 Source: "{#MdfanExe}"; DestDir: "{app}"; DestName: "mdfan.exe"; Flags: ignoreversion
 Source: "{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RecoveryExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -104,6 +113,7 @@ Type: files; Name: "{app}\update-result.txt"
 Type: files; Name: "{app}\pawnio-result.txt"
 ; Staged by PrepareToInstall and deleted after it ran; listed in case Setup was interrupted.
 Type: files; Name: "{app}\PawnIO_setup.exe"
+Type: files; Name: "{app}\fanctl-poc-recovery.exe"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"
@@ -129,6 +139,8 @@ function CreateMaintenanceMutex(Attributes: THandle; InitialOwner: Integer; Name
   external 'CreateMutexW@kernel32.dll stdcall';
 function CloseMaintenanceMutex(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function OpenWriterMutex(DesiredAccess: Cardinal; InheritHandle: Integer; Name: String): THandle;
+  external 'OpenMutexW@kernel32.dll stdcall';
 
 function BeginMaintenance(): Boolean;
 begin
@@ -163,6 +175,12 @@ end;
 function EngineLog: String;
 begin
   Result := ExpandConstant('{localappdata}\mdfan\engine.log');
+end;
+
+// Where Setup writes the output of the recovery tool it runs (RepairHandBack).
+function RecoveryLog: String;
+begin
+  Result := ExpandConstant('{localappdata}\mdfan\setup-recovery.log');
 end;
 
 function IsUpdate: Boolean;
@@ -205,6 +223,42 @@ var
 begin
   Result := RegValueExists(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders') and
     ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0));
+end;
+
+// No process holds the machine-wide hardware writer lease (the engine, fanctl-poc set or
+// release) and no engine window exists, so nothing has the fans or uses PawnIO for them. An
+// unreadable lease counts as held.
+function WriterIdle(): Boolean;
+var
+  Handle: THandle;
+begin
+  Handle := OpenWriterMutex($00100000, 0, 'Global\mdfan-hardware-writer'); // SYNCHRONIZE
+  if Handle <> 0 then begin
+    CloseMaintenanceMutex(Handle);
+    Result := False;
+  end else
+    Result := DLLGetLastError = 2; // ERROR_FILE_NOT_FOUND: no writer
+  if Result and (FindWindowByClassName('mdfan-engine') <> 0) then
+    Result := False;
+end;
+
+// Asks an installed engine to stop: it hands the fans back to the BIOS and exits. --quiet: exit
+// code 0 when no engine runs afterwards and no hand-back record is outstanding, 1 otherwise.
+// True when there is no installed engine to ask.
+function StopEngine(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := (not FileExists(EngineExe))
+    or (Exec(EngineExe, 'stop --quiet', ExpandConstant('{app}'), SW_HIDE,
+             ewWaitUntilTerminated, ResultCode) and (ResultCode = 0));
+end;
+
+function StopFailedMessage: String;
+begin
+  Result := 'Setup could not stop the running mdfan engine, so it cannot replace the engine''s '
+    + 'files. Exit mdfan-engine from its tray icon (or restart the computer), then run '
+    + 'this setup again.';
 end;
 
 // Reads a version of one to four dot-separated decimal parts (each 0..65535, missing parts 0),
@@ -371,10 +425,147 @@ begin
   end;
 end;
 
+// Runs `release all` with a recovery tool and waits for it. True only for exit code 0, which
+// fanctl-poc returns once every board header's release transaction completed and a later read
+// showed automatic mode; that read is what clears the header's PendingHeaders bit. Any failure
+// (Fan Control running, PawnIO unusable, another writer active, a header not confirmed) is 1 and
+// keeps the records. The tool's output goes to the Setup log and to RecoveryLog.
+function ReleaseAll(Tool: String): Boolean;
+var
+  ResultCode, I, N: Integer;
+  Output: TExecOutput;
+  Lines: TArrayOfString;
+  Status: String;
+begin
+  Result := False;
+  try
+    if not ExecAndCaptureOutput(Tool, 'release all', ExpandConstant('{app}'), SW_HIDE,
+                                ewWaitUntilTerminated, ResultCode, Output) then
+      Status := 'could not start: ' + SysErrorMessage(ResultCode)
+    else begin
+      Status := 'exit code ' + IntToStr(ResultCode);
+      Result := ResultCode = 0;
+    end;
+  except
+    Status := 'could not run: ' + GetExceptionMessage;
+  end;
+  SetArrayLength(Lines, 1 + GetArrayLength(Output.StdOut) + GetArrayLength(Output.StdErr));
+  Lines[0] := 'mdfan Setup ran "' + Tool + '" release all: ' + Status;
+  N := 1;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do begin
+    Lines[N] := Output.StdOut[I];
+    N := N + 1;
+  end;
+  for I := 0 to GetArrayLength(Output.StdErr) - 1 do begin
+    Lines[N] := Output.StdErr[I];
+    N := N + 1;
+  end;
+  for I := 0 to N - 1 do
+    Log('Recovery: ' + Lines[I]);
+  if not (ForceDirectories(ExtractFileDir(RecoveryLog)) and SaveStringsToUTF8File(RecoveryLog, Lines, False)) then
+    Log('Could not write ' + RecoveryLog);
+end;
+
+// A hand-back record is outstanding (PendingHeaders is not zero) and no hardware writer is
+// active: make PawnIO available, then hand the recorded headers back with the recovery tool.
+// Returns '' when the tool confirmed every header and the record reads clear again, otherwise
+// why not. Setup never clears the record itself. Runs only from PrepareToInstall, with the
+// maintenance lock held on entry and on return.
+function RepairHandBack(): String;
+var
+  Action, Tool, ToolName, Staged: String;
+  CreatedApp, Released: Boolean;
+begin
+  Result := '';
+  Log('Header hand-back is unconfirmed (PendingHeaders is not zero); Setup runs the recovery tool.');
+  // 1. The tool reaches the fans through PawnIO, which may have been removed or be old. Same
+  //    step and checks as a normal install; no hardware writer is active (checked by the caller).
+  Action := PawnIoAction();
+  if Action <> '' then begin
+    Result := SetUpPawnIo(Action);
+    if Result <> '' then begin
+      Result := 'Header hand-back is unconfirmed, and the recovery tool that hands the fans back '
+        + 'to the BIOS needs the PawnIO driver. ' + Result;
+      Exit;
+    end;
+  end;
+
+  // 2. The installed tool, from the protected installation tree. Only if it is missing, the
+  //    tool from this setup, staged the way SetUpPawnIo stages the PawnIO installer: copied
+  //    from {tmp} (writable by the user's programs) into the installation folder, then the
+  //    install-tree check and the hash check on that copy.
+  Tool := ExpandConstant('{app}\fanctl-poc.exe');
+  ToolName := '"' + Tool + '" release all';
+  Staged := ExpandConstant('{app}\fanctl-poc-recovery.exe');
+  CreatedApp := False;
+  Released := False;
+  try
+    try
+      if FileExists(Tool) then begin
+        if not TrustedInstallTree() then
+          Result := 'Setup could not verify that only administrators can change the installed recovery tool.';
+      end else begin
+        Log('The installed recovery tool is missing; using the one in this setup.');
+        Tool := Staged;
+        ToolName := 'fanctl-poc release all (from this setup; the installed copy is missing)';
+        CreatedApp := not DirExists(ExpandConstant('{app}'));
+        ExtractTemporaryFile('fanctl-poc-recovery.exe');
+        if CreatedApp and not CreateDir(ExpandConstant('{app}')) then
+          Result := 'Setup could not create the installation folder for the recovery tool.'
+        else if not CopyFile(ExpandConstant('{tmp}\fanctl-poc-recovery.exe'), Staged, False) then
+          Result := 'Setup could not prepare the recovery tool.'
+        else if not TrustedInstallTree() then
+          Result := 'Setup could not verify that only administrators can change the recovery tool it prepared.'
+        else if CompareText(GetSHA256OfFile(Staged), '{#RecoverySha256}') <> 0 then
+          Result := 'The recovery tool in this setup is damaged (its SHA-256 does not match).';
+      end;
+      if Result = '' then begin
+        // 3. The tool takes the machine-wide writer lease, and every writer refuses while the
+        //    maintenance lock exists, so release it only for this one run. PawnIO is already in
+        //    place; the lock is taken again before anything else changes.
+        EndMaintenance();
+        Released := ReleaseAll(Tool);
+        if not BeginMaintenance() then
+          Result := 'Another maintenance operation started while Setup was running the recovery tool.';
+      end;
+    except
+      Result := 'Setup could not run the recovery tool: ' + GetExceptionMessage;
+    end;
+  finally
+    if FileExists(Staged) and not DeleteFile(Staged) then
+      Log('Could not delete ' + Staged);
+    // Setup creates the folder again when it copies mdfan's files.
+    if CreatedApp then RemoveDir(ExpandConstant('{app}'));
+  end;
+
+  // 4. Check again under the lock. An engine that started while the lock was released is asked
+  //    to stop (it hands the fans back); stop --quiet also requires the record to be clear.
+  if Result = '' then begin
+    if not Released then begin
+      Result := 'Header hand-back is unconfirmed: the recovery tool (' + ToolName + ') could not '
+        + 'confirm that every fan header is back on BIOS control. Its output is in ' + RecoveryLog
+        + '. Close Fan Control if it is running, then run this setup again.';
+      if PawnIoRestart then
+        Result := Result + ' The PawnIO installer asked for a restart: restart the computer first.'
+      else
+        Result := Result + ' If it fails again, restart the computer and run this setup again.';
+    end else if not StopEngine() and not PendingHandBack() then
+      Result := StopFailedMessage
+    else if not WriterIdle() or PendingHandBack() then
+      Result := 'Header hand-back is still unconfirmed after the recovery tool (' + ToolName
+        + ') ran: PendingHeaders is not clear. Its output is in ' + RecoveryLog
+        + '. Restart the computer, then run this setup again.';
+  end;
+  if Result <> '' then
+    Log(Result)
+  else
+    Log('The recovery tool confirmed every header; PendingHeaders is clear.');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
   Action: String;
+  Stopped: Boolean;
 begin
   Result := '';
   if not InstallDirMatches() then begin
@@ -391,17 +582,19 @@ begin
   end;
   // An upgrade: stop the old engine (it hands the fans back to the BIOS and exits) before its
   // files are overwritten. mdfan.exe windows are closed by Restart Manager, after this step.
-  // --quiet: exit code 0 when no engine runs afterwards, 1 when it would not stop.
-  if FileExists(EngineExe) and
-     ((not Exec(EngineExe, 'stop --quiet', ExpandConstant('{app}'), SW_HIDE,
-               ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0)) then
-    Result := 'Setup could not stop the running mdfan engine, so it cannot replace the engine''s '
-              + 'files. Exit mdfan-engine from its tray icon (or restart the computer), then run '
-              + 'this setup again.';
-  if PendingHandBack() then
-    Result := 'Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.';
+  // The stop also fails while a hand-back record is outstanding, so tell the two apart.
+  Stopped := StopEngine();
+  if PendingHandBack() then begin
+    // Repair only with no writer left: PawnIO may be replaced next, and nothing may hold it.
+    if not WriterIdle() then
+      Result := StopFailedMessage
+    else
+      Result := RepairHandBack();
+  end else if not Stopped then
+    Result := StopFailedMessage;
   // Install or upgrade PawnIO only now: an old engine has stopped and handed the fans back, and
-  // the new one starts after the files are copied (ssPostInstall).
+  // the new one starts after the files are copied (ssPostInstall). After a repair this finds
+  // PawnIO current already.
   if Result = '' then begin
     Action := PawnIoAction();
     if Action <> '' then Result := SetUpPawnIo(Action);
@@ -430,8 +623,15 @@ begin
   if not (BeginMaintenance() and Exec(EngineExe, 'uninstall --quiet', ExpandConstant('{app}'), SW_HIDE,
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then begin
     EndMaintenance();
-    SuppressibleMsgBox('Uninstall stopped. The engine could not confirm hand-back and task removal. '
-      + 'The recovery tools remain installed. See the engine log.', mbError, MB_OK, IDOK);
+    // The uninstaller does not carry PawnIO, which the recovery tool needs; Setup does.
+    if PendingHandBack() then
+      SuppressibleMsgBox('Uninstall stopped before removing anything: a fan header''s hand-back to '
+        + 'the BIOS is unconfirmed. Run the mdfan setup once (it installs the PawnIO driver if '
+        + 'needed and hands the fans back to the BIOS), then uninstall again. Details are in the '
+        + 'engine log: ' + EngineLog, mbError, MB_OK, IDOK)
+    else
+      SuppressibleMsgBox('Uninstall stopped. The engine could not confirm hand-back and task removal. '
+        + 'The recovery tools remain installed. See the engine log.', mbError, MB_OK, IDOK);
     Abort;
   end;
 end;

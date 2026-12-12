@@ -574,6 +574,16 @@ impl FanApp {
             self.show_update_failure(failed);
             return;
         }
+        if let Some((fingerprint, message)) = update::failed_relaunch()
+            && self.claim_record(&fingerprint, window_settings::Preferences::claim_update_failure)
+        {
+            // The update worked, but Setup could not reopen the window: said once, as a note.
+            // The engine was started by Setup, so this does not hold back starting it.
+            self.settings.status = message;
+            self.settings.error = false;
+            self.go_to_page(super::Page::Settings);
+            return;
+        }
         if let Some((fingerprint, report)) = pawnio::last_report()
             && report.worth_showing_at_start()
             && self.claim_record(&fingerprint, window_settings::Preferences::claim_pawnio_report)

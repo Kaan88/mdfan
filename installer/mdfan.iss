@@ -87,6 +87,9 @@ CloseApplications=yes
 ; Cover the whole installation, including after the updating window has exited.
 SetupMutex=Global\mdfan-setup
 DisableStartupPrompt=yes
+; Always keep a log. An update's is copied beside the programs at the end (DeinitializeSetup),
+; because its TEMP, the update's staging folder, is removed after Setup exits.
+SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -109,6 +112,10 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [UninstallDelete]
 ; Written by the standalone updater's waiter after Setup exits.
 Type: files; Name: "{app}\update-result.txt"
+; Setup's log of the last update, and whether it could reopen the window (mdfan.exe
+; --relaunch-unelevated, or Setup when that could not run).
+Type: files; Name: "{app}\update-setup.log"
+Type: files; Name: "{app}\update-relaunch.txt"
 ; Written by the window's PawnIO install helper (mdfan.exe --install-pawnio).
 Type: files; Name: "{app}\pawnio-result.txt"
 ; Staged by PrepareToInstall and deleted after it ran; listed in case Setup was interrupted.
@@ -131,6 +138,8 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nm
 [Code]
 var
   StartupFailed: Boolean;
+  // PrepareToInstall verified that only administrators can change the installation folder.
+  TreeTrusted: Boolean;
   Maintenance: THandle;
   // The PawnIO installer exited with ERROR_SUCCESS_REBOOT_REQUIRED.
   PawnIoRestart: Boolean;
@@ -595,6 +604,7 @@ begin
     Result := 'Setup could not verify that only administrators can change the installation files.';
     Exit;
   end;
+  TreeTrusted := True;
   if not BeginMaintenance() then begin
     Result := 'Another maintenance operation is already active. If no other mdfan setup or update '
       + 'is running, a program that is not running as an administrator holds the lock '
@@ -657,12 +667,46 @@ begin
   end;
 end;
 
+// Whether the window was reopened after an update, as the next window start reads it
+// (crates/fanctl/src/update.rs, RELAUNCH_FILE).
+function RelaunchRecord: String;
+begin
+  Result := ExpandConstant('{app}\update-relaunch.txt');
+end;
+
+// What Setup records when mdfan.exe --relaunch-unelevated could not record it itself.
+procedure RecordRelaunchFailure(Why: String);
+begin
+  Log('The window was not reopened: ' + Why);
+  if not FileExists(RelaunchRecord) then
+    SaveStringToFile(RelaunchRecord, 'version={#AppVersion}' + #13#10 + 'relaunch=failed' + #13#10
+      + 'error=' + Why + #13#10, False);
+end;
+
+// Keeps Setup's log of an update beside the programs as update-setup.log: by default Setup logs
+// to its TEMP, the update's staging folder, which is removed after Setup exits. An updater that
+// passes /LOG there already needs no copy. Written only into the folder PrepareToInstall verified
+// as admin-only; a failure to copy changes nothing else.
+procedure DeinitializeSetup();
+var
+  Source, Dest: String;
+  Text: AnsiString;
+begin
+  if not (IsUpdate and TreeTrusted) then Exit;
+  Source := ExpandConstant('{log}');
+  Dest := ExpandConstant('{app}\update-setup.log');
+  if (Source <> '') and (CompareText(Source, Dest) <> 0) and LoadStringFromLockedFile(Source, Text) then
+    SaveStringToFile(Dest, Text, False);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
     EndMaintenance(); // All program files are now in place.
+    // A record from an earlier update must not speak for this one.
+    DeleteFile(RelaunchRecord);
     // Register the "mdfan engine" logon task and start the engine: hidden and waited, no
     // prompts (Setup is elevated already). --quiet reports through the exit code.
     if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,
@@ -685,12 +729,18 @@ begin
              mbError, MB_OK);
     end;
   end;
-  if (CurStep = ssDone) and IsUpdate and not StartupFailed then begin
+  if (CurStep = ssDone) and IsUpdate then begin
+    if StartupFailed then
+      RecordRelaunchFailure('the engine could not be started, so Setup did not reopen the window; see the engine log')
     // ShellExecuteEx("runas") starts Setup elevated, so runasoriginaluser cannot recover
-    // the original token. The helper asks the interactive Explorer desktop to open mdfan.
-    if (not Exec(ExpandConstant('{app}\mdfan.exe'), '--relaunch-unelevated',
-                ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
-       (ResultCode <> 0) then
-      Log('Could not reopen mdfan through Explorer.');
+    // the original token. The helper asks the interactive Explorer desktop to open mdfan,
+    // records the outcome in update-relaunch.txt, and prints any error into this log.
+    else if not ExecAndLogOutput(ExpandConstant('{app}\mdfan.exe'), '--relaunch-unelevated',
+                ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
+      RecordRelaunchFailure('Setup could not run mdfan.exe --relaunch-unelevated: ' + SysErrorMessage(ResultCode))
+    else if ResultCode <> 0 then
+      RecordRelaunchFailure('mdfan.exe --relaunch-unelevated exited with code ' + IntToStr(ResultCode))
+    else
+      Log('Asked Explorer to reopen mdfan.');
   end;
 end;

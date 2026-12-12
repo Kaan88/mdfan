@@ -28,6 +28,14 @@ const SETUP_MUTEX: &str = r"Global\mdfan-setup";
 const SETUP_ARGS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE";
 /// Written into the installation folder by the elevated waiter once Setup has exited.
 pub const RESULT_FILE: &str = "update-result.txt";
+/// Written into the installation folder by `mdfan.exe --relaunch-unelevated`, which Setup runs
+/// at the end of an update: whether Explorer took the request to reopen the window. Its own
+/// file, because the waiter of the version that started the update rewrites `RESULT_FILE`
+/// after Setup has exited.
+pub const RELAUNCH_FILE: &str = "update-relaunch.txt";
+/// Setup's log of the last standalone update, in the installation folder: the staging folder,
+/// where Setup would log by default, is removed after it.
+pub const SETUP_LOG: &str = "update-setup.log";
 
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -116,11 +124,18 @@ fn powershell() -> Result<Command, String> {
 /// `TEMP` in the staging folder under the protected installation, where Setup unpacks itself.
 fn waiter_command(setup: &Path, result: &Path, version: &str) -> Result<Command, String> {
     let staging = setup.parent().ok_or("Missing staging folder")?;
+    let root = staging.parent().ok_or("Missing installation folder")?;
     let mut cmd = powershell()?;
     child_env::for_installer(&mut cmd, staging).map_err(|e| e.to_string())?;
     cmd.arg(include_str!("../../../installer/run-staged-update.ps1")).env("MDFAN_VERIFIED_SETUP", setup)
-        .env("MDFAN_SETUP_ARGS", SETUP_ARGS).env("MDFAN_UPDATE_RESULT", result).env("MDFAN_UPDATE_VERSION", version);
+        .env("MDFAN_SETUP_ARGS", setup_args(root)).env("MDFAN_UPDATE_RESULT", result).env("MDFAN_UPDATE_VERSION", version);
     Ok(cmd)
+}
+
+/// Setup's arguments: silent, as an update, logging to [`SETUP_LOG`] in the installation
+/// folder (overwritten by each update). The folder was verified as admin-only before this.
+fn setup_args(root: &Path) -> String {
+    format!("{SETUP_ARGS} /LOG=\"{}\"", root.join(SETUP_LOG).display())
 }
 
 fn protected_window_command() -> Result<Command, String> {
@@ -218,8 +233,47 @@ pub(crate) fn record_fingerprint(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The value of `name=` in a record of `name=value` lines.
+fn record_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('=')).map(str::trim)
+}
+
+/// The reopen record `--relaunch-unelevated` writes: the version that tried, `relaunch=ok` or
+/// `relaunch=failed` with the error on one line, and when.
+pub fn relaunch_record(version: &str, outcome: &Result<(), String>, at_ms: u64) -> String {
+    match outcome {
+        Ok(()) => format!("version={version}\r\nrelaunch=ok\r\nat={at_ms}\r\n"),
+        Err(error) => {
+            let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("version={version}\r\nrelaunch=failed\r\nerror={error}\r\nat={at_ms}\r\n")
+        }
+    }
+}
+
+/// A failed reopen after the last update, when this window is the version Setup installed: a
+/// fingerprint of the record and the message to show once. `None` for a reopen that worked and
+/// for a record without the field.
+pub fn failed_relaunch() -> Option<(String, String)> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_owned();
+    let text = fs::read_to_string(dir.join(RELAUNCH_FILE)).ok()?;
+    let message = failed_relaunch_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)?;
+    Some((record_fingerprint(&text), message))
+}
+
+fn failed_relaunch_message(text: &str, current: &Version) -> Option<String> {
+    let version = Version::parse(record_field(text, "version")?).ok()?;
+    if version != *current || record_field(text, "relaunch")? != "failed" {
+        return None;
+    }
+    let why = record_field(text, "error").filter(|error| !error.is_empty())
+        .map_or_else(String::new, |error| format!(" ({})", error.trim_end_matches('.')));
+    Some(format!(
+        "mdfan {version} was installed, but the window could not be reopened after the update{why}. Setup's log is {SETUP_LOG} in the installation folder."
+    ))
+}
+
 fn failed_update_message(text: &str, current: &Version) -> Option<String> {
-    let field = |name: &str| text.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('=')).map(str::trim);
+    let field = |name: &str| record_field(text, name);
     let version = Version::parse(field("version")?).ok()?;
     if version <= *current {
         return None; // Installed after all, or an older record.
@@ -381,6 +435,47 @@ windows-x86_64.size: 3\n";
         assert_eq!(args, wide("--install-update 1.2.3"));
         assert_eq!(setup_command(path, crate::pawnio::HELPER_ARG).2, wide("--install-pawnio"));
         assert_eq!(SETUP_ARGS, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE");
+        assert_eq!(
+            setup_args(Path::new(r"C:\Program Files\mdfan")),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE /LOG="C:\Program Files\mdfan\update-setup.log""#
+        );
+    }
+
+    #[test]
+    fn a_failed_reopen_is_reported_by_the_version_that_tried() {
+        let current = Version::parse("1.2.3").unwrap();
+        let failed = relaunch_record("1.2.3", &Err("the desktop window: Explorer returned nothing\r\n(tried 5 times)".into()), 7);
+        assert_eq!(
+            failed,
+            "version=1.2.3\r\nrelaunch=failed\r\nerror=the desktop window: Explorer returned nothing (tried 5 times)\r\nat=7\r\n"
+        );
+        assert_eq!(
+            failed_relaunch_message(&failed, &current).unwrap(),
+            "mdfan 1.2.3 was installed, but the window could not be reopened after the update (the desktop window: \
+             Explorer returned nothing (tried 5 times)). Setup's log is update-setup.log in the installation folder."
+        );
+        // Setup's own line when the helper could not run, without an error field.
+        assert!(failed_relaunch_message("version=1.2.3\r\nrelaunch=failed\r\n", &current).unwrap()
+            .ends_with("after the update. Setup's log is update-setup.log in the installation folder."));
+        let ok = relaunch_record("1.2.3", &Ok(()), 8);
+        assert_eq!(ok, "version=1.2.3\r\nrelaunch=ok\r\nat=8\r\n");
+        assert_eq!(failed_relaunch_message(&ok, &current), None);
+        // Another version's record, and records without the field (the waiter's), say nothing.
+        assert_eq!(failed_relaunch_message(&failed, &Version::parse("1.2.4").unwrap()), None);
+        assert_eq!(failed_relaunch_message("version=1.2.3\r\nexit=0\r\nat=5\r\n", &current), None);
+        assert_eq!(failed_relaunch_message("garbage", &current), None);
+        assert_ne!(record_fingerprint(&failed), record_fingerprint(&relaunch_record("1.2.3", &Err("x".into()), 9)));
+    }
+
+    #[test]
+    fn the_waiters_record_reads_the_same_with_or_without_a_relaunch_field() {
+        let current = Version::parse("1.2.2").unwrap();
+        let plain = "version=1.2.3\r\nexit=1\r\nat=5\r\n";
+        let with = "version=1.2.3\r\nexit=1\r\nrelaunch=failed\r\nerror=x\r\nat=5\r\n";
+        assert_eq!(failed_update_message(plain, &current), failed_update_message(with, &current));
+        assert!(failed_update_message(plain, &current).is_some());
+        assert_eq!(record_field(with, "relaunch"), Some("failed"));
+        assert_eq!(record_field(plain, "relaunch"), None);
     }
 
     #[test]
@@ -432,6 +527,7 @@ windows-x86_64.size: 3\n";
         let envs = envs_of(&waiter);
         let get = |name: &str| envs.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.clone()).unwrap();
         assert_eq!(get("TEMP"), stage.as_os_str());
+        assert!(get("MDFAN_SETUP_ARGS").to_string_lossy().ends_with(r#" /UPDATE /LOG="C:\Program Files\mdfan\update-setup.log""#));
         assert_eq!(get("TMP"), stage.as_os_str());
     }
 

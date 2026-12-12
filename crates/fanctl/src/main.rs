@@ -126,11 +126,8 @@ fn main() {
         return;
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--relaunch-unelevated")) {
-        if let Err(err) = relaunch::window() {
-            eprintln!("mdfan: could not reopen the window through Explorer. {err}");
-            std::process::exit(1);
-        }
-        return;
+        // Setup, at the end of an update: the outcome goes to Setup's log and update-relaunch.txt.
+        std::process::exit(relaunch::run());
     }
     let args = parse_args();
     // One window per kind: claim the mutex before anything else. When another window of this

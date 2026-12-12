@@ -33,9 +33,12 @@ pub const RESULT_FILE: &str = "update-result.txt";
 /// file, because the waiter of the version that started the update rewrites `RESULT_FILE`
 /// after Setup has exited.
 pub const RELAUNCH_FILE: &str = "update-relaunch.txt";
-/// Setup's log of the last standalone update, in the installation folder: the staging folder,
-/// where Setup would log by default, is removed after it.
+/// Setup's log of the last standalone update, in the installation folder: Setup logs into the
+/// staging folder, which is removed after it, and copies the log here at exit (best effort).
 pub const SETUP_LOG: &str = "update-setup.log";
+/// Where the updater asks Setup to log: inside the update's own new staging folder, so no other
+/// program can hold the file open and make Setup stop because it cannot create its log.
+const STAGED_SETUP_LOG: &str = "setup.log";
 
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -124,18 +127,18 @@ fn powershell() -> Result<Command, String> {
 /// `TEMP` in the staging folder under the protected installation, where Setup unpacks itself.
 fn waiter_command(setup: &Path, result: &Path, version: &str) -> Result<Command, String> {
     let staging = setup.parent().ok_or("Missing staging folder")?;
-    let root = staging.parent().ok_or("Missing installation folder")?;
     let mut cmd = powershell()?;
     child_env::for_installer(&mut cmd, staging).map_err(|e| e.to_string())?;
     cmd.arg(include_str!("../../../installer/run-staged-update.ps1")).env("MDFAN_VERIFIED_SETUP", setup)
-        .env("MDFAN_SETUP_ARGS", setup_args(root)).env("MDFAN_UPDATE_RESULT", result).env("MDFAN_UPDATE_VERSION", version);
+        .env("MDFAN_SETUP_ARGS", setup_args(staging)).env("MDFAN_UPDATE_RESULT", result).env("MDFAN_UPDATE_VERSION", version);
     Ok(cmd)
 }
 
-/// Setup's arguments: silent, as an update, logging to [`SETUP_LOG`] in the installation
-/// folder (overwritten by each update). The folder was verified as admin-only before this.
-fn setup_args(root: &Path) -> String {
-    format!("{SETUP_ARGS} /LOG=\"{}\"", root.join(SETUP_LOG).display())
+/// Setup's arguments: silent, as an update, logging to [`STAGED_SETUP_LOG`] in the staging
+/// folder. Setup's DeinitializeSetup copies that log to [`SETUP_LOG`] in the installation folder
+/// before it exits, and so before the waiter removes the staging folder.
+fn setup_args(staging: &Path) -> String {
+    format!("{SETUP_ARGS} /LOG=\"{}\"", staging.join(STAGED_SETUP_LOG).display())
 }
 
 fn protected_window_command() -> Result<Command, String> {
@@ -435,9 +438,10 @@ windows-x86_64.size: 3\n";
         assert_eq!(args, wide("--install-update 1.2.3"));
         assert_eq!(setup_command(path, crate::pawnio::HELPER_ARG).2, wide("--install-pawnio"));
         assert_eq!(SETUP_ARGS, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE");
+        // Setup logs inside its own new staging folder, which nothing else can hold open.
         assert_eq!(
-            setup_args(Path::new(r"C:\Program Files\mdfan")),
-            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE /LOG="C:\Program Files\mdfan\update-setup.log""#
+            setup_args(Path::new(r"C:\Program Files\mdfan\update-x")),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE /LOG="C:\Program Files\mdfan\update-x\setup.log""#
         );
     }
 
@@ -527,7 +531,7 @@ windows-x86_64.size: 3\n";
         let envs = envs_of(&waiter);
         let get = |name: &str| envs.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.clone()).unwrap();
         assert_eq!(get("TEMP"), stage.as_os_str());
-        assert!(get("MDFAN_SETUP_ARGS").to_string_lossy().ends_with(r#" /UPDATE /LOG="C:\Program Files\mdfan\update-setup.log""#));
+        assert!(get("MDFAN_SETUP_ARGS").to_string_lossy().ends_with(r#" /UPDATE /LOG="C:\Program Files\mdfan\update-x\setup.log""#));
         assert_eq!(get("TMP"), stage.as_os_str());
     }
 

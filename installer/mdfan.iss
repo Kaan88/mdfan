@@ -88,7 +88,8 @@ CloseApplications=yes
 SetupMutex=Global\mdfan-setup
 DisableStartupPrompt=yes
 ; Always keep a log. An update's is copied beside the programs at the end (DeinitializeSetup),
-; because its TEMP, the update's staging folder, is removed after Setup exits.
+; because it is in the update's staging folder (/LOG there, or TEMP for an older updater), which
+; is removed after Setup exits.
 SetupLogging=yes
 
 [Tasks]
@@ -683,10 +684,11 @@ begin
       + 'error=' + Why + #13#10, False);
 end;
 
-// Keeps Setup's log of an update beside the programs as update-setup.log: by default Setup logs
-// to its TEMP, the update's staging folder, which is removed after Setup exits. An updater that
-// passes /LOG there already needs no copy. Written only into the folder PrepareToInstall verified
-// as admin-only; a failure to copy changes nothing else.
+// Keeps Setup's log of an update beside the programs as update-setup.log. Setup logs into the
+// update's staging folder, which the waiter removes after Setup exits: the updater passes
+// /LOG="<staging>\setup.log", and an older updater passed no /LOG, so Setup logged to its TEMP,
+// the same folder. This runs before Setup exits, so the log is still there. Written only into
+// the folder PrepareToInstall verified as admin-only; a failure to copy changes nothing else.
 procedure DeinitializeSetup();
 var
   Source, Dest: String;

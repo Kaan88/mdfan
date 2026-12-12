@@ -1,4 +1,4 @@
-//! fanctl-poc — board diagnostics and recovery (see PLAN.md).
+//! fanctl-poc — board diagnostics and recovery (see docs/ADDING-A-BOARD.md and the README).
 //!
 //! Phase 1: live/one-shot read-only status table (CPU package temperature,
 //! GPU core temp via NVML, per-channel RPM / PWM % / control mode).

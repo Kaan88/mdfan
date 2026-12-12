@@ -50,4 +50,4 @@ The UI (`crates/fanctl`) is built on <https://github.com/Kaan88/markdown-shared-
 
 Nothing from Fan Control's code is used. Fan Control is closed source and its licence forbids decompiling and
 reverse-engineering. Its behaviour was observed from the outside only, and its public help texts
-(<https://github.com/Rem0o/FanControl.i18n>, MIT) were read. See `docs/FANCONTROL-FINDINGS.md`.
+(<https://github.com/Rem0o/FanControl.i18n>, MIT) were read. See [docs/FANCONTROL-FINDINGS.md](docs/FANCONTROL-FINDINGS.md).

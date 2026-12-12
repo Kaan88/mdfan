@@ -70,7 +70,7 @@ expected for a fan controller.
 Every controlled case header stayed in **manual**, at a fixed duty, with nothing adjusting it any more; an empty header
 was left manual at 0 %. These were the same duties as the first snapshot of that day, before that Fan Control session
 started: exit appears to restore what it found at startup, and what it found had itself been left manual by an earlier
-session. Until something writes the mode back, the fans no longer respond to temperature at all. mdfan’s engine attempts restoration during orderly exit, pause, handled panic and session end. A forced termination or failed restore can leave manual mode active. See the [recovery procedure](../README.md#upgrade-uninstall-and-recover).
+session. Until something writes the mode back, the fans no longer respond to temperature at all. mdfan’s engine attempts restoration during orderly exit, pause, handled panic and session end. A forced termination or failed restore can leave manual mode active. See the [recovery procedure](../README.md#give-the-fans-back-to-the-bios).
 
 ## Finding 4: resource use
 

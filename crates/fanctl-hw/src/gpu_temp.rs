@@ -1,7 +1,7 @@
 //! GPU core temperature through NVML (`nvml.dll`, user mode), device 0.
 //!
 //! If NVML is unavailable or any NVML call fails, temperatures read as `None`
-//! and the status table shows `n/a` instead of crashing (PLAN.md).
+//! and the status table shows `n/a` instead of crashing.
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;

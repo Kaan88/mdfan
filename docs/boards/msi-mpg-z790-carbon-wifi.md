@@ -4,13 +4,13 @@ The board mdfan was written for. Use this page as the template for a new board's
 
 | | |
 |---|---|
-| Board | MSI MPG Z790 CARBON WIFI (MS-7D89), BIOS 1.J0 |
+| Board | MSI MPG Z790 CARBON WIFI (MS-7D89); the read checks used BIOS 1.J0 |
 | Super I/O | Nuvoton **NCT6687D**, chip ID `0xD592` (revision `0x92`), config ports `0x4E`/`0x4F`, HWM base `0x0A20` |
 | Variant note | LHM reports `nct6687d`. Later MSI boards (B840/B850/B860/X870/Z890) use the `NCT6687DR` variant with the same ID; LHM tells them apart by board model |
-| CPU temperature | Intel i7-14700KF: package temperature from MSRs `0x1A2` (TjMax) and `0x1B1` (package thermal status), via the PawnIO `IntelMSR` module |
-| GPU temperature | NVIDIA RTX 4070 Ti SUPER, device 0 core temperature from the NVIDIA driver’s user-mode NVML library |
+| CPU temperature | Intel package temperature from MSRs `0x1A2` (TjMax) and `0x1B1` (package thermal status), via the PawnIO `IntelMSR` module. The read checks used a 14th-generation Intel Core CPU |
+| GPU temperature | NVIDIA device 0 core temperature from the NVIDIA driver’s user-mode NVML library |
 | Access | PawnIO `LpcIO` module; every access holds `Global\Access_ISABUS.HTP.Method` |
-| Status | Diagnostic reads verified against HWiNFO. Manual writes, restoration and the controlling engine are built and unit-tested, not run on hardware |
+| Status | Diagnostic reads verified against HWiNFO. Manual writes, restoration and the controlling engine are built and unit-tested, not run on hardware. See [Verification](#verification) |
 
 Firmware identity, read with `reg query` from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`:
 
@@ -67,3 +67,21 @@ idx  header       RPM  PWM %   mode
 ```
 
 The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to leave configuration mode before releasing the ISA lock. Failed PWM transactions attempt to complete the request handshake before the caller restores the header. These write and recovery paths require owner verification.
+
+## Verification
+
+| Check | State |
+|---|---|
+| Chip detection, temperatures, RPM, PWM and mode reads (`fanctl-poc --once`) | Compared with HWiNFO on this board |
+| Single-header write and restore (`fanctl-poc set`, `release`) | Built and unit-tested, not run on hardware |
+| Engine control, pause, resume, tray Exit, Identify, stall alerts | Built and unit-tested against a fake board, not run on hardware |
+| Startup hand-back of recorded headers and the **Header recovery needed** state | Built and unit-tested, not run on hardware |
+| Recovery handshake after a failed PWM command write | Built and unit-tested, not run on hardware |
+| 250 ms snapshot deadline with a busy EC | Built and unit-tested, not run on hardware |
+| Suspend hand-back (1.5 s, CPU and pump first) and wake | Built and unit-tested, not run on hardware |
+| Fan Control recheck under the bus lock before taking a header | Built and unit-tested, not run on hardware |
+| Setup and Uninstall (fresh, upgrade, cancelled and aborted uninstall, absent task), unelevated `stop`/`install`/`uninstall`, failed standalone update | Script and unit tests only; needs a disposable Windows install |
+| PawnIO DLL permission check | A unit test passes the policy on an installed PawnIO folder when one is present; not run inside an installed engine |
+| Task Scheduler restarting the engine after a nonzero exit | Not verified |
+
+Record each owner check here with its date and result when it is done. The review records list the same open items: [round-two to round-four outcomes](../review/REVIEW-R2-2026-12-12.md).

@@ -1,4 +1,4 @@
-//! Guarded write commands (`set`, `release`) — phase 2 (PLAN.md).
+//! Guarded write commands (`set`, `release`).
 //!
 //! Register sequences live in `nct6687d.rs`; this module holds the policy:
 //! safety limits, argument parsing, the Fan Control exclusion check, the ISA

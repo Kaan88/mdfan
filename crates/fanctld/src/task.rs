@@ -19,9 +19,10 @@ fn xml_escape(text: &str) -> String {
 /// The task: at this user's logon, elevated, no time limit, on battery too, normal priority,
 /// never a second instance. If a run fails, Task Scheduler starts it again after a minute, at
 /// most three times, so a crashed engine comes back and hands back the headers it recorded.
-/// Deliberate exits (tray Exit, `stop`, `uninstall`, the end of the session) return 0 when every
-/// header went back. Only failures return 1: a header left manual, a failed timer, a panic, or
-/// a start that could not get the writer lease or create its window. A second task instance is
+/// Deliberate exits (tray Exit, `stop`, `uninstall`, Setup, the end of the session) return 0
+/// even when a header could not be handed back, so a restart never races the recovery tool; the
+/// `PendingHeaders` record carries that failure. Only failures return 1: a failed timer, a
+/// panic, or a start that could not get the writer lease or create its window. A second task instance is
 /// never started while one runs (IgnoreNew).
 pub fn task_xml(user: &str, exe: &str) -> String {
     let user = xml_escape(user);

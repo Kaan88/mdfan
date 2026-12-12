@@ -86,15 +86,16 @@ Run these in a regular terminal.
 
 ```text
 cargo build --release
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo test --workspace --no-fail-fast
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Add registry-string lookup tests and test any new chip's RPM, PWM and mode decoding with fixture
 values. Extend the fake-board tests in `crates/fanctld/src/daemon.rs` to check that only described
 headers can be taken, that a pump role at the new index enforces its floor, and that unknown
 boards do no saves, writes or restores. Verify save-before-write, retries after a failed write,
-and release on pause, Fan Control takeover, and shutdown. Check the missing-sensor failsafe
+and release on pause, Fan Control takeover, suspend and shutdown, and the startup hand-back of
+headers recorded by an earlier process. Check the missing-sensor failsafe
 when adding a CPU temperature source. Keep the NCT6687D and existing config tests passing.
 
 If the window changes, regenerate its headless PNGs with
@@ -115,7 +116,7 @@ version and mapping name for an incompatible layout and test the size, field off
 3. Prepare a config with appropriate profiles and floors for the verified header roles. Start the
    engine only after single-header control and restoration work. Verify the reported board,
    controls and roles in the window. Check pause, resume, and normal exit, including that the
-   fans return to BIOS auto. Verify Identify on a BIOS-controlled system header, loss and return of a sensor, Fan Control handover, and sleep/resume. Record mode readback after hand-back and any recovery needed. Keep the pump at 50% or higher. Separate the actual engine/installer results from fake-board test results in the board page.
+   fans return to BIOS auto. Verify Identify on a BIOS-controlled system header, loss and return of a sensor, Fan Control handover, and sleep/resume. End the engine from Task Manager while it controls a fan, start it again and check that the log reports the header "left manual by an earlier process; verified automatic control" before control resumes. Record mode readback after hand-back and any recovery needed. Keep the pump at 50% or higher. Separate the actual engine/installer results from fake-board test results in the board page.
 
 ## Pull request checklist
 

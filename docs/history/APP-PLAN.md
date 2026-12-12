@@ -1,8 +1,8 @@
 # Historical application plan
 
-> Archived design and measurements from the original prototype. The current engine is `mdfan-engine.exe` and the window is `mdfan.exe`. The board owner's first control and hand-back checks remain open. Use the [README](README.md), [engine and window guide](docs/USING-MDFAN.md) and [configuration reference](docs/CONFIG.md) for current behavior. [NOTICE.md](NOTICE.md) identifies the upstream sources.
+> **Historical.** The original application plan, kept for its design rationale; names, paths, defaults and phases below are out of date. For current behaviour see the [README](../../README.md), [Using mdfan](../USING-MDFAN.md) and the [config reference](../CONFIG.md); for upstream sources see [NOTICE.md](../../NOTICE.md).
 
-A minimal replacement for Fan Control on this one machine (MSI MPG Z790 CARBON WIFI, NCT6687D, i7-14700KF, RTX 4070 Ti SUPER). It does only what the current Fan Control profile (`balanced.json`) uses.
+A minimal replacement for Fan Control on the supported board (MSI MPG Z790 CARBON WIFI, NCT6687D). It does only what the Fan Control profile it replaced used.
 
 **The target is the lowest CPU and RAM use within reason.** Measured baseline, Fan Control V288 freshly started with the Controller group off: 4.2% of one core and 124 MB private memory. The PoC that reads everything every second: 0.18% of one core and 28 MB.
 
@@ -10,7 +10,7 @@ A minimal replacement for Fan Control on this one machine (MSI MPG Z790 CARBON W
 
 | | `fanctld.exe` (engine) | `fanctl.exe` (UI) |
 |---|---|---|
-| Runs | always, elevated (scheduled task at logon, highest privileges, like Fan Control today) | only while its window is open; not elevated |
+| Runs | always, elevated (scheduled task at logon, highest privileges) | only while its window is open; not elevated |
 | Does | reads sensors, runs sensors, profiles and functions, sets fans, restores the BIOS on exit | shows live values and edits the config |
 | Uses | `fanctl-hw`, `fanctl-core`, windows-sys. **No toolkit, no winit, no fonts.** | the toolkit (`Kaan88/markdown-shared-rs`, `host` feature), `fanctl-core` |
 | Talks | writes a status block to shared memory every tick; re-reads the config file when its modification time changes (checked each tick, no watcher thread) | maps the status block read-only; writes the config file atomically (write temp, rename) |
@@ -40,7 +40,7 @@ fanctl-poc/                 (folder name kept)
 
 ## What is ported from CoolerControl
 
-Source: `reference/coolercontrol-src/coolercontrold/daemon/src` (commit 0d73fb9, **GPL-3.0**, so this app is GPL-3.0; personal use). Port the algorithms and keep the semantics and their tests. Don't port the device model, repositories, async runtime, Rc/RefCell plumbing or the API.
+Source: `reference/coolercontrol-src/coolercontrold/daemon/src` (commit 0d73fb9, **GPL-3.0**, so this app is GPL-3.0). Port the algorithms and keep the semantics and their tests. Don't port the device model, repositories, async runtime, Rc/RefCell plumbing or the API.
 
 | Need (Fan Control) | CoolerControl source |
 |---|---|

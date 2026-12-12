@@ -14,9 +14,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::core::HRESULT;
 
-/// Signed PawnIO module for Super I/O / port I/O (PLAN.md).
+/// Signed PawnIO module for Super I/O / port I/O (see NOTICE.md).
 pub const LPC_IO_BIN: &[u8] = include_bytes!("..\\modules\\LpcIO.bin");
-/// Signed PawnIO module for MSR reads (PLAN.md).
+/// Signed PawnIO module for MSR reads (see NOTICE.md).
 pub const INTEL_MSR_BIN: &[u8] = include_bytes!("..\\modules\\IntelMSR.bin");
 
 /// Registry key where the PawnIO installer records `InstallLocation`

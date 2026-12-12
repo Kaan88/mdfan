@@ -1,6 +1,6 @@
 # Historical mdfan mockups
 
-These static drawings document the design work that preceded the rebuilt window. For the implemented pages, configuration guide and current demo images, see [Using mdfan](../docs/USING-MDFAN.md) and the [window screenshots](../crates/fanctl/screenshots).
+These static drawings document the design work that preceded the rebuilt window. `mockups/src/ui.rs` remains the drawing reference that the window's shared pieces (`crates/fanctl/src/app/ui.rs`) are ported from; the screens and notes below are historical and differ from the current window in places. For the implemented pages, configuration guide and current demo images, see [Using mdfan](../docs/USING-MDFAN.md) and the [window screenshots](../crates/fanctl/screenshots).
 
 ```sh
 cd mockups

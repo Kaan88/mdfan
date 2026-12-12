@@ -17,6 +17,7 @@ mod config_worker;
 mod user_io;
 mod daemon;
 mod log;
+mod opening;
 mod procs;
 #[cfg(test)]
 mod perf;

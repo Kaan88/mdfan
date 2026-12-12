@@ -2333,4 +2333,73 @@ mod tests {
         assert!(run.ops().contains(&Op::Release(6)));
         assert_eq!(run.tick().state(), EngineState::Running);
     }
+
+    #[test]
+    fn a_board_that_opens_after_failed_attempts_hands_back_recorded_headers_first() {
+        use crate::opening::{HardwareWait, OpenError, WAITING};
+        let identity = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let t0 = Instant::now();
+        // The PawnIO service is not up for the first three attempts; SYS_FAN5 was left manual.
+        let mut failures = 3;
+        let mut open = || {
+            if failures > 0 {
+                failures -= 1;
+                return Err(OpenError::retry("PawnIO could not be loaded: PawnIO call pawnio_open failed: HRESULT 0x80070002"));
+            }
+            Ok(Fake { recorded: 1 << 6, manual: 1 << 6, ..warm() })
+        };
+        let first = open().err().unwrap();
+        let mut wait = HardwareWait::new(identity.clone(), first, Some(1 << 6), t0, quiet);
+        let mut opened = None;
+        for second in 1..=30u64 {
+            let block = wait.block(second * 1000);
+            assert_eq!(block.state(), EngineState::Failed);
+            let message = block.message();
+            assert!(message.starts_with(WAITING), "{message}");
+            assert!(message.contains("pawnio_open"), "{message}");
+            assert!(message.contains("SYS_FAN5") && message.contains("fanctl-poc release all"), "{message}");
+            let fresh = StatusBlock { pid: 7, tick: 1, unix_ms: 10, ..block };
+            assert_eq!(crate::task::startup_result(&fresh, None, 0), None, "install keeps waiting");
+            assert_eq!(wait.tray_text(), "mdfan · waiting for the hardware");
+            let now = t0 + Duration::from_secs(second);
+            if let Some(board) = wait.attempt(now, &mut open, || Some(1 << 6)) {
+                opened = Some((second, board));
+                break;
+            }
+        }
+        let (second, board) = opened.expect("opened");
+        assert_eq!(second, 6, "attempts at 0, 2, 4 failed; 6 succeeded");
+        assert!(wait.block(0).message().contains("attempt 3"));
+        // As after any start: the recorded header first, then control.
+        let mut run = Run { daemon: Daemon::new(board, &identity, Config::example(), 0, None, t0, quiet), t0, secs: second };
+        run.tick();
+        let ops = run.ops();
+        assert_eq!(ops.first(), Some(&Op::Release(6)), "{ops:?}");
+        assert_eq!(run.board().recorded & (1 << 6), 0);
+        run.ticks(2);
+        assert_eq!(run.tick().state(), EngineState::Running);
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+    }
+
+    #[test]
+    fn a_stop_while_waiting_for_the_hardware_ends_the_attempts() {
+        use crate::opening::{HardwareWait, OpenError};
+        let identity = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let t0 = Instant::now();
+        let mut wait = HardwareWait::new(identity, OpenError::retry("the ISA bus is busy: timed out waiting for the ISA bus mutex"), Some(1 << 6), t0, quiet);
+        assert!(wait.due(t0 + Duration::from_secs(2)));
+        let block = wait.stop("maintenance requested a stop", 5);
+        assert_eq!(block.state(), EngineState::Stopped);
+        assert!(block.message().starts_with("maintenance requested a stop; mdfan was not controlling any fan"), "{}", block.message());
+        assert!(block.message().contains("SYS_FAN5") && block.message().contains("fanctl-poc release all"), "{}", block.message());
+        assert!(!wait.retrying());
+        let later = t0 + Duration::from_secs(3600);
+        assert!(!wait.due(later));
+        assert!(wait.attempt(later, || -> Result<Fake, OpenError> { panic!("no attempt after a stop") }, || None).is_none());
+        // An unreadable record is said so, not taken for a clear one.
+        let identity = BoardIdentity::from_strings(TEST_BOARD.manufacturer, TEST_BOARD.product);
+        let mut wait = HardwareWait::new(identity, OpenError::retry("busy"), None, t0, quiet);
+        assert!(wait.block(1).message().contains("hand-back record could not be read"));
+        assert!(wait.stop("exit from the tray", 2).message().contains("could not be read"));
+    }
 }

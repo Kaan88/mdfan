@@ -27,7 +27,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::board::RealBoard;
 use crate::config_worker::ConfigWorker;
-use crate::daemon::{Daemon, Mode, Request, StopOutcome};
+use crate::daemon::{ConfigLoad, Daemon, Mode, Request, StopOutcome};
+use crate::opening::{HardwareWait, OpenError};
 use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
 use crate::{log, win};
@@ -43,8 +44,11 @@ thread_local! {
     static CONFIG_FILE: RefCell<Option<ConfigWorker>> = const { RefCell::new(None) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
-    /// The hardware could not be opened: this block is published every tick instead.
-    static FAILED: RefCell<Option<StatusBlock>> = const { RefCell::new(None) };
+    /// The hardware could not be opened yet: its block is published every tick instead, and
+    /// the open is retried while the failure may pass.
+    static WAITING: RefCell<Option<HardwareWait>> = const { RefCell::new(None) };
+    /// Configurations loaded while waiting for the hardware, for the daemon once it exists.
+    static PENDING_CONFIG: RefCell<Vec<ConfigLoad>> = const { RefCell::new(Vec::new()) };
     static TIP: RefCell<String> = const { RefCell::new(String::new()) };
     static TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static SCHEDULE: RefCell<TickSchedule> = const { RefCell::new(TickSchedule { last: None, due: None }) };
@@ -175,12 +179,16 @@ fn shutdown(reason: &str) {
             publish(&block);
         }
         Some(None) => {
-            // No daemon (the hardware failed at start): nothing was taken.
-            let mut block = StatusBlock { pid: std::process::id(), unix_ms: unix_ms(), ..StatusBlock::default() };
-            block.state = EngineState::Stopped as u32;
-            block.set_message(&format!("{reason}; mdfan was not controlling any fan"));
+            // No daemon (the hardware has not opened): nothing was taken, and no attempt follows.
+            let waiting = WAITING.with_borrow_mut(|wait| wait.as_mut().map(|wait| wait.stop(reason, unix_ms())));
+            let block = waiting.unwrap_or_else(|| {
+                let mut block = StatusBlock { pid: std::process::id(), unix_ms: unix_ms(), ..StatusBlock::default() };
+                block.state = EngineState::Stopped as u32;
+                block.set_message(&format!("{reason}; mdfan was not controlling any fan"));
+                log::write(&format!("stopped ({reason})"));
+                block
+            });
             publish(&block);
-            log::write(&format!("stopped ({reason})"));
         }
         None => {}
     }
@@ -355,8 +363,11 @@ fn on_config_tick(hwnd: HWND) {
         DAEMON.with_borrow_mut(|daemon| {
             if let Some(daemon) = daemon.as_mut() {
                 daemon.apply_config(load);
-            } else if let Err(error) = load {
-                log::write(&format!("configuration refused: {error}"));
+            } else {
+                if let Err(error) = &load {
+                    log::write(&format!("configuration refused: {error}"));
+                }
+                PENDING_CONFIG.with_borrow_mut(|loads| stash(loads, load));
             }
         });
         let interval = DAEMON.with_borrow(|d| d.as_ref().map(Daemon::poll_interval));
@@ -415,6 +426,7 @@ fn on_tick(hwnd: HWND) {
         return; // never nested
     }
     let now = Instant::now();
+    open_when_due(now);
     let mut published = None;
     let mut text = None;
     let mut alerts = None;
@@ -441,14 +453,13 @@ fn on_tick(hwnd: HWND) {
         });
     }
     if published.is_none() {
-        // No daemon: the hardware failed at start. Keep publishing why, so the window does not
+        // No daemon: the hardware has not opened. Keep publishing why, so the window does not
         // take this for a dead engine.
         REQUESTS.take();
-        published = FAILED.with_borrow_mut(|failed| {
-            failed.as_mut().map(|block| {
-                block.tick += 1;
-                block.unix_ms = unix_ms();
-                *block
+        published = WAITING.with_borrow_mut(|wait| {
+            wait.as_mut().map(|wait| {
+                text = Some(wait.tray_text());
+                wait.block(unix_ms())
             })
         });
     }
@@ -590,45 +601,74 @@ fn arm_tick_timer(hwnd: HWND, ms: u32) -> bool {
 }
 
 
+/// Keeps loads that arrive before the daemon exists: a good one supersedes everything before
+/// it, and only the latest refusal after it is kept, so the daemon gets the last good
+/// configuration and the current error.
+fn stash(loads: &mut Vec<ConfigLoad>, load: ConfigLoad) {
+    if load.is_ok() {
+        loads.clear();
+    } else {
+        loads.retain(Result::is_ok);
+    }
+    loads.push(load);
+}
+
+fn recorded_headers() -> Option<u32> {
+    fanctl_core::ownership::pending().ok()
+}
+
+fn open_board(identity: &BoardIdentity) -> Result<RealBoard, OpenError> {
+    RealBoard::open(identity.supported().map_err(OpenError::permanent)?)
+}
+
+/// The hardware is open: the daemon, which reconciles the hand-back record on its first tick
+/// before anything else, then controls as after any start.
+fn install_daemon(board: RealBoard, identity: &BoardIdentity) {
+    match HistorySection::create() {
+        Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
+        Err(error) => log::write(&error),
+    }
+    let mut config = fanctl_core::config::Config::generic();
+    config.channels.clear();
+    let error = Some("Waiting for the selected configuration.".into());
+    let mut daemon = Daemon::new(board, identity, config, 0, error, Instant::now(), log::write);
+    for load in PENDING_CONFIG.take() {
+        daemon.apply_config(load);
+    }
+    DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
+}
+
+/// While the hardware has not opened: one attempt when it is due. An opened board replaces
+/// the wait with the daemon.
+fn open_when_due(now: Instant) {
+    let opened = WAITING.with_borrow_mut(|wait| {
+        let wait = wait.as_mut().filter(|wait| wait.due(now))?;
+        let identity = wait.identity().clone();
+        wait.attempt(now, || open_board(&identity), recorded_headers).map(|board| (board, identity))
+    });
+    if let Some((board, identity)) = opened {
+        WAITING.with_borrow_mut(Option::take);
+        install_daemon(board, &identity);
+    }
+}
+
 /// Arm both recurring timers before allowing the first control transaction.
 fn start(hwnd: HWND) {
     let identity = BoardIdentity::read();
     let config_file = ConfigWorker::start(identity.description);
-    let mut config = fanctl_core::config::Config::generic();
-    config.channels.clear();
-    let error = Some("Waiting for the selected configuration.".into());
     CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
     if let Err(error) = win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS) {
         timer_failed(error);
         return;
     }
-    if !arm_tick_timer(hwnd, config.poll_interval_ms) {
+    if !arm_tick_timer(hwnd, fanctl_core::config::Config::generic().poll_interval_ms) {
         return;
     }
-    match identity.supported().and_then(RealBoard::open) {
+    match open_board(&identity) {
+        Ok(board) => install_daemon(board, &identity),
         Err(error) => {
-            log::write(&format!("hardware: {error}"));
-            let short: String = error.split(". ").next().unwrap_or(&error).chars().take(100).collect();
-            let tip = format!("mdfan · {short}");
-            TIP.with_borrow_mut(|slot| slot.clone_from(&tip));
-            TRAY.with_borrow_mut(|tray| {
-                if let Some(tray) = tray {
-                    tray.set_tip(&tip);
-                }
-            });
-            let mut block = StatusBlock { pid: std::process::id(), ..StatusBlock::default() };
-            block.set_board(&identity.name, 0);
-            block.state = EngineState::Failed as u32;
-            block.set_message(&error);
-            FAILED.with_borrow_mut(|slot| *slot = Some(block));
-        }
-        Ok(board) => {
-            match HistorySection::create() {
-                Ok(section) => HISTORY.with_borrow_mut(|slot| *slot = Some(section)),
-                Err(error) => log::write(&error),
-            }
-            let daemon = Daemon::new(board, &identity, config, 0, error, Instant::now(), log::write);
-            DAEMON.with_borrow_mut(|slot| *slot = Some(daemon));
+            let wait = HardwareWait::new(identity, error, recorded_headers(), Instant::now(), log::write);
+            WAITING.with_borrow_mut(|slot| *slot = Some(wait));
         }
     }
     on_tick(hwnd);
@@ -724,6 +764,26 @@ mod tests {
         assert_eq!(exit_code(Some(Stop::Failed), false, StopOutcome::PanicRecovered), 1);
         assert_eq!(exit_code(Some(Stop::Deliberate), true, StopOutcome::PanicRecovered), 1);
         assert_eq!(exit_code(None, false, StopOutcome::PanicUnconfirmed), 1);
+    }
+
+    #[test]
+    fn configurations_loaded_while_waiting_keep_the_last_good_one_and_the_latest_error() {
+        let good = |n: u32| -> ConfigLoad {
+            let mut config = fanctl_core::config::Config::example();
+            config.poll_interval_ms = n;
+            Ok((config, u64::from(n), Name::default()))
+        };
+        let mut loads = Vec::new();
+        stash(&mut loads, Err("first".into()));
+        stash(&mut loads, good(1000));
+        stash(&mut loads, Err("second".into()));
+        stash(&mut loads, Err("third".into()));
+        assert_eq!(loads.len(), 2);
+        assert!(matches!(&loads[0], Ok((config, 1000, _)) if config.poll_interval_ms == 1000));
+        assert!(matches!(&loads[1], Err(error) if error == "third"));
+        stash(&mut loads, good(2000));
+        assert_eq!(loads.len(), 1);
+        assert!(matches!(&loads[0], Ok((_, 2000, _))));
     }
 
     #[test]

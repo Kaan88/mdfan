@@ -1,16 +1,19 @@
 //! The real board backed by a detected chip and CPU/GPU temperature sources.
 //! The PawnIO DLL lives for the process. Each driver owns its module handle.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use fanctl_core::board::BoardDescription;
-use fanctl_hw::chip::{Chip, SavedChannel, Snapshot, detect_for_board};
+use fanctl_hw::chip::{self, Chip, SavedChannel, Snapshot};
 use fanctl_hw::cpu_temp::{self, CpuTemperature};
 use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
 use fanctl_hw::pawnio::{PawnDll, PawnError};
+use fanctl_hw::superio::DetectError;
 
 use crate::daemon::{Board, ReconcileError, Reconciled, WriteFailure};
+use crate::opening::{OpenError, retry_due};
 use crate::procs;
 
 /// LHM holds the ISA bus mutex 100 ms around detection.
@@ -24,36 +27,71 @@ const RESTORE_MUTEX_MS: u32 = 1000;
 
 const FAN_CONTROL_EXE: &str = "FanControl.exe";
 
+/// The PawnIO DLL, loaded once for the process: a retried open reuses it.
+static PAWN_DLL: OnceLock<PawnDll> = OnceLock::new();
+
 pub struct RealBoard {
     isa: IsaBusMutex,
     chip: Box<dyn Chip + 'static>,
-    cpu: Option<Box<dyn CpuTemperature + 'static>>,
+    cpu: Cpu,
     gpu: Gpu,
     processes: procs::ProcessList,
 }
 
+/// Whether a later attempt may load PawnIO where this one failed. PawnIO missing, a DLL that
+/// non-administrators can change (refused on purpose), a loader policy that cannot be set and a
+/// DLL without the expected exports need someone to act. A protection check that could not run,
+/// a DLL that would not load and a failed driver call (the PawnIO service is not up yet) may pass;
+/// every retry runs the protection check again.
+pub fn pawn_retryable(error: &PawnError) -> bool {
+    match error {
+        PawnError::NotInstalled | PawnError::LoaderPolicy(_) | PawnError::Unprotected(..) | PawnError::Symbol(..) => false,
+        PawnError::ProtectionUnchecked(..) | PawnError::DllLoad(_) | PawnError::Call { .. } | PawnError::ShortReturn { .. } => true,
+    }
+}
+
+/// Whether chip detection may succeed later. A driver call that failed, no chip answering, or
+/// two address reads that disagreed can be a driver still starting or another program on the
+/// bus; an unknown chip or more than one chip is this machine's hardware.
+pub fn detect_retryable(error: &DetectError) -> bool {
+    match error {
+        DetectError::Io(error) => pawn_retryable(error),
+        DetectError::NoChip | DetectError::AddressVerification { .. } | DetectError::InvalidBase { .. } => true,
+        DetectError::UnknownChips(_) | DetectError::MultipleChips(_) => false,
+    }
+}
+
+fn pawn_dll() -> Result<&'static PawnDll, OpenError> {
+    if let Some(dll) = PAWN_DLL.get() {
+        return Ok(dll);
+    }
+    let dll = PawnDll::load().map_err(|error| match error {
+        PawnError::NotInstalled => {
+            OpenError::permanent("PawnIO is not installed. Install it from https://pawnio.eu and start mdfan again.")
+        }
+        other => OpenError { retry: pawn_retryable(&other), message: format!("PawnIO could not be loaded: {other}") },
+    })?;
+    Ok(PAWN_DLL.get_or_init(|| dll))
+}
+
 impl RealBoard {
-    /// Loads PawnIO, opens the bus mutex and finds the chip. Needs an elevated process.
-    pub fn open(description: &BoardDescription) -> Result<Self, String> {
-        let dll: &'static PawnDll = Box::leak(Box::new(PawnDll::load().map_err(|error| match error {
-            PawnError::NotInstalled => {
-                "PawnIO is not installed. Install it from https://pawnio.eu and start mdfan again.".to_string()
-            }
-            other => format!("PawnIO could not be loaded: {other}"),
-        })?));
-        let isa = IsaBusMutex::open().map_err(|error| format!("the ISA bus mutex could not be opened: {error}"))?;
+    /// Loads PawnIO, opens the bus mutex and finds the chip. Needs an elevated process. The
+    /// error says whether trying again later may help.
+    pub fn open(description: &BoardDescription) -> Result<Self, OpenError> {
+        let dll = pawn_dll()?;
+        let isa = IsaBusMutex::open().map_err(|error| OpenError::retry(format!("the ISA bus mutex could not be opened: {error}")))?;
         let chip = {
-            let _guard = isa.lock(DETECT_MUTEX_MS).map_err(|error| format!("the ISA bus is busy: {error}"))?;
-            detect_for_board(dll, description)?
+            let _guard = isa.lock(DETECT_MUTEX_MS).map_err(|error| OpenError::retry(format!("the ISA bus is busy: {error}")))?;
+            let chip = chip::detect(dll).map_err(|error| if detect_retryable(&error) {
+                OpenError::retry(error.to_string())
+            } else {
+                OpenError::permanent(description.unsupported(&error.to_string()))
+            })?;
+            description.check_chip(chip.name(), chip.channel_count()).map_err(OpenError::permanent)?;
+            chip
         };
         crate::log::write(&chip.details());
-        let cpu = match cpu_temp::detect(dll) {
-            Ok(cpu) => Some(cpu),
-            Err(error) => {
-                crate::log::write(&error);
-                None
-            }
-        };
+        let cpu = Cpu::detect(dll, Instant::now());
         Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new(), processes: procs::ProcessList::default() })
     }
 }
@@ -62,7 +100,7 @@ impl Board for RealBoard {
     type Saved = SavedChannel;
 
     fn cpu_temp(&mut self) -> Option<f32> {
-        self.cpu.as_ref()?.package_temperature().ok().filter(|value| value.is_finite())
+        self.cpu.read(Instant::now())
     }
 
     fn gpu_temp(&mut self, now: Instant) -> Option<f32> {
@@ -132,6 +170,49 @@ impl Board for RealBoard {
     }
 }
 
+/// The CPU package temperature source. A detection that failed on a supported CPU (the MSR
+/// module could not be loaded yet) is retried on the hardware-open schedule; until then the
+/// engine runs without the CPU reading, so every fan that depends on it gets the missing-sensor
+/// failsafe (full duty) and the others are controlled. A CPU vendor without a source is not retried.
+struct Cpu {
+    dll: &'static PawnDll,
+    reader: Option<Box<dyn CpuTemperature + 'static>>,
+    /// Since when detection has failed, and its last try.
+    failing: Option<(Instant, Instant)>,
+}
+
+impl Cpu {
+    fn detect(dll: &'static PawnDll, now: Instant) -> Self {
+        let mut cpu = Cpu { dll, reader: None, failing: None };
+        match cpu_temp::detect(dll) {
+            Ok(reader) => cpu.reader = Some(reader),
+            Err(error) if cpu_temp::vendor_supported() => {
+                crate::log::write(&format!("{error}; retrying"));
+                cpu.failing = Some((now, now));
+            }
+            Err(error) => crate::log::write(&error),
+        }
+        cpu
+    }
+
+    fn read(&mut self, now: Instant) -> Option<f32> {
+        if self.reader.is_none()
+            && let Some((since, last)) = self.failing
+            && retry_due(since, last, now)
+        {
+            match cpu_temp::detect(self.dll) {
+                Ok(reader) => {
+                    crate::log::write("CPU temperature source detected");
+                    self.reader = Some(reader);
+                    self.failing = None;
+                }
+                Err(_) => self.failing = Some((since, now)),
+            }
+        }
+        self.reader.as_ref()?.package_temperature().ok().filter(|value| value.is_finite())
+    }
+}
+
 /// NVML, retried while it fails: a GPU that stays missing reads as 100 °C and would hold every
 /// fan reading it high, so the engine keeps trying to get it back. Every 2 s for the first
 /// minute of a failure (at logon the driver may come up any moment), then every 10 s.
@@ -183,6 +264,27 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failures_that_may_pass_are_retried() {
+        use std::path::PathBuf;
+        // PawnIO missing or a DLL others can change: someone has to act.
+        assert!(!pawn_retryable(&PawnError::NotInstalled));
+        assert!(!pawn_retryable(&PawnError::Unprotected(PathBuf::from("x"), "write access".into())));
+        assert!(!pawn_retryable(&PawnError::LoaderPolicy(std::io::Error::other("denied"))));
+        // The service not started yet, or a check that could not run: try again.
+        assert!(pawn_retryable(&PawnError::Call { function: "pawnio_open", hr: 0x8007_0002_u32 as i32 }));
+        assert!(pawn_retryable(&PawnError::ShortReturn { function: "pawnio_execute" }));
+        assert!(pawn_retryable(&PawnError::ProtectionUnchecked(PathBuf::from("x"), "busy".into())));
+        // Chip detection: a driver error follows PawnIO's rule, this machine's chips are final.
+        assert!(detect_retryable(&DetectError::Io(PawnError::Call { function: "pawnio_load", hr: -1 })));
+        assert!(!detect_retryable(&DetectError::Io(PawnError::NotInstalled)));
+        assert!(detect_retryable(&DetectError::NoChip));
+        assert!(detect_retryable(&DetectError::AddressVerification { register_port: 0x4E }));
+        assert!(detect_retryable(&DetectError::InvalidBase { address: 0, register_port: 0x4E }));
+        assert!(!detect_retryable(&DetectError::UnknownChips(vec![(0xD592, 0x4E)])));
+        assert!(!detect_retryable(&DetectError::MultipleChips("NCT6687D")));
+    }
 
     #[test]
     fn nvml_is_retried_often_at_first_then_every_ten_seconds() {

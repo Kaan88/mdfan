@@ -147,7 +147,14 @@ pub fn install() -> Result<String, String> {
             result?;
             break;
         }
-        if std::time::Instant::now() >= deadline { return Err("Task started but the engine did not confirm startup.".into()); }
+        if std::time::Instant::now() >= deadline {
+            // An engine still waiting for its hardware keeps retrying; say why it is not running yet.
+            let waiting = crate::shm::Section::latest()
+                .filter(|block| Some(block.pid) != old_pid && block.unix_ms >= since && block.message().starts_with(crate::opening::WAITING))
+                .map(|block| format!(" {}", block.message()))
+                .unwrap_or_default();
+            return Err(format!("Task started but the engine did not confirm startup.{waiting}"));
+        }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     Ok(format!(
@@ -165,8 +172,10 @@ pub(crate) fn startup_result(block: &fanctl_core::status::StatusBlock, previous:
         EngineState::Starting => None,
         // Transient until the deadline: no configuration yet, or the desktop shell (and with it
         // the limited user token) has not started; the worker retries every second.
+        // The hardware may still be coming up (the PawnIO service at logon); the engine retries.
         EngineState::Failed if block.message().contains("Waiting for the selected configuration.")
-            || block.message().contains("desktop shell is unavailable") => None,
+            || block.message().contains("desktop shell is unavailable")
+            || block.message().starts_with(crate::opening::WAITING) => None,
         _ => Some(Err(format!("Engine refused startup: {}", block.message()))),
     }
 }
@@ -213,6 +222,8 @@ mod tests {
         assert!(startup_result(&b, None, 50).is_none(), "the shell may still be starting");
         b.set_message("Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator.");
         assert!(startup_result(&b, None, 50).unwrap().is_err(), "an unconfirmed header is a refusal");
+        b.set_message("Waiting for the hardware (attempt 2, next in 2 s), no fan controlled: PawnIO could not be loaded.");
+        assert!(startup_result(&b, None, 50).is_none(), "the engine retries the hardware");
         b.set_message("Unsupported board");
         assert!(startup_result(&b, None, 50).unwrap().unwrap_err().contains("Unsupported board"));
     }

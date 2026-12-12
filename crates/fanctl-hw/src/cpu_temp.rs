@@ -20,6 +20,12 @@ pub fn detect(dll: &PawnDll) -> Result<Box<dyn CpuTemperature + '_>, String> {
     }
 }
 
+/// Whether this CPU's vendor has a temperature source at all. When it does not, [`detect`] can
+/// never succeed and is not worth retrying.
+pub fn vendor_supported() -> bool {
+    vendor() == "GenuineIntel"
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn vendor() -> String {
     #[cfg(target_arch = "x86")]

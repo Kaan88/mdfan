@@ -19,7 +19,7 @@ The repository owner publishes a Windows x64 installer, a standalone updater man
 
 ## Tag and assets
 
-Publishing the matching tag triggers the [release workflow](../.github/workflows/release.yml). It checks the tag against the workspace version, installs Inno Setup, builds the setup (downloading and verifying the pinned PawnIO installer through the same script), generates both manifests and creates a draft release. It uploads the three assets before publishing. A version containing a hyphen is marked as a prerelease. A rerun resumes the draft for the same tag. It verifies SHA-256 and size for each asset, replaces incomplete draft assets, and checks all three again before publishing. Published assets are immutable on a rerun.
+Publishing the matching tag triggers the [release workflow](../.github/workflows/release.yml). It checks the tag against the workspace version, installs Inno Setup, builds the setup (downloading and verifying the pinned PawnIO installer through the same script), generates both manifests and creates a draft release. It uploads the three assets before publishing. A version containing a hyphen is marked as a prerelease. A rerun resumes the draft for the same tag and corrects the draft's prerelease flag if it does not match the version; a published release with the wrong flag stops the run. It verifies SHA-256 and size for each asset, replaces incomplete draft assets, and checks all three again before publishing. Published assets are immutable on a rerun. `tools/test-release-retry.ps1` exercises these paths against an in-memory release without network access.
 
 | Asset | What to verify |
 |---|---|

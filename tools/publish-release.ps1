@@ -10,9 +10,15 @@ for ($page = 1; ; $page++) {
 }
 if ($tagMatches.Count -gt 1) { throw "Multiple releases have tag $Tag." }
 $release = $tagMatches | Select-Object -First 1
+$prerelease = $Version.Contains('-')
 if (!$release) {
-    $body = @{ tag_name=$Tag; name=$Tag; body="mdfan $Version for Windows."; draft=$true; prerelease=$Version.Contains('-') } | ConvertTo-Json
+    $body = @{ tag_name=$Tag; name=$Tag; body="mdfan $Version for Windows."; draft=$true; prerelease=$prerelease } | ConvertTo-Json
     $release = Invoke-RestMethod -Method Post -Uri $Releases -Headers $Headers -ContentType 'application/json' -Body $body
+} elseif ([bool]$release.prerelease -ne $prerelease) {
+    if (!$release.draft) { throw "Published release $Tag differs at prerelease flag." }
+    Write-Host "Setting prerelease=$prerelease on draft $Tag."
+    $body = @{ prerelease=$prerelease } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json' -Body $body | Out-Null
 }
 $upload = $release.upload_url -replace '\{.*$', ''
 $assets = @("mdfan-setup-$Version.exe", 'mdfan-update.txt', 'hub.txt')
@@ -38,6 +44,7 @@ foreach ($name in $assets) {
     if (!(Test-Asset $remote $expected[$name].Digest $expected[$name].Size)) { throw "Asset verification failed for $name." }
 }
 if ($verified.tag_name -cne $Tag) { throw 'Release tag changed before publication.' }
+if ([bool]$verified.prerelease -ne $prerelease) { throw 'Release prerelease flag changed before publication.' }
 if ($verified.draft) {
     Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json' -Body '{"draft":false}' | Out-Null
 }

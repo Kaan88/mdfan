@@ -23,7 +23,8 @@
 use std::time::{Duration, Instant};
 
 use fanctl_core::board::{BoardDescription, BoardIdentity, Header, HeaderRole};
-use fanctl_core::config::{CHANNEL_COUNT, Config};
+use fanctl_core::config::{CHANNEL_COUNT, Config, named_revision};
+use fanctl_core::configurations::Name;
 use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::history::{self, HistoryBlock, Names, Sample};
 use fanctl_core::status::{EngineState, StatusBlock};
@@ -208,8 +209,8 @@ pub enum Request {
     Suspending,
 }
 
-/// A config file read: the config and its modification time, or why it was refused.
-pub type ConfigLoad = Result<(Config, u64), String>;
+/// A loaded configuration with its file time and selected name, or why the selected file was refused.
+pub type ConfigLoad = Result<(Config, u64, Name), String>;
 
 pub struct Daemon<B: Board> {
     board: B,
@@ -397,13 +398,13 @@ impl<B: Board> Daemon<B> {
     /// change), or kept out with the error shown while the last good config stays in use.
     pub fn apply_config(&mut self, load: ConfigLoad) {
         match load {
-            Ok((config, mtime)) => {
+            Ok((config, mtime, name)) => {
                 self.identify = None;
                 if self.mode == Mode::AwaitingConfig { self.mode = Mode::Starting; }
                 self.history_custom_changed |= self.config.sensors != config.sensors;
                 self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
-                self.block.config_revision = config.revision();
+                self.block.config_revision = named_revision(config.revision(), name.as_str());
                 self.config = config;
                 self.config_mtime = mtime;
                 self.block.config_mtime = mtime;
@@ -1415,7 +1416,7 @@ mod tests {
             sensor.name = format!("Average {}", config.sensors.len());
             config.sensors.push(sensor);
         }
-        run.daemon.apply_config(Ok((config, 1)));
+        run.daemon.apply_config(Ok((config, 1, Name::default())));
         let section = HistoryBlock::boxed();
         let mut copy = history::History::default();
         let pid = run.daemon.tick(run.t0, 0, Some(&section)).pid;
@@ -1461,7 +1462,7 @@ mod tests {
         quiet_cpu.name = "Quiet CPU".into();
         next.sensors.insert(0, quiet_cpu);
         assert!(next.validate_for_board(Some(TEST_BOARD)).is_ok());
-        run.daemon.apply_config(Ok((next, 1)));
+        run.daemon.apply_config(Ok((next, 1, Name::default())));
         run.daemon.tick(now + Duration::from_millis(250), 250, Some(&section));
         assert!(section.read(pid, &mut copy));
         assert_eq!(copy.names().unwrap().get(history::RAW_SENSORS), "Quiet CPU");
@@ -1846,7 +1847,7 @@ mod tests {
         run.ops();
         let mut config = Config::example();
         config.channels.retain(|channel| channel.index != 4);
-        run.daemon.apply_config(Ok((config, 7)));
+        run.daemon.apply_config(Ok((config, 7, Name::default())));
         let status = run.tick();
         assert_eq!(run.ops(), vec![Op::Restore(4, 132)]);
         assert_eq!(status.config_mtime, 7);
@@ -1854,11 +1855,22 @@ mod tests {
     }
 
     #[test]
+    fn the_published_revision_names_the_selected_configuration() {
+        let mut run = Run::new(warm());
+        let revision = Config::example().revision();
+        run.daemon.apply_config(Ok((Config::example(), 7, Name::default())));
+        assert_eq!(run.tick().config_revision, named_revision(revision, "Default"));
+        let night = Name::parse("Night").unwrap();
+        run.daemon.apply_config(Ok((Config::example(), 7, night)));
+        assert_eq!(run.tick().config_revision, named_revision(revision, "Night"));
+    }
+
+    #[test]
     fn repairing_a_startup_config_during_suspend_cannot_acquire_a_header() {
         let mut run = Run::new(warm());
         run.daemon.mode = Mode::AwaitingConfig;
         run.daemon.request(Request::Suspending, run.now());
-        run.daemon.apply_config(Ok((Config::example(), 7)));
+        run.daemon.apply_config(Ok((Config::example(), 7, Name::default())));
         run.tick();
         assert!(run.ops().is_empty());
         run.daemon.request(Request::ResumedFromSleep, run.now());
@@ -1877,11 +1889,11 @@ mod tests {
         assert_eq!(block.state(), EngineState::Failed);
         assert!(block.message().contains("broken file"));
         assert!(daemon.board.ops.is_empty());
-        daemon.apply_config(Ok((Config::example(), 7)));
+        daemon.apply_config(Ok((Config::example(), 7, Name::default())));
         daemon.tick(now, 0, None);
         assert!(daemon.is_taken(0));
         daemon.request(Request::Identify(6), now);
-        daemon.apply_config(Ok((Config::example(), 8)));
+        daemon.apply_config(Ok((Config::example(), 8, Name::default())));
         daemon.tick(now, 0, None);
         assert!(!daemon.is_taken(6));
     }
@@ -1895,7 +1907,7 @@ mod tests {
             panic!("expected Standard");
         };
         *response_delay = None;
-        let load = Config::from_toml_for_board(&broken.to_toml(), Some(TEST_BOARD)).map(|cfg| (cfg, 99));
+        let load = Config::from_toml_for_board(&broken.to_toml(), Some(TEST_BOARD)).map(|cfg| (cfg, 99, Name::default()));
         run.daemon.apply_config(load);
         assert!(run.tick().message().contains("response_delay"));
         run.board().cpu = Some(95.0);
@@ -1913,7 +1925,7 @@ mod tests {
         assert_eq!(status.state(), EngineState::ConfigError);
         assert!(status.message().contains("line 3"));
         assert_eq!(run.daemon.mode(), Mode::Controlling);
-        run.daemon.apply_config(Ok((Config::example(), 9)));
+        run.daemon.apply_config(Ok((Config::example(), 9, Name::default())));
         assert_eq!(run.tick().state(), EngineState::Running);
     }
 
@@ -2140,7 +2152,7 @@ mod tests {
         assert!(status.message().starts_with("Recovery needed:"), "{}", status.message());
         assert!(!status.message().contains("Fans remain on BIOS control"));
         assert!((0..TEST_BOARD.headers.len()).all(|channel| status.channels[channel].manual == 2));
-        daemon.apply_config(Ok((Config::example(), 1)));
+        daemon.apply_config(Ok((Config::example(), 1, Name::default())));
         daemon.tick(t0 + Duration::from_secs(1), 0, None);
         assert!(daemon.board.ops.is_empty());
     }

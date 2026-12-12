@@ -1360,6 +1360,13 @@ impl FanApp {
         }
     }
 
+    /// The engine's status acknowledges the saved configuration: its settings under its name.
+    fn saved_accepted(&self) -> bool {
+        self.configurations.as_ref().is_some_and(|m| {
+            self.status.as_ref().is_some_and(|s| logic::engine_accepted(s.config_revision, m.revision, m.current.as_str()))
+        })
+    }
+
     /// Builds the Overview's model from the config the engine runs and its status.
     fn rebuild_overview(&mut self) {
         self.rebuild_overview_at(logic::unix_now_ms());
@@ -2552,8 +2559,7 @@ impl FanApp {
             p.text(Face::Semibold, 12.5, layout.left + 18.0, cy, &pending, pal.text, layout.footer_text.w);
         } else {
             p.icon(glyph::CHECK, 13.0, layout.left + 6.0, cy, ui::ok_ink(pal));
-            let accepted = self.configurations.as_ref().is_some_and(|m| m.revision != 0 && self.status.as_ref().is_some_and(|s| s.config_revision == m.revision));
-            let line = logic::footer_quiet(&self.view, self.fresh, accepted);
+            let line = logic::footer_quiet(&self.view, self.fresh, self.saved_accepted());
             p.text(Face::Ui, 12.0, layout.left + 20.0, cy, line, pal.muted, layout.footer_text.w);
         }
         if !self.pending.is_empty() {

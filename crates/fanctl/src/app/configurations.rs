@@ -57,7 +57,7 @@ pub(super) struct Manager {
     bytes: Option<Vec<u8>>,
     pub(super) revision: u32,
     store: Option<Configurations>,
-    current: Name,
+    pub(super) current: Name,
     names: Vec<Name>,
     open: bool,
     form: Option<Form>,
@@ -550,6 +550,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
 mod tests {
     use super::*;
     use crate::demo::DemoStatus;
+    use fanctl_core::config::named_revision;
+    use fanctl_core::status::StatusBlock;
 
     struct Fixture {
         root: std::path::PathBuf,
@@ -628,6 +630,25 @@ mod tests {
             f.store.load(&Name::default(), None).unwrap().channels[0].name,
             "CPU cooler"
         );
+    }
+
+    #[test]
+    fn a_switch_to_identical_settings_is_accepted_only_once_the_engine_publishes_the_name() {
+        let mut f = Fixture::new("identical");
+        f.app.do_revert();
+        let twin = Name::parse("Twin").unwrap();
+        f.store.create(&twin, &Config::generic()).unwrap();
+        let revision = Config::generic().revision();
+        let publish = |app: &mut FanApp, name: &str| {
+            app.status = Some(StatusBlock { config_revision: named_revision(revision, name), ..StatusBlock::default() });
+        };
+        publish(&mut f.app, "Default");
+        assert!(f.app.saved_accepted());
+        f.app.switch_configuration(twin, false);
+        assert_eq!(f.app.configurations.as_ref().unwrap().revision, revision);
+        assert!(!f.app.saved_accepted(), "the engine still runs Default");
+        publish(&mut f.app, "Twin");
+        assert!(f.app.saved_accepted());
     }
 
     #[test]

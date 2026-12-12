@@ -129,7 +129,7 @@ impl ConfigFile {
     #[cfg(test)]
     pub fn initial(&mut self) -> (Config, u64, Option<String>) {
         match self.poll() {
-            Some(Ok((config, mtime))) => (config, mtime, None),
+            Some(Ok((config, mtime, _))) => (config, mtime, None),
             other => {
                 let mut bios = self.defaults();
                 bios.channels.clear();
@@ -213,7 +213,7 @@ impl ConfigFile {
                 self.accepted_revision = Some(config.revision());
                 self.io_failures = 0;
                 self.reported = None;
-                Some(Ok((config, stamp.modified)))
+                Some(Ok((config, stamp.modified, name.clone())))
             }
             Err(error) => {
                 let invalid = error.kind() == io::ErrorKind::InvalidData;
@@ -296,7 +296,7 @@ pub(crate) mod tests {
         let modified = std::fs::metadata(store.path(&Name::default())).unwrap().modified().unwrap();
         set_modified(&store.path(&night), modified);
         std::fs::write(temp.0.join("active.txt"), "Night\n").unwrap();
-        assert!(matches!(file.poll(), Some(Ok((config, stamp))) if config == Config::example() && stamp == mtime));
+        assert!(matches!(file.poll(), Some(Ok((config, stamp, _))) if config == Config::example() && stamp == mtime));
         assert_eq!(file.accepted.as_ref(), Some(&night));
         let broken = Name::parse("Broken").unwrap();
         let path = store.path(&broken);
@@ -313,6 +313,18 @@ pub(crate) mod tests {
         set_modified(&path, modified);
         assert!(matches!(file.poll(), Some(Ok(_))));
         assert_eq!(file.accepted, Some(broken));
+    }
+
+    #[test]
+    fn switching_to_identical_settings_reports_the_new_name() {
+        let temp = TempStore::new("identical");
+        let store = Configurations::new(temp.0.clone());
+        let mut file = ConfigFile::with_store(Some(BOARD), Ok(store.clone()));
+        assert!(file.initial().2.is_none());
+        let twin = Name::parse("Twin").unwrap();
+        store.create(&twin, &Config::generic_for(BOARD)).unwrap();
+        store.select(&twin, Some(BOARD)).unwrap();
+        assert!(matches!(file.poll(), Some(Ok((config, _, name))) if config == Config::generic_for(BOARD) && name == twin));
     }
 
     #[test]
@@ -343,7 +355,7 @@ pub(crate) mod tests {
         store.create(&changed, &Config::example()).unwrap();
         store.select(&changed, Some(BOARD)).unwrap();
         set_modified(&store.selector(), modified);
-        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::example()));
+        assert!(matches!(file.poll(), Some(Ok((config, _, _))) if config == Config::example()));
         assert_eq!(file.content_reads, before + 2);
         std::fs::write(store.selector(), "???").unwrap();
         assert!(matches!(file.poll(), Some(Err(_))));
@@ -352,7 +364,7 @@ pub(crate) mod tests {
         assert_eq!(file.content_reads, reads);
         assert_eq!(file.accepted.as_ref(), Some(&changed));
         store.select(&Name::default(), Some(BOARD)).unwrap();
-        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::generic_for(BOARD)));
+        assert!(matches!(file.poll(), Some(Ok((config, _, _))) if config == Config::generic_for(BOARD)));
     }
 
     #[test]
@@ -368,7 +380,7 @@ pub(crate) mod tests {
             assert!(file.poll().is_none());
         }
         std::fs::write(&path, "channel = []").unwrap();
-        assert!(matches!(file.poll(), Some(Ok((c, _))) if c.channels.is_empty()));
+        assert!(matches!(file.poll(), Some(Ok((c, _, _))) if c.channels.is_empty()));
     }
 
     #[test]
@@ -404,7 +416,7 @@ pub(crate) mod tests {
         assert!(file.poll().is_none());
         std::fs::remove_dir(&path).unwrap();
         store.create(&name, &Config::example()).unwrap();
-        assert!(matches!(file.poll(), Some(Ok((config, _))) if config == Config::example()));
+        assert!(matches!(file.poll(), Some(Ok((config, _, _))) if config == Config::example()));
     }
 
     #[test]

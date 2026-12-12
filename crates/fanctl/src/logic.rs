@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use fanctl_core::board::{BoardDescription, Header, HeaderRole};
 use fanctl_core::config::{
     CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MixFunction,
-    PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE,
+    PUMP_MIN_DUTY, SensorKind, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE, named_revision,
 };
 use fanctl_core::control::IDENTIFY_SECONDS;
 use fanctl_core::status::{EngineState, StatusBlock};
@@ -1353,6 +1353,15 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
         edits.push(PendingEdit { page: Page::Curves, phrase: "to the config".into(), changes: 1, fans: None });
     }
     Pending { edits }
+}
+
+/// Whether the engine's published `config_revision` acknowledges the saved configuration `name`
+/// whose settings fingerprint is `revision` (zero: unknown, never acknowledged). The engine
+/// publishes [`named_revision`], so switching to another name with identical settings counts only
+/// once the engine has loaded that name. An engine from before the name was published reports
+/// the settings fingerprint alone; that is still accepted, as it was then.
+pub fn engine_accepted(published: u32, revision: u32, name: &str) -> bool {
+    revision != 0 && (published == named_revision(revision, name) || published == revision)
 }
 
 /// The footer's one quiet line when nothing is pending. A config file that does not exist yet

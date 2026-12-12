@@ -241,10 +241,26 @@ fn standard(step_up: u8, step_down: u8, hysteresis_down: f32, response_down: u8)
     }
 }
 
+fn fnv1a(seed: u32, bytes: impl IntoIterator<Item = u8>) -> u32 {
+    bytes.into_iter().fold(seed, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16777619))
+}
+
+/// The revision the engine publishes in the status block for an accepted configuration: the
+/// settings fingerprint `revision` combined with the selected configuration's name, compared
+/// without case like Windows file names. Two names with identical settings publish different
+/// revisions, so the window sees when the engine has taken up a switch. Zero means unknown.
+pub fn named_revision(revision: u32, name: &str) -> u32 {
+    if revision == 0 {
+        return 0;
+    }
+    let settings = fnv1a(2166136261, revision.to_le_bytes());
+    fnv1a(settings, std::iter::once(0).chain(name.bytes().map(|b| b.to_ascii_lowercase()))).max(1)
+}
+
 impl Config {
-    /// Stable fingerprint of the accepted settings for the status footer. Zero means unknown.
+    /// Stable fingerprint of the settings alone. Zero means unknown.
     pub fn revision(&self) -> u32 {
-        self.to_toml().bytes().fold(2166136261u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16777619)).max(1)
+        fnv1a(2166136261, self.to_toml().bytes()).max(1)
     }
 
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -579,6 +595,17 @@ fn check_name(errors: &mut Diagnostics, what: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_published_revision_tells_names_with_identical_settings_apart() {
+        let revision = Config::example().revision();
+        let default = named_revision(revision, "Default");
+        assert_ne!(default, named_revision(revision, "Night"));
+        assert_ne!(default, revision);
+        assert_eq!(default, named_revision(revision, "default"), "names compare without case");
+        assert_ne!(default, named_revision(Config::generic().revision(), "Default"));
+        assert_eq!(named_revision(0, "Default"), 0);
+    }
 
     #[test]
     fn oversized_names_and_collections_give_bounded_diagnostics() {

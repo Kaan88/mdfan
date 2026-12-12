@@ -104,7 +104,9 @@ pub struct StatusBlock {
     /// GPU core °C; NaN when unavailable.
     pub gpu_core: f32,
     pub channel_count: u32,
-    /// Accepted settings fingerprint, or zero until a valid file is loaded.
+    /// The accepted configuration's [`named_revision`](crate::config::named_revision) (its
+    /// settings and selected name), or zero until a valid file is loaded. Engines before the
+    /// name was included published the settings fingerprint alone, `Config::revision`.
     pub config_revision: u32,
     pub board_name: [u8; BOARD_NAME_LEN],
     pub sensors: [SensorValue; MAX_SENSORS],

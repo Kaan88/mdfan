@@ -1215,6 +1215,30 @@ fn removing_a_mid_list_sensor_reports_the_removal_only() {
 }
 
 #[test]
+fn acceptance_needs_the_selected_name_not_just_identical_settings() {
+    let revision = Config::example().revision();
+    let published = named_revision(revision, "Default");
+    assert!(engine_accepted(published, revision, "Default"));
+    assert!(engine_accepted(published, revision, "default"));
+    // A switch to "Night" with the same settings is not accepted until the engine loads it.
+    assert!(!engine_accepted(published, revision, "Night"));
+    assert!(engine_accepted(named_revision(revision, "Night"), revision, "Night"));
+    // Other settings under the same name.
+    assert!(!engine_accepted(published, Config::generic().revision(), "Default"));
+    // Nothing known on either side.
+    assert!(!engine_accepted(0, revision, "Default"));
+    assert!(!engine_accepted(0, 0, "Default"));
+}
+
+#[test]
+fn an_engine_that_publishes_settings_alone_is_accepted_as_before() {
+    let revision = Config::example().revision();
+    assert!(engine_accepted(revision, revision, "Default"));
+    assert!(engine_accepted(revision, revision, "Night"));
+    assert!(!engine_accepted(Config::generic().revision(), revision, "Default"));
+}
+
+#[test]
 fn the_quiet_footer_line_tells_the_truth_about_the_engine() {
     assert_eq!(
         footer_quiet(&EngineView::Running, false, true),

@@ -3265,6 +3265,16 @@ mod tests {
     use crate::demo::DemoStatus;
     use mdshared_text::Bitmap;
 
+    /// The pending-release chip reads whole in the compact fan card, where chips are narrowest.
+    #[test]
+    fn the_pending_release_chip_fits_the_compact_fan_row() {
+        let mut bmp = Bitmap::new(16, 16);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let cols = logic::fan_cols(Rect::new(0.0, 0.0, 600.0, 22.0));
+        assert!(p.measure(Face::Ui, 11.5, logic::RELEASE_PENDING) <= cols.chip_w - 16.0);
+    }
+
     /// At the host's minimum window and at the default size, every page's cards and controls
     /// stay inside the window and clear of the footer band.
     #[test]

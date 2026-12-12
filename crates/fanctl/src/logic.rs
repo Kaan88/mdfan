@@ -591,8 +591,8 @@ pub struct FanRow {
     /// The header's own name on the board.
     pub header: String,
     pub profile: Option<String>,
-    /// What drives the header: "Case \u{b7} 68.7 \u{b0}C", "Case \u{b7} failsafe", "Case \u{b7} off"
-    /// or "BIOS control".
+    /// What drives the header: "Case \u{b7} 68.7 \u{b0}C", "Case \u{b7} failsafe", "Case \u{b7} off",
+    /// "BIOS control", or [`RELEASE_PENDING`] while the engine still drives a released header.
     pub chip: String,
     pub tone: RowTone,
     /// The duty the row shows and who writes it: the engine's (`applied_duty`), the BIOS's own
@@ -604,6 +604,10 @@ pub struct FanRow {
     /// The engine drives the header, so the row opens the profile on Curves.
     pub clickable: bool,
 }
+
+/// The chip of a header the saved config releases while the engine, which has not applied that
+/// change yet, still drives it.
+pub const RELEASE_PENDING: &str = "BIOS \u{b7} pending";
 
 /// The chip of one fan header: its label and its ink family.
 pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) -> (String, RowTone) {
@@ -667,6 +671,10 @@ pub fn fan_rows(
                 (if live().unwrap().manual == 1 { "Manual" } else { "Unconfirmed" }.into(), RowTone::Warn)
             } else if !sampled && profile.is_none() {
                 ("Unconfirmed".into(), RowTone::Outline)
+            } else if taken && profile.is_none() {
+                // The saved config releases this header, but the engine still drives it: the
+                // engine has not applied that change yet, so the row does not claim the BIOS.
+                (RELEASE_PENDING.into(), RowTone::Neutral)
             } else { fan_chip(profile, taken, taken && lost, temp) };
             let duty = if taken {
                 live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)
@@ -686,7 +694,8 @@ pub fn fan_rows(
                 duty,
                 speed,
                 failsafe: taken && lost,
-                clickable: taken,
+                // A header waiting to be released has no profile left to open.
+                clickable: taken && profile.is_some(),
             }
         })
         .collect()
@@ -694,7 +703,7 @@ pub fn fan_rows(
 
 /// "6 of 8 on mdfan control", or "all 8 on BIOS control".
 pub fn fan_summary(rows: &[FanRow]) -> String {
-    let driven = rows.iter().filter(|r| r.clickable).count();
+    let driven = rows.iter().filter(|r| matches!(r.duty, Duty::Engine(_))).count();
     if driven == 0 && rows.iter().any(|row| !matches!(row.duty, Duty::Bios(_))) {
         "Header ownership unconfirmed".into()
     } else if driven == 0 {

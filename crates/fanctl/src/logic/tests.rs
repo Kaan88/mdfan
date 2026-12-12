@@ -700,6 +700,30 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     assert_eq!(rows[7].chip, "BIOS control");
 }
 
+/// A saved config that releases a header does not reach the engine at once: while the engine
+/// still drives the header, the row says the release is pending beside the engine's duty rather
+/// than claiming the BIOS has it. Once the engine lets go, the row reads BIOS control.
+#[test]
+fn a_saved_release_is_pending_while_the_engine_still_drives_the_header() {
+    let mut config = Config::example();
+    config.channels[4].profile = None;
+    let mut block = example_block(NOW);
+    let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    let top = &rows[4];
+    assert_eq!((top.chip.as_str(), top.tone), (RELEASE_PENDING, RowTone::Neutral));
+    assert_eq!(top.chip, "BIOS \u{b7} pending");
+    assert_eq!(top.duty, Duty::Engine(44.0));
+    // There is no profile left to open, but the engine still counts as driving it.
+    assert!(!top.clickable && !top.failsafe);
+    assert_eq!(fan_summary(&rows), "5 of 8 on mdfan control");
+    // The engine has applied the change and handed the header back.
+    block.channels[4] = chan(0, 90, 0, 0, f32::NAN, f32::NAN);
+    let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!((rows[4].chip.as_str(), rows[4].tone), ("BIOS control", RowTone::Outline));
+    assert_eq!(rows[4].duty, Duty::Bios(90.0 * 100.0 / 255.0));
+    assert_eq!(fan_summary(&rows), "4 of 8 on mdfan control");
+}
+
 #[test]
 fn with_no_engine_the_rows_say_their_profile_is_off() {
     let config = Config::example();

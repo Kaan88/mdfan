@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-12
+
 - With the engine stopped, Overview's banner and Fan Headers card follow the hand-back record instead of always reporting header ownership as unconfirmed: when every header is back on BIOS control they say so, and otherwise they name only the headers the record still lists. Previously a window opened after a clean exit warned about a forced stop.
 
 ## 0.2.0 - 2026-12-12

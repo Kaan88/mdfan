@@ -29,10 +29,6 @@ Each release's section below is published as its GitHub release notes. The relea
 
 - libloading 0.9.1, nvml-wrapper 0.13.0, toml 1.2.3, windows 0.101.0, windows-sys 0.101.0, actions/checkout 7.0.1.
 
-### Not yet verified on hardware
-
-The PawnIO install and upgrade paths, the Setup repair, the in-app PawnIO install, the hardware retry at logon and the helpers' new environment are covered by tests but have not run on a real board.
-
 ## 0.1.0 - 2026-12-12
 
 First release: fan control for the MSI MPG Z790 Carbon WiFi (NCT6687D) through PawnIO, with the window (configurations, Find my fans, stall alerts, sensors and history, Fan Control import), the engine with its tray, the `fanctl-poc` recovery tool, Setup, and standalone and Hub updates.

@@ -1,0 +1,38 @@
+# Changelog
+
+Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
+
+## Unreleased
+
+## 0.2.0 - 2026-12-12
+
+### PawnIO
+
+- Setup now installs the PawnIO driver itself when it is missing, using the official PawnIO 2.2.0 installer bundled in the setup (pinned by SHA-256), and upgrades an older PawnIO (2.1.0 or newer). On an upgrade this happens only after the old engine has handed the fans back to the BIOS. Uninstalling mdfan never removes PawnIO.
+- The window checks PawnIO's GitHub releases when it opens and every 24 hours while it stays open, and Settings → Updates offers a newer driver. The elevated helper downloads it into a protected folder, checks its Authenticode signature (signer namazso), hands the fans back to the BIOS, installs it, and restarts the engine only if it was running before.
+- mdfan's own update check now also repeats every 24 hours while the window stays open.
+
+### Fixes
+
+- Setup repairs a leftover hand-back record instead of refusing to upgrade: it installs PawnIO if needed, runs the recovery tool and continues once every header reads back on BIOS control. Uninstall in that state says to run Setup once first. (#20)
+- The engine retries opening the hardware at logon (for example while the PawnIO service is still starting) instead of staying Failed, and hands recorded headers back first once it gets in. A failed CPU temperature detection is retried in the background. (#19)
+- A crash while handing the fans back at a deliberate stop is retried once from the hand-back record before the engine exits. (#22)
+- The elevated update and PawnIO helpers start Setup, PowerShell, the PawnIO installer and the engine with an environment built from Windows instead of the user's, and Setup's temporary files now live in an admin-only folder. (#21)
+- mdfan's machine-wide lock objects are now admin-only, and a name a non-administrator program took first is reported instead of leaving mdfan silently on BIOS control. (#17, partly)
+- Apply keeps a configuration another program wrote at the same moment, as `<name>.conflict-<time>.toml`, and says so. (#10)
+- The footer says "applied" only once the engine has confirmed the saved configuration, including when switching between configurations with identical settings; Overview marks a saved configuration the engine has not picked up yet. (#11, #12)
+- A header you just unassigned shows "BIOS · pending" until the engine lets go of it. (#13)
+- The temperature tile no longer shows an unused or briefly missing input as 100 °C. (#14)
+- The release script checks a resumed draft's prerelease flag. (#16)
+
+### Dependencies
+
+- libloading 0.9.1, nvml-wrapper 0.13.0, toml 1.2.3, windows 0.101.0, windows-sys 0.101.0, actions/checkout 7.0.1.
+
+### Not yet verified on hardware
+
+The PawnIO install and upgrade paths, the Setup repair, the in-app PawnIO install, the hardware retry at logon and the helpers' new environment are covered by tests but have not run on a real board.
+
+## 0.1.0 - 2026-12-12
+
+First release: fan control for the MSI MPG Z790 Carbon WiFi (NCT6687D) through PawnIO, with the window (configurations, Find my fans, stall alerts, sensors and history, Fan Control import), the engine with its tray, the `fanctl-poc` recovery tool, Setup, and standalone and Hub updates.

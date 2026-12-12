@@ -12,6 +12,7 @@ real fans from an elevated process.
 - **Another motherboard:** follow [docs/ADDING-A-BOARD.md](docs/ADDING-A-BOARD.md). A board with an
   already supported chip is one entry in the board table; a new chip is a driver plus an entry.
 - **Keep it neutral:** no personal fan names, paths or profiles in code, docs or screenshots.
+- **User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md)** under Unreleased.
 - **Docs change with the code.** If behaviour changes, update README.md and the guide in `docs/`
   that describes it in the same pull request.
 - Questions and ideas go to [Discussions](https://github.com/Kaan88/mdfan/discussions);

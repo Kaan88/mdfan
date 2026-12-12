@@ -27,6 +27,10 @@ jobs:
           }
           "MDFAN_VERSION=$version" >> $env:GITHUB_ENV
 
+      - name: Check release notes in CHANGELOG.md
+        shell: pwsh
+        run: ./tools/get-changelog.ps1 -Version $env:MDFAN_VERSION | Out-Null
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
@@ -63,4 +67,5 @@ jobs:
               Accept = 'application/vnd.github+json'
               'X-GitHub-Api-Version' = '2022-11-28'
           }
-          ./tools/publish-release.ps1 -Version $version -Tag $env:GITHUB_REF_NAME -Releases $releases -Headers $headers
+          $notes = (./tools/get-changelog.ps1 -Version $version) -join "`n"
+          ./tools/publish-release.ps1 -Version $version -Tag $env:GITHUB_REF_NAME -Releases $releases -Headers $headers -Notes $notes

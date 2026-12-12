@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Tag,
       [Parameter(Mandatory)][string]$Releases, [Parameter(Mandatory)][hashtable]$Headers,
-      [string]$Dist = 'installer/dist')
+      [string]$Dist = 'installer/dist', [string]$Notes = '')
 $ErrorActionPreference = 'Stop'
 $tagMatches = @()
 for ($page = 1; ; $page++) {
@@ -11,13 +11,20 @@ for ($page = 1; ; $page++) {
 if ($tagMatches.Count -gt 1) { throw "Multiple releases have tag $Tag." }
 $release = $tagMatches | Select-Object -First 1
 $prerelease = $Version.Contains('-')
+$text = if ($Notes.Trim()) { $Notes.Trim() } else { "mdfan $Version for Windows." }
 if (!$release) {
-    $body = @{ tag_name=$Tag; name=$Tag; body="mdfan $Version for Windows."; draft=$true; prerelease=$prerelease } | ConvertTo-Json
+    $body = @{ tag_name=$Tag; name=$Tag; body=$text; draft=$true; prerelease=$prerelease } | ConvertTo-Json
     $release = Invoke-RestMethod -Method Post -Uri $Releases -Headers $Headers -ContentType 'application/json' -Body $body
 } elseif ([bool]$release.prerelease -ne $prerelease) {
     if (!$release.draft) { throw "Published release $Tag differs at prerelease flag." }
     Write-Host "Setting prerelease=$prerelease on draft $Tag."
     $body = @{ prerelease=$prerelease } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json' -Body $body | Out-Null
+}
+if ($release.draft -and $Notes.Trim() -and $release.body -cne $text) {
+    # A resumed draft gets the current notes; a published release keeps its own.
+    Write-Host "Updating the notes on draft $Tag."
+    $body = @{ body=$text } | ConvertTo-Json -Compress
     Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json' -Body $body | Out-Null
 }
 $upload = $release.upload_url -replace '\{.*$', ''

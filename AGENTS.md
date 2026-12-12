@@ -29,6 +29,8 @@
   Cite upstream files in source comments and list ports in [NOTICE.md](NOTICE.md).
 - Describe verification precisely. Use “built and unit-tested, not run on hardware” when the board
   owner has yet to run the change.
+- Add a line for every user-visible change under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md),
+  with the issue number when there is one. Releases publish their section as the release notes.
 - Keep docs, screenshots and examples neutral: no personal names, user names, local paths or
   details of a particular PC or fan setup.
 

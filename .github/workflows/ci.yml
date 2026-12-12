@@ -31,3 +31,9 @@ jobs:
         run: cargo test --workspace --no-fail-fast
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Also fails when CHANGELOG.md has no notes for the workspace version.
+      - name: Release script tests
+        shell: pwsh
+        run: |
+          ./tools/test-get-changelog.ps1
+          ./tools/test-release-retry.ps1

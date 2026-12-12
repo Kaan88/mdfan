@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn the_task_has_no_time_limit_and_runs_elevated_at_logon() {
-        let xml = task_xml("PC\\kaan", "C:\\Tools\\mdfan & co\\mdfan-engine.exe");
+        let xml = task_xml("PC\\user", "C:\\Tools\\mdfan & co\\mdfan-engine.exe");
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
@@ -234,7 +234,7 @@ mod tests {
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(xml.contains("<Command>\"C:\\Tools\\mdfan &amp; co\\mdfan-engine.exe\"</Command>"));
-        assert_eq!(xml.matches("<UserId>PC\\kaan</UserId>").count(), 2);
+        assert_eq!(xml.matches("<UserId>PC\\user</UserId>").count(), 2);
     }
 
     /// The text of one Pascal routine in the installer's [Code] section.

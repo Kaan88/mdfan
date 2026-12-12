@@ -1382,6 +1382,37 @@ impl FanApp {
         true
     }
 
+    /// Settings is the surface on screen: its page is selected and Configurations does not
+    /// cover it (the layout then has no Settings areas to scroll against).
+    fn settings_shown(&self) -> bool {
+        self.page == Page::Settings && !self.configurations_open()
+    }
+
+    /// The wheel over Settings: scrolls it by `dy` when it is the visible surface and the pointer
+    /// is over its cards; whether it moved.
+    fn wheel_settings(&mut self, layout: &Layout, dy: f32) -> bool {
+        self.settings_shown()
+            && self.pointer.is_some_and(|(x, y)| layout.window_settings.view.contains(x, y))
+            && self.scroll_settings(layout, -dy)
+    }
+
+    /// Page Up (`down` false) or Page Down on Settings: `None` when Settings is not the visible
+    /// surface, otherwise whether it moved.
+    fn page_settings(&mut self, layout: &Layout, down: bool) -> Option<bool> {
+        if !self.settings_shown() {
+            return None;
+        }
+        let page = layout.window_settings.view.h * 0.8;
+        Some(self.scroll_settings(layout, if down { page } else { -page }))
+    }
+
+    /// Whether a key may activate the focused button `t`: the target is still enabled in the
+    /// last layout. Scrolling moves Settings' controls before the next frame settles focus, so a
+    /// control scrolled out of view must not be activated from the keyboard meanwhile.
+    fn key_may_activate(&self, t: T, layout: Option<&Layout>) -> bool {
+        layout.is_none_or(|layout| layout.rect_of(t).is_none() || self.enabled(t, layout))
+    }
+
     /// Scrolls Settings by `delta` pixels within what its cards need; whether it moved.
     fn scroll_settings(&mut self, layout: &Layout, delta: f32) -> bool {
         let max = layout.window_settings.max_scroll;
@@ -3034,9 +3065,8 @@ impl FanApp {
                         cx.request_redraw_all();
                     }
                 }
-                if self.page == Page::Settings
-                    && let Some(layout) = layout.as_ref()
-                    && self.scroll_settings(layout, -dy)
+                if let Some(layout) = layout.as_ref()
+                    && self.wheel_settings(layout, dy)
                 {
                     cx.request_redraw_all();
                 }
@@ -3072,9 +3102,8 @@ impl FanApp {
                 if let Some(layout) = layout.as_ref()
                     && let Some(key @ (KeyName::PageUp | KeyName::PageDown)) = k.name.as_ref()
                 {
-                    if self.page == Page::Settings {
-                        let page = layout.window_settings.view.h * 0.8;
-                        if self.scroll_settings(layout, if *key == KeyName::PageUp { -page } else { page }) {
+                    if let Some(moved) = self.page_settings(layout, *key == KeyName::PageDown) {
+                        if moved {
                             cx.request_redraw_all();
                         }
                         return;
@@ -3161,7 +3190,9 @@ impl FanApp {
                             cx.request_redraw_all();
                         }
                     }
-                    t if t.is_button() && !k.repeat && button::key(name, k.mods) => {
+                    t if t.is_button() && !k.repeat && button::key(name, k.mods)
+                        && self.key_may_activate(t, layout.as_ref()) =>
+                    {
                         self.focus.key_used();
                         self.activate(cx, t);
                     }
@@ -3356,6 +3387,59 @@ mod tests {
         app.step_for_test(None, logic::unix_now_ms());
         assert_eq!(app.view, EngineView::Off);
         app
+    }
+
+    /// A layout short enough that Settings scrolls well past its first card (the cards lay out
+    /// the same way at the minimum size, with less to scroll).
+    const SHORT_H: f32 = 420.0;
+
+    /// Settings scrolled to its end, with its layout.
+    fn scrolled_settings(p: &mut Painter) -> (FanApp, Layout) {
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(DemoStatus::new(Config::example())), None)
+            .with_configurations(None, fanctl_core::configurations::Name::default());
+        app.go_to_page(Page::Settings);
+        let l = Layout::compute(p, &app, logic::MIN_W, SHORT_H);
+        assert!(l.window_settings.max_scroll > 200.0, "Settings must scroll: {}", l.window_settings.max_scroll);
+        app.settings.scroll = l.window_settings.max_scroll;
+        let l = Layout::compute(p, &app, logic::MIN_W, SHORT_H);
+        (app, l)
+    }
+
+    #[test]
+    fn a_key_does_not_activate_a_settings_control_scrolled_out_of_view() {
+        let mut bmp = Bitmap::new(logic::MIN_W as u32, SHORT_H as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let (app, l) = scrolled_settings(&mut p);
+        let hidden = T::Backdrop(mdshared_app::backdrop::Backdrop::Mica);
+        assert!(!l.window_settings.shows(l.rect_of(hidden).unwrap()), "Appearance is scrolled away");
+        assert!(!app.key_may_activate(hidden, Some(&l)));
+        assert!(app.key_may_activate(T::Repository, Some(&l)), "About is in view at the end");
+    }
+
+    #[test]
+    fn settings_scrolls_only_while_shown_and_under_the_pointer() {
+        let mut bmp = Bitmap::new(logic::MIN_W as u32, SHORT_H as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let (mut app, l) = scrolled_settings(&mut p);
+        let end = app.settings.scroll;
+        let view = l.window_settings.view;
+        // The wheel outside the cards (over the rail) leaves the page alone; over them it scrolls.
+        app.pointer = Some((l.rail.cx(), l.rail.cy()));
+        assert!(!app.wheel_settings(&l, 120.0));
+        app.pointer = Some((view.cx(), view.cy()));
+        assert!(app.wheel_settings(&l, 120.0));
+        assert!(app.settings.scroll < end);
+        app.settings.scroll = end;
+        // Configurations covers Settings: neither the wheel nor Page Up/Down reach the hidden page,
+        // and its offset survives against the Configurations layout.
+        app.choose_rail(configurations::RAIL_ID);
+        assert!(app.configurations_open() && app.page == Page::Settings);
+        let covered = Layout::compute(&mut p, &app, logic::MIN_W, SHORT_H);
+        assert!(!app.wheel_settings(&covered, 120.0));
+        assert_eq!(app.page_settings(&covered, false), None);
+        assert_eq!(app.settings.scroll, end, "the hidden offset is kept");
     }
 
     /// The first look at a stopped engine starts it, once: a tray Exit later, with the window

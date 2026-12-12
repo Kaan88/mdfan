@@ -10,7 +10,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 libloading = "0.9"
-nvml-wrapper = "0.11"
+nvml-wrapper = "0.13"
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
 mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }

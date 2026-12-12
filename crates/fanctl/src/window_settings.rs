@@ -17,6 +17,8 @@ pub struct Preferences {
     pub automatic_updates: bool,
     last_automatic_check: u64,
     pub place: Option<String>,
+    /// The fingerprint of the last failed-update record this user was shown.
+    shown_update_failure: String,
 }
 
 impl Default for Preferences {
@@ -26,6 +28,7 @@ impl Default for Preferences {
             automatic_updates: true,
             last_automatic_check: 0,
             place: None,
+            shown_update_failure: String::new(),
         }
     }
 }
@@ -45,6 +48,16 @@ impl Preferences {
             },
             Err(_) => Self::default(),
         }
+    }
+
+    /// Whether a failed-update record with this fingerprint is new to this user; it counts as
+    /// shown from now on.
+    pub fn claim_update_failure(&mut self, fingerprint: &str) -> bool {
+        if self.shown_update_failure == fingerprint {
+            return false;
+        }
+        self.shown_update_failure = fingerprint.to_owned();
+        true
     }
 
     pub fn claim_automatic_check(&mut self, now: u64) -> bool {
@@ -113,6 +126,15 @@ mod tests {
         let prefs = Preferences::load(&path);
         assert_eq!(prefs.backdrop, Backdrop::Mica);
         assert!(!prefs.automatic_updates);
+    }
+
+    #[test]
+    fn a_failed_update_record_is_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        assert!(edit(&path, |prefs| prefs.claim_update_failure("a1")).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_update_failure("a1")).unwrap());
+        assert!(edit(&path, |prefs| prefs.claim_update_failure("b2")).unwrap(), "a later failure is new");
     }
 
     #[test]

@@ -183,11 +183,19 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
 }
 
 /// The outcome of the last standalone update, recorded by the waiter after the window closed:
-/// a message when Setup failed and this window is still older than the version it installed.
-pub fn failed_update() -> Option<String> {
+/// a fingerprint of the record and a message, when Setup failed and this window is still older
+/// than the version it installed. The window shows each record once.
+pub fn failed_update() -> Option<(String, String)> {
     let dir = std::env::current_exe().ok()?.parent()?.to_owned();
     let text = fs::read_to_string(dir.join(RESULT_FILE)).ok()?;
-    failed_update_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)
+    let message = failed_update_message(&text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)?;
+    Some((record_fingerprint(&text), message))
+}
+
+/// FNV-1a of the record; the waiter writes a timestamp into it, so each attempt differs.
+fn record_fingerprint(text: &str) -> String {
+    let hash = text.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    format!("{hash:016x}")
 }
 
 fn failed_update_message(text: &str, current: &Version) -> Option<String> {
@@ -371,6 +379,7 @@ windows-x86_64.size: 3\n";
             assert!(text.contains("version=9.9.9") && text.contains(expected), "{text:?}");
             let current = Version::parse("1.0.0").unwrap();
             assert!(failed_update_message(&text, &current).unwrap().contains("9.9.9"));
+            assert!(text.contains("at="), "each attempt is distinguishable: {text:?}");
         }
     }
 
@@ -383,6 +392,8 @@ windows-x86_64.size: 3\n";
         assert!(failed_update_message("version=1.2.3\r\nexit=0\r\n", &current).is_none());
         assert!(failed_update_message("version=1.2.3\r\nexit=1\r\n", &Version::parse("1.2.3").unwrap()).is_none());
         assert!(failed_update_message("garbage", &current).is_none());
+        assert_eq!(record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5\r\n"), record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5"));
+        assert_ne!(record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5"), record_fingerprint("version=1.2.3\r\nexit=1\r\nat=6"));
     }
 
     #[test]

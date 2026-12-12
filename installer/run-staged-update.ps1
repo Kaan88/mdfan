@@ -19,7 +19,7 @@ try {
     } finally {
         # The editor has closed: the next window start reads this and reports a failure.
         if ($env:MDFAN_UPDATE_RESULT) {
-            [IO.File]::WriteAllText($env:MDFAN_UPDATE_RESULT, "version=$($env:MDFAN_UPDATE_VERSION)`r`nexit=$code`r`n")
+            [IO.File]::WriteAllText($env:MDFAN_UPDATE_RESULT, "version=$($env:MDFAN_UPDATE_VERSION)`r`nexit=$code`r`nat=$([DateTime]::UtcNow.Ticks)`r`n")
         }
     }
 }

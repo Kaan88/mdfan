@@ -370,10 +370,12 @@ impl FanApp {
     pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
         self.refresh_hub();
         if !self.settings.demo
-            && let Some(failed) = update::failed_update()
+            && let Some((fingerprint, failed)) = update::failed_update()
+            && self.claim_update_failure(&fingerprint)
         {
             // Reported by the elevated waiter after the window closed for the update: open on
-            // Settings so the result is the first thing shown.
+            // Settings once so the result is the first thing shown. Later starts check for
+            // updates as usual.
             self.settings.status = failed;
             self.settings.error = true;
             self.page = super::Page::Settings;
@@ -388,6 +390,19 @@ impl FanApp {
             Ok(true) => self.begin_update_work(cx, "Checking for updates…", update::check),
             Ok(false) => {}
             Err(err) => self.settings.save_error = Some(format!("Could not save window settings. {err}")),
+        }
+    }
+
+    /// Whether this failed-update record has not been shown yet; it is marked as shown. If the
+    /// preferences cannot record that, it is shown (and the save error reported).
+    fn claim_update_failure(&mut self, fingerprint: &str) -> bool {
+        let Some(path) = &self.settings.path else { return true };
+        match window_settings::edit(path, |prefs| prefs.claim_update_failure(fingerprint)) {
+            Ok(new) => new,
+            Err(err) => {
+                self.settings.save_error = Some(format!("Could not save window settings. {err}"));
+                true
+            }
         }
     }
 

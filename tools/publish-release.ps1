@@ -14,7 +14,7 @@ $prerelease = $Version.Contains('-')
 $text = if ($Notes.Trim()) { $Notes.Trim() } else { "mdfan $Version for Windows." }
 if (!$release) {
     $body = @{ tag_name=$Tag; name=$Tag; body=$text; draft=$true; prerelease=$prerelease } | ConvertTo-Json
-    $release = Invoke-RestMethod -Method Post -Uri $Releases -Headers $Headers -ContentType 'application/json' -Body $body
+    $release = Invoke-RestMethod -Method Post -Uri $Releases -Headers $Headers -ContentType 'application/json; charset=utf-8' -Body $body
 } elseif ([bool]$release.prerelease -ne $prerelease) {
     if (!$release.draft) { throw "Published release $Tag differs at prerelease flag." }
     Write-Host "Setting prerelease=$prerelease on draft $Tag."
@@ -25,7 +25,7 @@ if ($release.draft -and $Notes.Trim() -and $release.body -cne $text) {
     # A resumed draft gets the current notes; a published release keeps its own.
     Write-Host "Updating the notes on draft $Tag."
     $body = @{ body=$text } | ConvertTo-Json -Compress
-    Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json' -Body $body | Out-Null
+    Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
 }
 $upload = $release.upload_url -replace '\{.*$', ''
 $assets = @("mdfan-setup-$Version.exe", 'mdfan-update.txt', 'hub.txt')

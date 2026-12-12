@@ -405,6 +405,8 @@ fn install_in(root: &Path) -> Report {
     };
     let setup = staged.path().join(ASSET);
     let engine = root.join("mdfan-engine.exe");
+    // Read before the stop: only an engine that was there is started again afterwards.
+    let engine_before = engine_before();
     let maintenance = match Maintenance::begin() {
         Ok(lock) => lock,
         Err(error) => return stopped(error),
@@ -422,12 +424,50 @@ fn install_in(root: &Path) -> Report {
     drop(maintenance);
     drop(staged);
     let after = installed();
-    let engine_started = (after != Installed::Missing).then(|| run(&engine, "install --quiet", root).ok() == Some(0));
-    outcome(release.version, &before, exit, &after, engine_started)
+    let engine_started = restarts(engine_before, &after).then(|| run(&engine, "install --quiet", root).ok() == Some(0));
+    outcome(release.version, &before, exit, &after, engine_before, engine_started)
+}
+
+/// What the engine was doing before the helper stopped it, as the window's Overview reads it:
+/// a status block fresh within the grace for the longest allowed poll interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineBefore {
+    /// No fresh block: not running, or it stopped.
+    Off,
+    /// Running with the fans on BIOS control until it resumes.
+    Paused,
+    /// Any other live state: running, starting, a refused config, or a hardware failure.
+    Alive,
+}
+
+/// The config's longest poll interval, so a slow but live engine is not taken for a stopped one.
+const MAX_POLL_MS: u32 = 5_000;
+
+fn engine_before() -> EngineBefore {
+    use crate::logic::{EngineView, engine_view, unix_now_ms};
+    use crate::shm::StatusSource;
+    let block = crate::shm::ShmStatus::new(fanctl_core::board::BoardIdentity::from_strings("", "")).poll();
+    match engine_view(block.as_ref(), unix_now_ms(), MAX_POLL_MS) {
+        EngineView::Off => EngineBefore::Off,
+        EngineView::Paused(_) => EngineBefore::Paused,
+        _ => EngineBefore::Alive,
+    }
+}
+
+/// The engine starts again only if it was there before and PawnIO is still installed.
+fn restarts(before: EngineBefore, after: &Installed) -> bool {
+    before != EngineBefore::Off && *after != Installed::Missing
 }
 
 /// The report for an installer run, from what was installed before and after it.
-fn outcome(release: Version, before: &Installed, exit: Result<u32, String>, after: &Installed, engine_started: Option<bool>) -> Report {
+fn outcome(
+    release: Version,
+    before: &Installed,
+    exit: Result<u32, String>,
+    after: &Installed,
+    engine_before: EngineBefore,
+    engine_started: Option<bool>,
+) -> Report {
     let code = exit.as_ref().ok().copied();
     let installed_now = matches!(after, Installed::Version(v) if *v >= release);
     let ran_ok = matches!(code, Some(0 | RESTART_REQUIRED));
@@ -458,8 +498,12 @@ fn outcome(release: Version, before: &Installed, exit: Result<u32, String>, afte
     if code == Some(RESTART_REQUIRED) {
         message += " Restart Windows to finish.";
     }
-    if engine_started == Some(false) {
-        message += " The engine did not start again: start it from Overview, and see the engine log.";
+    match (engine_before, engine_started) {
+        (_, Some(false)) => message += " The engine did not start again: start it from Overview, and see the engine log.",
+        // The engine starts unpaused: a pause from the tray or the window lasts until it exits.
+        (EngineBefore::Paused, Some(true)) => message += " The engine was paused and now runs again; pause it from Overview if you want.",
+        (EngineBefore::Off, _) => message += " The engine was not running, so it stays stopped.",
+        _ => {}
     }
     Report { ok: ran_ok && installed_now && engine_started != Some(false), exit: code, message }
 }
@@ -769,24 +813,44 @@ mod tests {
 
     #[test]
     fn outcomes_cover_success_restart_failure_and_a_removed_driver() {
+        use EngineBefore::{Alive, Off, Paused};
         let release = v("2.3.0");
         let old = Installed::Version(v("2.2.0"));
         let new = Installed::Version(v("2.3.0.0"));
-        let ok = outcome(release, &old, Ok(0), &new, Some(true));
+        let ok = outcome(release, &old, Ok(0), &new, Alive, Some(true));
         assert!(ok.ok && ok.message == "PawnIO 2.3.0 is installed.", "{ok:?}");
-        let restart = outcome(release, &old, Ok(3010), &new, Some(true));
+        let restart = outcome(release, &old, Ok(3010), &new, Alive, Some(true));
         assert!(restart.ok && restart.restart() && restart.message.contains("Restart Windows"), "{restart:?}");
-        let failed = outcome(release, &old, Ok(1603), &old, Some(true));
+        let failed = outcome(release, &old, Ok(1603), &old, Alive, Some(true));
         assert!(!failed.ok && failed.exit == Some(1603), "{failed:?}");
         assert!(failed.message.contains("code 1603") && failed.message.contains("2.2.0 is still installed"), "{failed:?}");
-        let unchanged = outcome(release, &old, Ok(0), &old, Some(true));
+        let unchanged = outcome(release, &old, Ok(0), &old, Alive, Some(true));
         assert!(!unchanged.ok && unchanged.message.contains("still not updated"), "{unchanged:?}");
-        let not_run = outcome(release, &old, Err("access denied".into()), &old, Some(true));
+        let not_run = outcome(release, &old, Err("access denied".into()), &old, Alive, Some(true));
         assert!(!not_run.ok && not_run.exit.is_none() && not_run.message.contains("access denied"), "{not_run:?}");
-        let gone = outcome(release, &old, Ok(5), &Installed::Missing, None);
+        let gone = outcome(release, &old, Ok(5), &Installed::Missing, Alive, None);
         assert!(!gone.ok && gone.message.contains("BIOS control") && gone.message.contains("code 5"), "{gone:?}");
-        let no_engine = outcome(release, &old, Ok(0), &new, Some(false));
+        let no_engine = outcome(release, &old, Ok(0), &new, Alive, Some(false));
         assert!(!no_engine.ok && no_engine.message.contains("did not start again"), "{no_engine:?}");
+        let was_off = outcome(release, &old, Ok(0), &new, Off, None);
+        assert!(was_off.ok && was_off.message == "PawnIO 2.3.0 is installed. The engine was not running, so it stays stopped.", "{was_off:?}");
+        let failed_off = outcome(release, &old, Ok(1603), &old, Off, None);
+        assert!(!failed_off.ok && failed_off.message.ends_with("so it stays stopped."), "{failed_off:?}");
+        let was_paused = outcome(release, &old, Ok(0), &new, Paused, Some(true));
+        assert!(was_paused.ok && was_paused.message.contains("was paused and now runs again"), "{was_paused:?}");
+        let gone_off = outcome(release, &old, Ok(5), &Installed::Missing, Off, None);
+        assert_eq!(gone_off, gone, "a removed driver reads the same whatever the engine did");
+    }
+
+    #[test]
+    fn only_an_engine_that_was_there_starts_again() {
+        let new = Installed::Version(v("2.3.0"));
+        assert!(restarts(EngineBefore::Alive, &new));
+        assert!(restarts(EngineBefore::Paused, &new));
+        assert!(restarts(EngineBefore::Alive, &Installed::Unreadable));
+        assert!(!restarts(EngineBefore::Off, &new));
+        assert!(!restarts(EngineBefore::Alive, &Installed::Missing));
+        assert!(!restarts(EngineBefore::Paused, &Installed::Missing));
     }
 
     /// Checks the real installer's signature, signer and version without running it. Point

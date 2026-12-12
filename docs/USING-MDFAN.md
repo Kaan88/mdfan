@@ -145,9 +145,9 @@ Apply or revert edits before choosing **Install PawnIO …**. Windows elevates t
 2. Downloads `PawnIO_setup.exe` (at most 32 MiB) to a unique protected directory under Program Files. It checks the size and GitHub's SHA-256 digest when the release lists one.
 3. Has Windows verify the Authenticode signature, including revocation of every certificate except the root. If the revocation servers cannot be reached, it stops; try again later.
 4. Requires the signing certificate's subject to have `CN=namazso.eu` and `O=namazso`, and the file's product version to be at least the release version.
-5. Takes the maintenance lock Setup uses, runs `mdfan-engine stop --quiet` and requires the `PendingHeaders` hand-back record to be clear. Without a confirmed hand-back it stops before running PawnIO's installer.
+5. Notes whether the engine was running or paused, from a fresh status block as Overview reads it. Then it takes the maintenance lock Setup uses, runs `mdfan-engine stop --quiet` and requires the `PendingHeaders` hand-back record to be clear. Without a confirmed hand-back it stops before running PawnIO's installer.
 6. Runs `PawnIO_setup.exe -install -silent`, then reads `DisplayVersion` again.
-7. Starts the engine with `mdfan-engine install --quiet` while PawnIO is installed, even after a failed PawnIO install. If PawnIO is gone, the engine stays stopped and the fans stay under BIOS control.
+7. Starts the engine with `mdfan-engine install --quiet` if it was running or paused before and PawnIO is still installed, even after a failed PawnIO install. A paused engine comes back running, because a pause lasts only until the engine exits. An engine that was not running stays stopped. If PawnIO is gone, the engine stays stopped and the fans stay under BIOS control.
 
 The helper never uninstalls PawnIO. It removes the staged file and directory, then writes the outcome to `pawnio-result.txt` in the installation folder. The window shows that result when the helper exits. A failure, or exit code 3010 (restart Windows to finish), that no window has shown yet appears once on Settings at the next start.
 

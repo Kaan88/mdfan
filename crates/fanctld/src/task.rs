@@ -17,7 +17,12 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// The task: at this user's logon, elevated, no time limit, on battery too, normal priority,
-/// never a second instance.
+/// never a second instance. If a run fails, Task Scheduler starts it again after a minute, at
+/// most three times, so a crashed engine comes back and hands back the headers it recorded.
+/// Deliberate exits (tray Exit, `stop`, `uninstall`, the end of the session) return 0 when every
+/// header went back. Only failures return 1: a header left manual, a failed timer, a panic, or
+/// a start that could not get the writer lease or create its window. A second task instance is
+/// never started while one runs (IgnoreNew).
 pub fn task_xml(user: &str, exe: &str) -> String {
     let user = xml_escape(user);
     let exe = xml_escape(exe);
@@ -57,6 +62,10 @@ pub fn task_xml(user: &str, exe: &str) -> String {
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
     <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
@@ -219,6 +228,7 @@ mod tests {
     fn the_task_has_no_time_limit_and_runs_elevated_at_logon() {
         let xml = task_xml("PC\\kaan", "C:\\Tools\\mdfan & co\\mdfan-engine.exe");
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<LogonTrigger>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));

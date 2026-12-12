@@ -8,4 +8,5 @@ pub mod gpu_temp;
 pub mod isa_mutex;
 pub mod nct6687d;
 pub mod pawnio;
+pub mod protect;
 pub mod superio;

@@ -160,7 +160,8 @@ fn open_window() {
         log::write("the Windows folder could not be found, so the window was not opened");
         return;
     };
-    if let Err(error) = std::process::Command::new(explorer).arg(&path).spawn() {
+    // Explorer hands the path to the user's running shell; it gets no inherited environment.
+    if let Err(error) = win::system_command(&explorer).and_then(|mut explorer| explorer.arg(&path).spawn()) {
         log::write(&format!("opening the window failed: {error}"));
     }
 }

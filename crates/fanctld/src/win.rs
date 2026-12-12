@@ -328,6 +328,30 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
     }
 }
 
+/// A child process for a fixed system program, started without the caller's environment.
+/// The logon task runs the engine elevated with no consent prompt, so variables the user can set
+/// for their own account (`COR_PROFILER`, `PSModulePath`, `__PSLockdownPolicy` and the like)
+/// must not reach a program it starts. Only the Windows folder variables are passed, taken from
+/// the system, not from the environment.
+pub fn system_command(program: &std::path::Path) -> std::io::Result<std::process::Command> {
+    let windows = windows_dir().ok_or_else(|| std::io::Error::other("the Windows folder could not be found"))?;
+    let system = system_dir().ok_or_else(|| std::io::Error::other("the system folder could not be found"))?;
+    let mut command = std::process::Command::new(program);
+    command.env_clear().current_dir(&system).env("SystemRoot", &windows).env("windir", &windows);
+    if let Some(std::path::Component::Prefix(drive)) = windows.components().next() {
+        command.env("SystemDrive", drive.as_os_str());
+    }
+    Ok(command)
+}
+
+/// System32's Windows PowerShell under [`system_command`], with only its own module folder.
+pub fn powershell_command() -> std::io::Result<std::process::Command> {
+    let system = system_dir().ok_or_else(|| std::io::Error::other("the system folder could not be found"))?;
+    let mut command = system_command(&system.join(r"WindowsPowerShell\v1.0\powershell.exe"))?;
+    command.env("PSModulePath", system.join(r"WindowsPowerShell\v1.0\Modules"));
+    Ok(command)
+}
+
 /// (Re)arms the window's timer: `WM_TIMER` every `ms`. Timers are dispatched inside modal loops
 /// too (the tray menu, a message box), so the engine keeps ticking while one is open.
 pub fn set_timer(hwnd: HWND, id: usize, ms: u32) -> std::io::Result<()> {
@@ -398,6 +422,29 @@ mod tests {
         // Before the fix the handle lived until thread exit: the next engine found it.
         let second = create_named_stop_event(&name).unwrap();
         drop(second);
+    }
+
+    #[test]
+    fn system_programs_start_without_the_callers_environment() {
+        assert!(std::env::var_os("TEMP").is_some(), "the test process has a user environment");
+        let cmd = system_dir().unwrap().join("cmd.exe");
+        let output = system_command(&cmd).unwrap().args(["/d", "/c", "set"]).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
+        assert!(text.contains("SYSTEMROOT=") && text.contains("WINDIR="), "{text}");
+        for inherited in ["TEMP=", "PATH=", "USERPROFILE=", "PSMODULEPATH="] {
+            assert!(!text.lines().any(|line| line.starts_with(inherited)), "{inherited} reached the child: {text}");
+        }
+        let output = powershell_command().unwrap()
+            .args(["-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath; [Environment]::GetFolderPath('ProgramFiles')"])
+            .output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().ends_with(r"WindowsPowerShell\v1.0\Modules"), "{text}");
+        assert!(lines.next().unwrap().ends_with("Program Files"), "{text}");
+        // schtasks starts in it too (`/?` only prints its usage).
+        let schtasks = system_dir().unwrap().join("schtasks.exe");
+        assert!(system_command(&schtasks).unwrap().arg("/?").output().unwrap().status.success());
     }
 
     #[test]

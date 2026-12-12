@@ -7,7 +7,6 @@
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
 
 use fanctl_core::control::TASK_NAME;
 
@@ -75,7 +74,8 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
     let exe = crate::win::system_dir()
         .ok_or_else(|| "the system folder could not be found".to_string())?
         .join("schtasks.exe");
-    let output = Command::new(exe)
+    let output = crate::win::system_command(&exe)
+        .map_err(|error| format!("schtasks could not be started: {error}"))?
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -86,14 +86,13 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
 
 /// Setup embeds the same ACL policy. The script and its arguments never come from the user.
 fn protected_principal(exe: &std::path::Path) -> Result<String, String> {
-    let system = crate::win::system_dir().ok_or("cannot locate System32")?;
     let script = concat!(
         include_str!("../../../installer/check-install-tree.ps1"),
         "\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
         "\nGet-ProtectedEnginePath\n[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"
     );
-    let output = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .current_dir(&system)
+    let output = crate::win::powershell_command()
+        .map_err(|error| format!("checking installation permissions: {error}"))?
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

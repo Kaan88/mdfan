@@ -101,38 +101,6 @@ fn dll_path() -> Option<PathBuf> {
     fallback.is_file().then(|| fallback.to_path_buf())
 }
 
-/// Check `path` and every folder above it with the installation ACL policy that Setup and task
-/// registration use (`installer/check-install-tree.ps1`): trusted owners, no write, delete or
-/// permission rights for other accounts, no reparse points. Runs System32's Windows PowerShell;
-/// the path reaches it as data in the environment, never as script text.
-pub fn verify_protected_file(path: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buffer = [0u16; 512];
-    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    if len == 0 || len >= buffer.len() {
-        return Err("cannot locate System32".into());
-    }
-    let system = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    let script = concat!(
-        include_str!("../../../installer/check-install-tree.ps1"),
-        "\nAssert-ProtectedFile $env:MDFAN_PROTECTED_PATH\n"
-    );
-    let output = std::process::Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .current_dir(&system)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("MDFAN_PROTECTED_PATH", path)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|error| format!("checking permissions: {error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&output.stderr);
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("permission check failed");
-    Err(first.chars().take(200).collect())
-}
-
 /// Read `InstallLocation` from `HKLM\...\Uninstall\PawnIO` (REG_SZ).
 fn registry_install_location() -> Option<PathBuf> {
     unsafe {
@@ -177,7 +145,7 @@ impl PawnDll {
         crate::gpu_temp::restrict_dll_search().map_err(PawnError::LoaderPolicy)?;
         let path = dll_path().ok_or(PawnError::NotInstalled)?;
         // An elevated process must not load a library an ordinary user could replace.
-        verify_protected_file(&path).map_err(|why| PawnError::Unprotected(path.clone(), why))?;
+        crate::protect::verify_protected_file(&path).map_err(|why| PawnError::Unprotected(path.clone(), why.to_string()))?;
         let library =
             unsafe { Library::new(&path) }.map_err(PawnError::DllLoad)?;
         unsafe {
@@ -418,24 +386,4 @@ pub(crate) fn with_fake_ec(ec: &mut FakeEc, run: impl FnOnce(PawnModule<'_>)) {
         _library: libloading::os::windows::Library::this().unwrap().into(),
     };
     run(PawnModule { dll: &dll, handle: (ec as *mut FakeEc).cast() });
-}
-
-#[cfg(test)]
-mod protection_tests {
-    use super::*;
-
-    #[test]
-    fn a_system_library_passes_and_a_user_writable_one_is_refused() {
-        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\kernel32.dll");
-        verify_protected_file(&system).unwrap();
-        let dir = std::env::temp_dir().join(format!("mdfan-pawnio-acl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let planted = dir.join("PawnIOLib.dll");
-        std::fs::write(&planted, b"not a library").unwrap();
-        let refused = verify_protected_file(&planted);
-        std::fs::remove_dir_all(&dir).unwrap();
-        let refused = refused.unwrap_err();
-        assert!(refused.contains("Untrusted write access") || refused.contains("Unprotected owner"), "{refused}");
-        assert!(verify_protected_file(Path::new(r"C:\no such folder\PawnIOLib.dll")).is_err());
-    }
 }

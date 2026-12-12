@@ -703,9 +703,11 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
 #[test]
 fn with_no_engine_the_rows_say_their_profile_is_off() {
     let config = Config::example();
-    let block = example_block(NOW);
-    // Off: no engine at all. Failed: one that cannot read the hardware. Both leave the cells
-    // empty rather than show readings nobody took.
+    let mut block = example_block(NOW);
+    // Off: no engine at all. Failed: one that cannot read the hardware, whose block describes no
+    // header (as the engine publishes it). Both leave the cells empty rather than show readings
+    // nobody took.
+    block.set_board(TEST_BOARD.name, 0);
     for view in [EngineView::Off, EngineView::Failed(String::new())] {
         let rows = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
         assert_eq!(rows[0].chip, "CPU \u{b7} off");
@@ -714,6 +716,42 @@ fn with_no_engine_the_rows_say_their_profile_is_off() {
         assert!(!rows[0].clickable);
         assert_eq!(fan_summary(&rows), "Header ownership unconfirmed");
     }
+}
+
+/// A Failed engine that still reads the board (configuration unavailable, recovery needed)
+/// publishes each header's mode: a header read on BIOS control says so, and only an unconfirmed
+/// (2) or manual (1) header is flagged.
+#[test]
+fn a_failed_engine_that_reads_the_board_shows_each_headers_published_mode() {
+    let config = Config::example();
+    let mut block = example_block(NOW);
+    for channel in &mut block.channels {
+        channel.manual = 0;
+        channel.applied_duty = f32::NAN;
+    }
+    block.state = EngineState::Failed as u32;
+    block.set_message("Configuration unavailable. mdfan controls no fan; every header reads BIOS control.");
+    let view = EngineView::Failed(block.message().to_string());
+    let rows = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
+    assert_eq!(rows[0].chip, "CPU \u{b7} off");
+    assert_eq!(rows[0].duty, Duty::Bios(f32::from(block.channels[0].pwm_raw) * 100.0 / 255.0));
+    for row in &rows[5..] {
+        assert_eq!(row.chip, "BIOS control");
+        assert_eq!(row.tone, RowTone::Outline);
+    }
+    assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
+
+    block.channels[6].manual = 2;
+    block.channels[7].manual = 1;
+    let rows = fan_rows(&config, Some(&block), &view, &[], TEST_BOARD.headers);
+    assert_eq!(rows[5].chip, "BIOS control");
+    assert_eq!((rows[6].chip.as_str(), rows[6].tone), ("Unconfirmed", RowTone::Warn));
+    assert_eq!((rows[7].chip.as_str(), rows[7].tone), ("Manual", RowTone::Warn));
+    assert_eq!(fan_summary(&rows), "Header ownership unconfirmed");
+
+    // Stale telemetry is an engine off: nothing is claimed.
+    let rows = fan_rows(&config, Some(&block), &EngineView::Off, &[], TEST_BOARD.headers);
+    assert!(rows[5..].iter().all(|row| row.chip == "Unconfirmed"));
 }
 
 /// While the engine is paused (or alive with a header it does not drive), the row shows the

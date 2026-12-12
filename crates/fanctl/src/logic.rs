@@ -634,7 +634,9 @@ pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -
 /// runs, live cells from the status block. `missing` is [`missing_builtins`]. While an engine
 /// that reads the hardware is alive but a header is not on mdfan control (paused, or the config
 /// gives it no profile), the row still shows the BIOS's own duty and the live tach — the fans
-/// spin, whatever has them; only with no reading engine (`Off`) do the cells go empty.
+/// spin, whatever has them. A `Failed` engine that still reads the board (configuration
+/// unavailable, recovery needed) is treated the same way through the modes it publishes; with no
+/// reading engine (`Off`, or a hardware failure that describes no header) the cells go empty.
 pub fn fan_rows(
     config: &Config,
     status: Option<&StatusBlock>,
@@ -657,20 +659,24 @@ pub fn fan_rows(
             let temp = profile
                 .and_then(|p| config.profiles.iter().find(|x| x.name == p))
                 .map_or(f32::NAN, |x| status.map_or(f32::NAN, |s| sensor_value(s, &x.sensor)));
-            let (chip, tone) = if !taken && reading && live().is_some_and(|c| c.manual != 0) {
+            // A fresh Failed block (configuration unavailable, recovery needed) still carries the
+            // engine's per-header mode reads: 0 BIOS, 1 manual, 2 unconfirmed. A block without
+            // that header (the hardware could not be opened) says nothing about it.
+            let sampled = reading || (matches!(view, EngineView::Failed(_)) && status.is_some_and(|s| i < s.channel_count()));
+            let (chip, tone) = if !taken && sampled && live().is_some_and(|c| c.manual != 0) {
                 (if live().unwrap().manual == 1 { "Manual" } else { "Unconfirmed" }.into(), RowTone::Warn)
-            } else if !reading && profile.is_none() {
+            } else if !sampled && profile.is_none() {
                 ("Unconfirmed".into(), RowTone::Outline)
             } else { fan_chip(profile, taken, taken && lost, temp) };
             let duty = if taken {
                 live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)
-            } else if reading && live().is_some_and(|c| c.manual == 0) {
+            } else if sampled && live().is_some_and(|c| c.manual == 0) {
                 // The BIOS's own PWM register, while an engine that reads the hardware is up.
                 live().map(|c| Duty::Bios(f32::from(c.pwm_raw) * 100.0 / 255.0)).unwrap_or(Duty::None)
             } else {
                 Duty::None
             };
-            let speed = if reading { fan_speed(header, channel, live().filter(|c| c.rpm_valid == 1).map(|c| c.rpm)) } else { Speed::None };
+            let speed = if sampled { fan_speed(header, channel, live().filter(|c| c.rpm_valid == 1).map(|c| c.rpm)) } else { Speed::None };
             FanRow {
                 name: channel.map_or_else(|| spare_name(i), |c| c.name.clone()),
                 header: header.name.to_owned(),

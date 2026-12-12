@@ -7,8 +7,9 @@
 
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use fanctl_core::control::WINDOW_MUTEX;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     IServiceProvider,
@@ -27,8 +28,13 @@ use crate::update;
 const ATTEMPTS: u32 = 5;
 const RETRY: Duration = Duration::from_secs(1);
 
+/// How long the window has to appear once Explorer accepted the request, and how often the
+/// helper looks for it.
+const APPEAR_LIMIT: Duration = Duration::from_secs(10);
+const APPEAR_POLL: Duration = Duration::from_millis(250);
+
 /// `--relaunch-unelevated`: asks Explorer to open the window, records the outcome beside the
-/// programs, and returns the process exit code (0 when Explorer took the request).
+/// programs, and returns the process exit code (0 when the window appeared).
 pub fn run() -> i32 {
     let outcome = window();
     if let Err(error) = &outcome {
@@ -46,8 +52,32 @@ fn record(outcome: &Result<(), String>) -> std::io::Result<()> {
     std::fs::write(path, update::relaunch_record(env!("CARGO_PKG_VERSION"), outcome, at))
 }
 
-/// Opens the window through Explorer, trying again briefly while its desktop is not found.
+/// Opens the window through Explorer and waits for it to appear. Explorer's ShellExecute
+/// answering success only means it took the request, so the window counts as reopened once its
+/// single-instance mutex (`single::claim`, a `Local\` name in this session, which this elevated
+/// helper shares with the desktop) exists.
 fn window() -> Result<(), String> {
+    request()?;
+    let start = Instant::now();
+    let appeared = wait_for_window(
+        || update::mutex_exists(WINDOW_MUTEX) == Some(true),
+        || start.elapsed(),
+        std::thread::sleep,
+        APPEAR_LIMIT,
+        APPEAR_POLL,
+    );
+    if appeared {
+        Ok(())
+    } else {
+        Err(format!(
+            "Explorer accepted the request, but the window did not appear within {} s",
+            APPEAR_LIMIT.as_secs()
+        ))
+    }
+}
+
+/// Asks Explorer to open the window, trying again briefly while its desktop is not found.
+fn request() -> Result<(), String> {
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         match open_through_explorer() {
@@ -117,8 +147,63 @@ fn open_through_explorer() -> Result<(), String> {
     }
 }
 
+/// Whether the window appeared: asks `appeared` now and then every `poll`, until it says yes or
+/// `elapsed` (time since Explorer accepted the request) reaches `limit`.
+fn wait_for_window(
+    mut appeared: impl FnMut() -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    limit: Duration,
+    poll: Duration,
+) -> bool {
+    loop {
+        if appeared() {
+            return true;
+        }
+        let spent = elapsed();
+        if spent >= limit {
+            return false;
+        }
+        sleep(poll.min(limit - spent));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// Runs `wait_for_window` on a fake clock: the window appears at `appears_at`, if ever.
+    /// Returns the outcome, how many times it looked, and the time spent.
+    fn waited(appears_at: Option<Duration>) -> (bool, u32, Duration) {
+        let now = Cell::new(Duration::ZERO);
+        let probes = Cell::new(0);
+        let appeared = super::wait_for_window(
+            || {
+                probes.set(probes.get() + 1);
+                appears_at.is_some_and(|at| now.get() >= at)
+            },
+            || now.get(),
+            |pause| now.set(now.get() + pause),
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+        );
+        (appeared, probes.get(), now.get())
+    }
+
+    #[test]
+    fn the_reopen_waits_for_the_window_and_gives_up_after_the_limit() {
+        assert_eq!(waited(Some(Duration::ZERO)), (true, 1, Duration::ZERO), "already open: no wait");
+        assert_eq!(waited(Some(Duration::from_millis(600))), (true, 4, Duration::from_millis(750)));
+        // Never: it looks every 250 ms for 10 s, including once at the limit, then gives up.
+        assert_eq!(waited(None), (false, 41, Duration::from_secs(10)));
+        // A poll that does not divide the limit still stops at the limit.
+        let now = Cell::new(Duration::ZERO);
+        let ok = super::wait_for_window(|| false, || now.get(), |p| now.set(now.get() + p), Duration::from_millis(1000), Duration::from_millis(300));
+        assert!(!ok);
+        assert_eq!(now.get(), Duration::from_millis(1000));
+    }
+
     #[test]
     fn an_empty_answer_is_named_not_reported_as_success() {
         let empty = windows::core::Error::empty();

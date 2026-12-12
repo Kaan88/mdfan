@@ -7,7 +7,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - The window now starts the engine when it opens and finds it stopped, as Overview's **Start the engine** button does. Turn this off in Settings → Engine → **Start the engine when this window opens**. Exiting the engine from the tray while the window is open still stops it.
 - Settings scrolls when the window is too short to show all of it.
 - After an update from Settings, Setup's log is kept as `update-setup.log` in the installation folder, and Setup records whether it could reopen the window. If it could not, the next time you open mdfan, Settings says so once, with the reason.
-- Reopening the window after an update asks Explorer for its desktop the way Microsoft's documented sample does, and tries again for a few seconds before giving up.
+- Reopening the window after an update asks Explorer for its desktop the way Microsoft's documented sample does, and tries again for a few seconds before giving up. It counts as reopened only once the window is actually open, within 10 seconds.
 
 ## 0.2.1 - 2026-12-12
 

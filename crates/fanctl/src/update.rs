@@ -15,7 +15,7 @@ use mdshared_app::settings;
 use mdshared_app::single_mutex::{self, Instance};
 use mdshared_app::update::{self, Download, Platform, UpdateManifest, Version};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::OpenMutexW;
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -334,25 +334,51 @@ fn verify_setup(path: &Path, setup: &Download) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn ensure_setup_idle() -> Result<(), String> {
-    // Inno Setup holds this mutex while installing, including after the updating window exits.
-    let name = wide(SETUP_MUTEX);
+/// Whether a mutex named `name` exists: `Some(true)` when it opens or exists but refuses this
+/// process, `Some(false)` when there is none, `None` when that cannot be told (for example the
+/// name belongs to another kind of object).
+pub(crate) fn mutex_exists(name: &str) -> Option<bool> {
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name; a non-null result is a handle closed right here.
     let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
     if !mutex.is_null() {
         unsafe { CloseHandle(mutex) };
-    } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-        return Ok(());
+        return Some(true);
     }
-    Err("mdfan Setup is already running, or its lock is unavailable.".into())
+    match io::Error::last_os_error().raw_os_error().map(|code| code as u32) {
+        Some(ERROR_FILE_NOT_FOUND) => Some(false),
+        Some(ERROR_ACCESS_DENIED) => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn ensure_setup_idle() -> Result<(), String> {
+    setup_idle(SETUP_MUTEX)
+}
+
+/// Inno Setup holds its mutex while installing, including after the updating window exits.
+/// Idle only when the name is known to be absent.
+fn setup_idle(name: &str) -> Result<(), String> {
+    match mutex_exists(name) {
+        Some(false) => Ok(()),
+        _ => Err("mdfan Setup is already running, or its lock is unavailable.".into()),
+    }
 }
 
 /// Whether elevated update work is running now, as an unelevated window can tell: Setup (its
 /// mutex), or the maintenance barrier Setup and the PawnIO helper hold while they replace the
 /// programs or the driver. A name that exists but cannot be inspected counts as running.
 pub fn elevated_work_running() -> bool {
+    elevated_work_running_for(SETUP_MUTEX, fanctl_core::ownership::MAINTENANCE_BARRIER)
+}
+
+/// [`elevated_work_running`] for the given mutex names. Anything but a barrier known to be
+/// absent counts as busy, a squatted one included: the real barrier is admin-only, so this
+/// unelevated window cannot open it to tell it from one another program made first. Waiting
+/// for a squatter only costs the automatic start, which the person can still do by hand.
+fn elevated_work_running_for(setup: &str, barrier: &str) -> bool {
     use fanctl_core::object_security::{Found, find_mutex};
-    ensure_setup_idle().is_err()
-        || !matches!(find_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER), Ok(Found::Absent))
+    setup_idle(setup).is_err() || !matches!(find_mutex(barrier), Ok(Found::Absent))
 }
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -620,6 +646,33 @@ windows-x86_64.size: 3\n";
         assert!(failed_update_message("garbage", &current).is_none());
         assert_eq!(record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5\r\n"), record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5"));
         assert_ne!(record_fingerprint("version=1.2.3\r\nexit=1\r\nat=5"), record_fingerprint("version=1.2.3\r\nexit=1\r\nat=6"));
+    }
+
+    /// A mutex named `name`, created by this test and closed when dropped.
+    fn test_mutex(name: &str) -> OwnedHandle {
+        let text = wide(name);
+        let handle = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, text.as_ptr()) };
+        assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+        unsafe { OwnedHandle::from_raw_handle(handle) }
+    }
+
+    #[test]
+    fn setup_or_the_barrier_counts_as_elevated_work() {
+        let unique = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        let setup = format!(r"Local\mdfan-test-setup-{unique}");
+        let barrier = format!(r"Local\mdfan-test-barrier-{unique}");
+        assert_eq!(mutex_exists(&setup), Some(false));
+        assert!(!elevated_work_running_for(&setup, &barrier), "neither exists");
+        let held = test_mutex(&setup);
+        assert_eq!(mutex_exists(&setup), Some(true));
+        assert!(setup_idle(&setup).is_err());
+        assert!(elevated_work_running_for(&setup, &barrier), "Setup runs");
+        drop(held);
+        assert!(setup_idle(&setup).is_ok());
+        let held = test_mutex(&barrier);
+        assert!(elevated_work_running_for(&setup, &barrier), "the barrier exists");
+        drop(held);
+        assert!(!elevated_work_running_for(&setup, &barrier), "both gone again");
     }
 
     #[test]

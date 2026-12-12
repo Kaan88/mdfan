@@ -758,14 +758,15 @@ begin
     if StartupFailed then
       RecordRelaunchFailure('the engine could not be started, so Setup did not reopen the window; see the engine log')
     // ShellExecuteEx("runas") starts Setup elevated, so runasoriginaluser cannot recover
-    // the original token. The helper asks the interactive Explorer desktop to open mdfan,
-    // records the outcome in update-relaunch.txt, and prints any error into this log.
+    // the original token. The helper asks the interactive Explorer desktop to open mdfan, waits
+    // up to 10 seconds for the window to appear, records the outcome in update-relaunch.txt, and
+    // prints any error into this log.
     else if not ExecAndLogOutput(ExpandConstant('{app}\mdfan.exe'), '--relaunch-unelevated',
                 ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
       RecordRelaunchFailure('Setup could not run mdfan.exe --relaunch-unelevated: ' + SysErrorMessage(ResultCode))
     else if ResultCode <> 0 then
       RecordRelaunchFailure('mdfan.exe --relaunch-unelevated exited with code ' + IntToStr(ResultCode))
     else
-      Log('Asked Explorer to reopen mdfan.');
+      Log('The mdfan window reopened.');
   end;
 end;

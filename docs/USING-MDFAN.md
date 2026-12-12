@@ -103,7 +103,17 @@ The engine arms its polling timers before taking any header. A timer failure tri
 
 ### Setup, upgrade and uninstall
 
-Setup accepts only `Program Files\mdfan` and checks that the installation tree contains no files that non-administrators can change and no reparse points. On an upgrade it asks the running engine to stop, then refuses to continue while a header's hand-back is unconfirmed ("Header hand-back is unconfirmed. Run the installed recovery tool before upgrading."). After copying the files it registers the logon task and waits for the new engine to report running or paused; a refusal, a timeout or an engine that reports an error at startup makes Setup exit with a nonzero code.
+Setup accepts only `Program Files\mdfan` and checks that the installation tree contains no files that non-administrators can change and no reparse points. On an upgrade it asks the running engine to stop, then refuses to continue while a header's hand-back is unconfirmed ("Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.").
+
+Setup bundles the official PawnIO installer. After the old engine has stopped, and before any mdfan file is copied, it compares the installed PawnIO's version with the bundled one:
+
+- PawnIO missing: Setup runs the bundled installer with `-install`, adding `-silent` for an unattended setup. The Ready page says so beforehand, and PawnIO's own window may appear.
+- Installed PawnIO older than the bundled one: Setup upgrades it the same way. A PawnIO older than the oldest version the bundled installer can upgrade in place, or one whose version cannot be read, is left as it is and the reason is written to the Setup log.
+- Same or newer: nothing changes.
+
+If the PawnIO installer fails, or PawnIO is still missing or older afterwards, Setup stops with a message (nonzero exit code when unattended) and installs nothing of mdfan. When PawnIO asks for a restart, Setup offers one at the end. Uninstalling mdfan never removes PawnIO.
+
+After copying the files it registers the logon task and waits for the new engine to report running or paused; a refusal, a timeout or an engine that reports an error at startup makes Setup exit with a nonzero code.
 
 Uninstall only checks the installation folder before its confirmation prompt, so cancelling there changes nothing. After you confirm, it runs `mdfan-engine uninstall --quiet`, which stops the engine, checks the `PendingHeaders` record and removes the logon task; a task that is already gone counts as removed. If that fails, Uninstall stops with "Uninstall stopped. The engine could not confirm hand-back and task removal. The recovery tools remain installed. See the engine log." and deletes no file. Run `fanctl-poc release all`, then uninstall again. User configurations and the log are kept.
 

@@ -39,8 +39,18 @@ MPL-2.0 allows this combination with the GPL (MPL-2.0 §3.3).
 
 `crates/fanctl-hw/modules/LpcIO.bin` and `IntelMSR.bin` are the signed modules from
 <https://github.com/namazso/PawnIO.Modules>, unmodified, as shipped with LibreHardwareMonitor. Their source is in that
-repository. The PawnIO driver itself (<https://github.com/namazso/PawnIO>, GPL-2.0) is not included; install it
-separately.
+repository.
+
+## PawnIO installer (bundled with Setup)
+
+The Windows setup bundles `PawnIO_setup.exe`, the official PawnIO installer from
+<https://github.com/namazso/PawnIO.Setup>, signed by namazso and redistributed unmodified. Its release, URL and
+SHA-256 are pinned in `installer/pawnio.ini`, and the build checks the download against them. Setup runs it only when
+PawnIO is missing or older than that release. Uninstalling mdfan leaves PawnIO installed.
+
+The PawnIO driver is licensed GPL-2.0-or-later with a special exception described in its README. Its source is at
+<https://github.com/namazso/PawnIO>. The PawnIO.Setup repository has no licence file; the installer itself states
+"This installer can be redistributed unmodified."
 
 ## markdown-shared-rs
 

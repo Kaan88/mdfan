@@ -25,14 +25,13 @@ The engine checks the motherboard's firmware identity and the detected chip befo
 ## Requirements
 
 - **Windows 10 or 11, x64.** mdfan is developed and tested on Windows 11. On Windows 10 (and Windows 11 before 22H2) the window has no Mica/Acrylic backdrop and draws its chrome in a flat colour instead; Windows 10 itself has not been tested.
-- **[PawnIO](https://pawnio.eu)** installed in its default Program Files folder. Setup refuses to run without it, and the engine will not load a `PawnIOLib.dll` that non-administrators can change.
+- **[PawnIO](https://pawnio.eu)**, the free driver by namazso, in its default Program Files folder. Setup includes the official PawnIO installer and runs it when PawnIO is missing or older. The engine will not load a `PawnIOLib.dll` that non-administrators can change.
 - **An administrator account with UAC on.** Install from the account that will use mdfan and approve the UAC prompt for that same account. The engine reads configurations and writes its log with that account's limited desktop token; with UAC off, or when a standard account is elevated with another account's credentials, it stays on BIOS control and says why.
 - **Fan Control closed.** Exit Fan Control and remove it from your startup programs. mdfan stays paused while `FanControl.exe` runs.
 
 ## Install
 
-1. Install PawnIO.
-2. Download `mdfan-setup-<version>.exe` from [GitHub Releases](https://github.com/Kaan88/mdfan/releases) and run it. Setup installs into `Program Files\mdfan` (the only accepted folder), verifies that only administrators can change it, registers the **mdfan engine** logon task and starts the engine.
+Download `mdfan-setup-<version>.exe` from [GitHub Releases](https://github.com/Kaan88/mdfan/releases) and run it. If PawnIO is missing, Setup installs it first with PawnIO's own installer, and it updates an older PawnIO the same way. Setup then installs into `Program Files\mdfan` (the only accepted folder), verifies that only administrators can change it, registers the **mdfan engine** logon task and starts the engine. Uninstalling mdfan leaves PawnIO installed, because other programs use it too.
 
 Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a first install the configuration store gets the board's default configuration. To upgrade, run a newer setup or use **Settings → Updates** in the window; save pending edits first. Details: [Using mdfan](docs/USING-MDFAN.md#settings-and-updates).
 

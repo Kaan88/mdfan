@@ -3,7 +3,8 @@
 ;   ISCC installer\mdfan.iss /DAppVersion=<version>
 ;
 ; Paths are relative to this file's folder. Compiling runs none of the programs: the engine's
-; install / stop / uninstall commands below are executed by Setup and Uninstall only.
+; install / stop / uninstall commands and the bundled PawnIO installer below are executed by
+; Setup and Uninstall only.
 
 #define AppName "mdfan"
 #define AppPublisher "Kaan88"
@@ -14,6 +15,25 @@
 ; Where the PawnIO installer records itself (64-bit registry view); the engine reads the same
 ; key (crates/fanctl-hw/src/pawnio.rs).
 #define PawnIoKey "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"
+
+; The bundled PawnIO installer: version, upgrade floor and hash come from pawnio.ini, the one
+; place they are defined. tools\build-installer.ps1 passes the verified download as /DPawnIoSetup.
+#define PawnIoIni AddBackslash(SourcePath) + "pawnio.ini"
+#define PawnIoVersion ReadIni(PawnIoIni, "PawnIO", "Version", "")
+#define PawnIoUpgradesFrom ReadIni(PawnIoIni, "PawnIO", "UpgradesFrom", "")
+#define PawnIoSha256 LowerCase(ReadIni(PawnIoIni, "PawnIO", "Sha256", ""))
+#if PawnIoVersion == "" || PawnIoUpgradesFrom == "" || Len(PawnIoSha256) != 64
+  #error installer\pawnio.ini needs Version, UpgradesFrom and Sha256 in its [PawnIO] section.
+#endif
+#ifndef PawnIoSetup
+  #error Missing the verified PawnIO installer. Use tools/build-installer.ps1.
+#endif
+#if !FileExists(PawnIoSetup)
+  #error The PawnIO installer passed as /DPawnIoSetup does not exist.
+#endif
+#if LowerCase(GetSHA256OfFile(PawnIoSetup)) != PawnIoSha256
+  #error The PawnIO installer passed as /DPawnIoSetup does not match the Sha256 in installer\pawnio.ini.
+#endif
 
 #ifndef AppVersion
   ; Fallback for compiling by hand; tools\build-installer.ps1 always passes /DAppVersion.
@@ -66,6 +86,9 @@ DisableStartupPrompt=yes
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; Extracted on demand by PrepareToInstall, never installed or uninstalled with mdfan (other
+; programs use PawnIO too). First in the list so extracting it decompresses nothing else.
+Source: "{#PawnIoSetup}"; DestName: "PawnIO_setup.exe"; Flags: dontcopy noencryption
 Source: "{#MdfanExe}"; DestDir: "{app}"; DestName: "mdfan.exe"; Flags: ignoreversion
 Source: "{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RecoveryExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -77,6 +100,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [UninstallDelete]
 ; Written by the standalone updater's waiter after Setup exits.
 Type: files; Name: "{app}\update-result.txt"
+; Staged by PrepareToInstall and deleted after it ran; listed in case Setup was interrupted.
+Type: files; Name: "{app}\PawnIO_setup.exe"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\mdfan.exe"; IconFilename: "{app}\mdfan.ico"
@@ -95,6 +120,8 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nm
 var
   StartupFailed: Boolean;
   Maintenance: THandle;
+  // The PawnIO installer exited with ERROR_SUCCESS_REBOOT_REQUIRED.
+  PawnIoRestart: Boolean;
 
 function CreateMaintenanceMutex(Attributes: THandle; InitialOwner: Integer; Name: String): THandle;
   external 'CreateMutexW@kernel32.dll stdcall';
@@ -152,23 +179,6 @@ begin
   Result := not IsUpdate and not StartupFailed;
 end;
 
-function InitializeSetup(): Boolean;
-var
-  ResultCode: Integer;
-begin
-  Result := True;
-  // mdfan cannot reach the hardware without the PawnIO driver. HKLM64: the PawnIO installer is
-  // 64-bit, so its uninstall entry lives in the 64-bit registry view.
-  if not RegKeyExists(HKLM64, '{#PawnIoKey}') then begin
-    if not WizardSilent and not IsUpdate and (MsgBox('mdfan needs the free PawnIO driver, and it is not installed on this computer. '
-              + 'Install PawnIO first, then run this setup again.' + #13#10 + #13#10
-              + 'Open the PawnIO website (https://pawnio.eu) now?',
-              mbError, MB_YESNO) = IDYES) then
-      ShellExec('open', 'https://pawnio.eu', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
-    Result := False;
-  end;
-end;
-
 // The fixed Program Files destination. Both Setup and Uninstall compare {app} with this.
 function InstallDirMatches(): Boolean;
 begin
@@ -195,9 +205,174 @@ begin
     ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0));
 end;
 
+// Reads a version of one to four dot-separated decimal parts (each 0..65535, missing parts 0),
+// as in PawnIO's DisplayVersion "2.2.0.0". Anything else is unreadable: False.
+function ParseVersion(Text: String; var Version: Int64): Boolean;
+var
+  Parts: array of Integer;
+  I, Count, Digits: Integer;
+  C: Char;
+begin
+  Result := False;
+  Text := Trim(Text);
+  SetArrayLength(Parts, 4);
+  for I := 0 to 3 do Parts[I] := 0;
+  Count := 0;
+  Digits := 0;
+  for I := 1 to Length(Text) do begin
+    C := Text[I];
+    if C = '.' then begin
+      if (Digits = 0) or (Count = 3) then Exit;
+      Count := Count + 1;
+      Digits := 0;
+    end else if (C >= '0') and (C <= '9') then begin
+      Digits := Digits + 1;
+      if Digits > 5 then Exit;
+      Parts[Count] := Parts[Count] * 10 + (Ord(C) - Ord('0'));
+      if Parts[Count] > 65535 then Exit;
+    end else
+      Exit;
+  end;
+  if Digits = 0 then Exit;
+  Version := PackVersionComponents(Parts[0], Parts[1], Parts[2], Parts[3]);
+  Result := True;
+end;
+
+// What Setup does about the PawnIO driver: 'install' (missing), 'upgrade' (older than the
+// bundled installer, but new enough for it to upgrade in place) or '' (leave it as it is).
+// An unreadable installed version is never treated as old.
+function PawnIoAction(): String;
+var
+  Installed: String;
+  Have, Bundled, Floor: Int64;
+begin
+  Result := '';
+  if not RegKeyExists(HKLM64, '{#PawnIoKey}') then begin
+    Result := 'install';
+    Exit;
+  end;
+  Installed := '';
+  if not RegQueryStringValue(HKLM64, '{#PawnIoKey}', 'DisplayVersion', Installed) then
+    Installed := '';
+  if not ParseVersion(Installed, Have) then begin
+    Log('PawnIO is installed, but its version "' + Installed + '" is unreadable. Leaving it as it is.');
+    Exit;
+  end;
+  if not (ParseVersion('{#PawnIoVersion}', Bundled) and ParseVersion('{#PawnIoUpgradesFrom}', Floor)) then
+    RaiseException('Unreadable PawnIO versions in the installer.');
+  if ComparePackedVersion(Have, Bundled) >= 0 then
+    Log('PawnIO ' + Installed + ' is installed; the bundled {#PawnIoVersion} is not newer.')
+  else if ComparePackedVersion(Have, Floor) < 0 then
+    Log('PawnIO ' + Installed + ' is older than {#PawnIoUpgradesFrom}, which the bundled PawnIO '
+      + 'installer cannot upgrade in place. Leaving it as it is.')
+  else begin
+    Log('PawnIO ' + Installed + ' is older than the bundled {#PawnIoVersion}.');
+    Result := 'upgrade';
+  end;
+end;
+
+// The one line the Ready page shows about PawnIO, or '' when Setup leaves PawnIO alone.
+function PawnIoNote(): String;
+var
+  Action: String;
+begin
+  Action := PawnIoAction();
+  if Action = 'install' then
+    Result := 'Setup will install the free PawnIO driver (by namazso), which mdfan needs to reach the fans.'
+  else if Action = 'upgrade' then
+    Result := 'Setup will update the PawnIO driver (by namazso) to version {#PawnIoVersion}.'
+  else
+    Result := '';
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  Note: String;
+begin
+  Result := '';
+  if MemoDirInfo <> '' then Result := Result + MemoDirInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then Result := Result + MemoTasksInfo + NewLine + NewLine;
+  Note := PawnIoNote();
+  if Note <> '' then Result := Result + 'PawnIO driver:' + NewLine + Space + Note;
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := PawnIoRestart;
+end;
+
+// Installs or upgrades PawnIO with the bundled installer and waits for it. Returns '' when PawnIO
+// is now installed and current, otherwise why not. Runs only from PrepareToInstall, after an old
+// engine has stopped, so no mdfan process holds the driver.
+function SetUpPawnIo(Action: String): String;
+var
+  Staged, Params: String;
+  ResultCode, Show: Integer;
+  CreatedApp: Boolean;
+begin
+  Result := '';
+  Log('PawnIO: ' + Action + ' version {#PawnIoVersion} with the bundled installer.');
+  // {tmp} is writable by the user's unelevated programs. Run a copy from the installation
+  // folder instead, after the install-tree check and the hash check on that copy.
+  Staged := ExpandConstant('{app}\PawnIO_setup.exe');
+  CreatedApp := not DirExists(ExpandConstant('{app}'));
+  try
+    try
+      ExtractTemporaryFile('PawnIO_setup.exe');
+      if CreatedApp and not CreateDir(ExpandConstant('{app}')) then
+        Result := 'Setup could not create the installation folder for the PawnIO installer.'
+      else if not CopyFile(ExpandConstant('{tmp}\PawnIO_setup.exe'), Staged, False) then
+        Result := 'Setup could not prepare the bundled PawnIO installer.'
+      else if not TrustedInstallTree() then
+        Result := 'Setup could not verify that only administrators can change the PawnIO installer it prepared.'
+      else if CompareText(GetSHA256OfFile(Staged), '{#PawnIoSha256}') <> 0 then
+        Result := 'The bundled PawnIO installer is damaged (its SHA-256 does not match).'
+      else begin
+        Params := '-install';
+        Show := SW_SHOWNORMAL;
+        if WizardSilent then begin
+          Params := Params + ' -silent';
+          Show := SW_HIDE;
+        end;
+        if not Exec(Staged, Params, ExpandConstant('{app}'), Show, ewWaitUntilTerminated, ResultCode) then
+          Result := 'Setup could not start the PawnIO installer: ' + SysErrorMessage(ResultCode)
+        else begin
+          // PawnIO's installer returns Windows error codes; 3010 is success with a restart needed.
+          Log('PawnIO installer exit code: ' + IntToStr(ResultCode));
+          if ResultCode = 3010 then
+            PawnIoRestart := True
+          else if ResultCode <> 0 then
+            Result := 'The PawnIO installer failed with code ' + IntToStr(ResultCode) + ': '
+              + SysErrorMessage(ResultCode);
+        end;
+      end;
+    except
+      Result := 'Setup could not run the bundled PawnIO installer: ' + GetExceptionMessage;
+    end;
+  finally
+    if FileExists(Staged) and not DeleteFile(Staged) then
+      Log('Could not delete ' + Staged);
+    // Setup creates the folder again when it copies mdfan's files.
+    if CreatedApp then RemoveDir(ExpandConstant('{app}'));
+  end;
+  if Result = '' then begin
+    if not RegKeyExists(HKLM64, '{#PawnIoKey}') then
+      Result := 'The PawnIO installer finished, but PawnIO is still not installed.'
+    else if PawnIoAction() <> '' then
+      Result := 'The PawnIO installer finished, but PawnIO is still older than {#PawnIoVersion}.';
+  end;
+  if Result <> '' then begin
+    Log(Result);
+    Result := Result + ' mdfan needs the PawnIO driver, so nothing was installed. Install PawnIO from '
+      + 'https://pawnio.eu, then run this setup again.';
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  Action: String;
 begin
   Result := '';
   if not InstallDirMatches() then begin
@@ -223,6 +398,12 @@ begin
               + 'this setup again.';
   if PendingHandBack() then
     Result := 'Header hand-back is unconfirmed. Run the installed recovery tool before upgrading.';
+  // Install or upgrade PawnIO only now: an old engine has stopped and handed the fans back, and
+  // the new one starts after the files are copied (ssPostInstall).
+  if Result = '' then begin
+    Action := PawnIoAction();
+    if Action <> '' then Result := SetUpPawnIo(Action);
+  end;
   if Result <> '' then EndMaintenance();
 end;
 
@@ -265,7 +446,15 @@ begin
                 ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then begin
       StartupFailed := True;
       Log('Failed to start the updated engine. See ' + EngineLog);
-      if not WizardSilent and not IsUpdate then
+      if PawnIoRestart then
+        Log('The PawnIO installer asked for a restart, which the engine may need first.');
+      if not WizardSilent and not IsUpdate and PawnIoRestart then
+        MsgBox('mdfan was installed, but the engine could not start yet: the PawnIO driver needs a '
+             + 'restart of the computer first. After restarting, run "' + EngineExe + ' install" in '
+             + 'an administrator command prompt if mdfan still shows no engine. Details are in the '
+             + 'engine log: ' + EngineLog,
+             mbError, MB_OK)
+      else if not WizardSilent and not IsUpdate then
         MsgBox('mdfan was installed, but the engine could not be set up to start at logon, so the '
              + 'fans are not under mdfan''s control yet. Run "' + EngineExe + ' install" in an '
              + 'administrator command prompt to try again. What went wrong is in the engine log: '

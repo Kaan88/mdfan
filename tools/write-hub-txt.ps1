@@ -1,9 +1,15 @@
 # Source: mdhub tools/write-hub-txt.ps1 at commit 160c006
 <#
 .SYNOPSIS
-  Writes hub.txt, the one manifest every app's release carries for Hub (docs/launcher-plan.md 3.4,
-  grammar in crates/hub-core/src/manifest.rs). A release workflow calls this once, after the
-  release files exist, and uploads the result as an asset named hub.txt.
+  Writes hub.txt, the one manifest every app's release carries for Hub: plain `key: value` lines
+  (at most 128 lines and 16 KiB). First `hub: 1` (the format), `app`, `version`, `date` and
+  optional `notes` / `notes.file`; then, under the platform prefix (`windows-x86_64.`), `kind`,
+  and optionally `exe`, `uninstall`, `min` and `wait`; then one entry per release file with its
+  `url`, `sha256` and `size`, plus `silent` and `scope` for a setup. Hub's own manifest parser is
+  the authority on the grammar, and this script refuses anything it would reject.
+  docs/RELEASING.md lists what mdfan's hub.txt must contain. A release workflow
+  calls this once, after the release files exist, and uploads the result as an asset named
+  hub.txt.
 
 .EXAMPLE
   pwsh tools/write-hub-txt.ps1 -App sprawl -Repo sprawl -Version 1.0.5 -Notes "Faster scans." `

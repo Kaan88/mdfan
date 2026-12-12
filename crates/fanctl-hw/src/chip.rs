@@ -48,8 +48,12 @@ pub trait Chip {
     fn write(&self, channel: usize, raw: u8) -> Result<(), String>;
     /// Restore a saved header and hand control back to the BIOS.
     fn restore(&self, channel: usize, saved: &dyn Any) -> Result<(), String>;
-    /// Recovery after losing the saved state. Returns whether the header was manual.
-    fn release_to_auto(&self, channel: usize) -> Result<bool, String>;
+    /// Recovery after losing the saved state. Returns whether the header was manual. With
+    /// `recorded` (the header has a durable hand-back record) the firmware request transaction
+    /// runs even when the mode bit already reads automatic: an earlier attempt may have cleared
+    /// the bit and failed before completing the request. Without it a header in automatic mode
+    /// is left untouched.
+    fn release_to_auto(&self, channel: usize, recorded: bool) -> Result<bool, String>;
 }
 
 type Detector = for<'a> fn(&'a PawnDll) -> Result<Box<dyn Chip + 'a>, DetectError>;
@@ -83,11 +87,11 @@ pub fn confirm_auto(manual: Option<bool>) -> Result<(), String> {
     }
 }
 
-/// Hand back a header whose saved state is lost and confirm it. `Ok` only when the release
+/// Hand back a recorded header whose saved state is lost and confirm it. `Ok` only when the release
 /// transaction completed and a following read reports automatic mode; a mode bit that reads
 /// clear after a failed transaction does not prove the firmware request finished.
 pub fn release_confirmed(chip: &dyn Chip, channel: usize) -> Result<bool, String> {
-    let was_manual = chip.release_to_auto(channel)?;
+    let was_manual = chip.release_to_auto(channel, true)?;
     chip.confirm_auto(channel)?;
     Ok(was_manual)
 }

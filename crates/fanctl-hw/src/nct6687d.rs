@@ -384,26 +384,31 @@ impl<'a> Registers<'a> {
         })
     }
 
-    /// Hand a channel back to the BIOS: if its mode bit is set, clear it and
+    /// Hand a channel back to the BIOS: if its mode bit is set, clear it, then
     /// run the request handshake writing the *current* PWM command value
     /// back. Returns whether the channel was manual (and got switched).
     /// Built from the `:1362-1373` sequence with the saved value replaced by
-    /// the value read just before the switch.
-    pub fn release_to_auto(&self, index: usize) -> Result<bool, WriteError> {
+    /// the value read just before the switch. A `recorded` header gets the
+    /// request handshake even when its bit already reads clear, because an
+    /// earlier attempt may have cleared it and failed before COMPLETE.
+    pub fn release_to_auto(&self, index: usize, recorded: bool) -> Result<bool, WriteError> {
         if !self.is_nuvoton_vendor() {
             return Err(WriteError::NotNuvotonVendor);
         }
         let mode = self.ec_read_byte(FAN_CONTROL_MODE_REGISTER)?; // :1364
-        if !mode_bit_is_set(mode, index) {
-            return Ok(false); // already BIOS auto; nothing to write
+        let manual = mode_bit_is_set(mode, index);
+        if !manual && !recorded {
+            return Ok(false); // already BIOS auto and never taken; nothing to write
         }
         let current_pwm_command =
             self.ec_read_byte(FAN_PWM_COMMAND_FIRST + index as u16)?; // current value
-        self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_clear(mode, index))?; // :1367
+        if manual {
+            self.ec_write_byte(FAN_CONTROL_MODE_REGISTER, mode_bit_clear(mode, index))?; // :1367
+        }
         // START, the command and COMPLETE (:1368-1372) through the shared helper: a failed
         // command write still completes the request, and the error reaches the caller.
         self.request_pwm(|| Ok(self.ec_write_byte(FAN_PWM_COMMAND_FIRST + index as u16, current_pwm_command)?))?;
-        Ok(true)
+        Ok(manual)
     }
 }
 
@@ -459,8 +464,8 @@ impl Chip for Nct6687D<'_> {
         self.registers().restore_default_fan_control(channel, saved.pwm_command).map_err(|e| e.to_string())
     }
 
-    fn release_to_auto(&self, channel: usize) -> Result<bool, String> {
-        self.registers().release_to_auto(channel).map_err(|e| e.to_string())
+    fn release_to_auto(&self, channel: usize, recorded: bool) -> Result<bool, String> {
+        self.registers().release_to_auto(channel, recorded).map_err(|e| e.to_string())
     }
 }
 
@@ -720,10 +725,14 @@ mod recovery_tests {
     const BASE: u16 = 0xA20;
 
     fn release(ec: &mut FakeEc, index: usize) -> Result<bool, String> {
+        release_with(ec, index, false)
+    }
+
+    fn release_with(ec: &mut FakeEc, index: usize, recorded: bool) -> Result<bool, String> {
         let mut result = None;
         with_fake_ec(ec, |module| {
             let registers = Registers::new(LpcPort::attach(&module, 0x4e, 0x4f), BASE);
-            result = Some(registers.release_to_auto(index).map_err(|e| e.to_string()));
+            result = Some(registers.release_to_auto(index, recorded).map_err(|e| e.to_string()));
         });
         result.unwrap()
     }
@@ -776,6 +785,23 @@ mod recovery_tests {
         let mut ec = FakeEc::new(BASE);
         assert_eq!(release(&mut ec, 2), Ok(false));
         assert!(ec.writes.is_empty());
+    }
+
+    #[test]
+    fn a_recorded_header_in_automatic_mode_still_gets_a_completed_request() {
+        // After a release that cleared the bit and then failed, the retry must not stop at
+        // the clear bit: it runs START, the current command and COMPLETE again.
+        let mut ec = FakeEc::new(BASE);
+        ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)] = 0b0000_0001;
+        ec.memory[usize::from(FAN_PWM_COMMAND_FIRST) + 2] = 77;
+        assert_eq!(release_with(&mut ec, 2, true), Ok(false));
+        assert_eq!(ec.writes, [(2561, 128), (2602, 77), (2561, 64)]);
+        assert_eq!(ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)], 0b0000_0001, "other headers untouched");
+        // A recorded manual header: the full sequence.
+        let mut ec = FakeEc::new(BASE);
+        ec.memory[usize::from(FAN_CONTROL_MODE_REGISTER)] = 0b0000_0100;
+        assert_eq!(release_with(&mut ec, 2, true), Ok(true));
+        assert_eq!(ec.writes, [(2560, 0), (2561, 128), (2602, 0), (2561, 64)]);
     }
 }
 

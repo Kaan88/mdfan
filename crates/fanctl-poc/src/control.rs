@@ -393,7 +393,8 @@ pub fn run_release(
         Ok(())
     };
     let mut ledger = |index: usize, pending: bool| fanctl_core::ownership::mark_header(index, pending).map_err(|e| e.to_string());
-    let failures = release_selected(chip, board, &channels, &mut with_bus, &mut ledger, &refuse_if_fan_control_running)?;
+    let recorded = || fanctl_core::ownership::pending().map_err(|e| e.to_string());
+    let failures = release_selected(chip, board, &channels, &mut with_bus, &mut ledger, &recorded, &refuse_if_fan_control_running)?;
     if failures > 0 {
         return Err(format!(
             "{failures} release operation(s) failed — run `fanctl-poc release all` again \
@@ -409,13 +410,16 @@ type WithBus<'a> = dyn FnMut(&mut dyn FnMut()) -> Result<(), String> + 'a;
 /// The release batch and report of `run_release`, apart from the bus mutex and the registry.
 /// Every requested header is recorded before its release. A record is cleared only when the
 /// header's release transaction succeeded and a later readback reports automatic mode; a failed
-/// transaction keeps its record even if the mode bit already reads clear.
+/// transaction keeps its record even if the mode bit already reads clear. A header that already
+/// had a record (`recorded`, read before this run adds its own) gets the complete request
+/// transaction even in automatic mode; one without a record and in automatic mode is untouched.
 fn release_selected(
     chip: &dyn Chip,
     board: &BoardDescription,
     channels: &[usize],
     with_bus: &mut WithBus<'_>,
     ledger: &mut dyn FnMut(usize, bool) -> Result<(), String>,
+    recorded: &dyn Fn() -> Result<u32, String>,
     refuse: &dyn Fn() -> Result<(), String>,
 ) -> Result<usize, String> {
     let mut failures = 0;
@@ -425,13 +429,16 @@ fn release_selected(
     with_bus(&mut || {
         batch = (|| {
             refuse()?;
+            // Unreadable records: treat every header as recorded, so none skips its request.
+            let earlier = recorded().unwrap_or(u32::MAX);
             // Recovery can discover manual mode left by a previous version with no record.
             // Keep every requested header outstanding until its own readback succeeds.
             for &index in channels {
                 ledger(index, true)?;
             }
             for &index in channels {
-                released.push((index, chip.release_to_auto(index)));
+                let was_recorded = earlier & 1u32.checked_shl(index as u32).unwrap_or(0) != 0;
+                released.push((index, chip.release_to_auto(index, was_recorded)));
             }
             Ok(())
         })();
@@ -658,9 +665,17 @@ mod tests {
     }
 
     /// A chip whose release of `failing` clears the mode bit and then fails its PWM handshake.
+    /// Every request transaction it starts is logged as `(header, recorded)`.
     struct HalfRelease {
         manual: std::cell::Cell<u8>,
         failing: usize,
+        transactions: std::cell::RefCell<Vec<(usize, bool)>>,
+    }
+
+    impl HalfRelease {
+        fn new(manual: u8, failing: usize) -> Self {
+            HalfRelease { manual: std::cell::Cell::new(manual), failing, transactions: Default::default() }
+        }
     }
 
     impl Chip for HalfRelease {
@@ -676,8 +691,12 @@ mod tests {
         fn save(&self, _: usize) -> Result<SavedChannel, String> { unreachable!() }
         fn write(&self, _: usize, _: u8) -> Result<(), String> { unreachable!() }
         fn restore(&self, _: usize, _: &dyn std::any::Any) -> Result<(), String> { unreachable!() }
-        fn release_to_auto(&self, channel: usize) -> Result<bool, String> {
+        fn release_to_auto(&self, channel: usize, recorded: bool) -> Result<bool, String> {
             let was = self.manual.get() & (1 << channel) != 0;
+            if !was && !recorded {
+                return Ok(false);
+            }
+            self.transactions.borrow_mut().push((channel, recorded));
             self.manual.set(self.manual.get() & !(1 << channel));
             if channel == self.failing { Err("PWM command write failed after START".into()) } else { Ok(was) }
         }
@@ -685,27 +704,37 @@ mod tests {
 
     #[test]
     fn a_failed_release_transaction_keeps_its_record_even_when_the_mode_reads_automatic() {
-        let chip = HalfRelease { manual: std::cell::Cell::new(0b0000_0110), failing: 1 };
-        let mut records = 0b0000_0110u32;
+        let mut chip = HalfRelease::new(0b0000_0110, 1);
+        let records = std::cell::Cell::new(0b0000_0110u32);
         let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> { run(); Ok(()) };
         let mut ledger = |index: usize, pending: bool| -> Result<(), String> {
-            if pending { records |= 1 << index } else { records &= !(1 << index) }
+            records.set(if pending { records.get() | 1 << index } else { records.get() & !(1 << index) });
             Ok(())
         };
-        let failures = release_selected(&chip, TEST_BOARD, &[1, 2], &mut with_bus, &mut ledger, &|| Ok(())).unwrap();
+        let recorded = || Ok(records.get());
+        let failures = release_selected(&chip, TEST_BOARD, &[1, 2], &mut with_bus, &mut ledger, &recorded, &|| Ok(())).unwrap();
         assert_eq!(failures, 1);
         // Header 1 reads automatic, but its transaction failed: the record stays. Header 2 clears.
         assert_eq!(chip.manual.get(), 0);
-        assert_eq!(records, 0b0000_0010);
+        assert_eq!(records.get(), 0b0000_0010);
+
+        // The retry finds header 1 automatic but recorded: it completes a transaction before the
+        // record clears. Header 3, never recorded and automatic, is left alone.
+        chip.failing = 9;
+        chip.transactions.borrow_mut().clear();
+        let failures = release_selected(&chip, TEST_BOARD, &[1, 3], &mut with_bus, &mut ledger, &recorded, &|| Ok(())).unwrap();
+        assert_eq!(failures, 0);
+        assert_eq!(*chip.transactions.borrow(), [(1, true)]);
+        assert_eq!(records.get(), 0);
     }
 
     #[test]
     fn fan_control_refusal_happens_under_the_bus_before_any_record_or_write() {
-        let chip = HalfRelease { manual: std::cell::Cell::new(0b10), failing: 9 };
+        let chip = HalfRelease::new(0b10, 9);
         let mut held = false;
         let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> { held = true; run(); Ok(()) };
         let mut ledger = |_: usize, _: bool| -> Result<(), String> { panic!("no record change") };
-        let refused = release_selected(&chip, TEST_BOARD, &[1], &mut with_bus, &mut ledger, &|| Err("Fan Control".into()));
+        let refused = release_selected(&chip, TEST_BOARD, &[1], &mut with_bus, &mut ledger, &|| Ok(0), &|| Err("Fan Control".into()));
         assert_eq!(refused, Err("Fan Control".into()));
         assert!(held);
         assert_eq!(chip.manual.get(), 0b10);

@@ -592,12 +592,21 @@ begin
     Log('The recovery tool confirmed every header; PendingHeaders is clear.');
 end;
 
+// Whether the window was reopened after an update, as the next window start reads it
+// (crates/fanctl/src/update.rs, RELAUNCH_FILE).
+function RelaunchRecord: String;
+begin
+  Result := ExpandConstant('{app}\update-relaunch.txt');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Action: String;
   Stopped: Boolean;
 begin
   Result := '';
+  // Setup can call this again after a refusal (interactive mode): verify the tree again.
+  TreeTrusted := False;
   if not InstallDirMatches() then begin
     Result := 'mdfan requires the Program Files\mdfan installation folder.';
     Exit;
@@ -607,6 +616,10 @@ begin
     Exit;
   end;
   TreeTrusted := True;
+  // A reopen record from an earlier update must not speak for this attempt, which may still
+  // fail before the programs are replaced (it then leaves none; the waiter records the failure).
+  if FileExists(RelaunchRecord) and not DeleteFile(RelaunchRecord) then
+    Log('Could not delete ' + RelaunchRecord);
   if not BeginMaintenance() then begin
     Result := 'Another maintenance operation is already active. If no other mdfan setup or update '
       + 'is running, a program that is not running as an administrator holds the lock '
@@ -669,13 +682,6 @@ begin
   end;
 end;
 
-// Whether the window was reopened after an update, as the next window start reads it
-// (crates/fanctl/src/update.rs, RELAUNCH_FILE).
-function RelaunchRecord: String;
-begin
-  Result := ExpandConstant('{app}\update-relaunch.txt');
-end;
-
 // What Setup records when mdfan.exe --relaunch-unelevated could not record it itself. UTF-8, as
 // the window reads it: the reason can hold Windows' localized error text. The at= line makes each
 // attempt's record differ, so the window shows a repeated failure again. Written to a temporary
@@ -711,8 +717,13 @@ begin
   if not (IsUpdate and TreeTrusted) then Exit;
   Source := ExpandConstant('{log}');
   Dest := ExpandConstant('{app}\update-setup.log');
-  if (Source <> '') and (CompareText(Source, Dest) <> 0) and LoadStringFromLockedFile(Source, Text) then
-    SaveStringToFile(Dest, Text, False);
+  if (Source = '') or (CompareText(Source, Dest) = 0) then Exit;
+  // These lines reach only the staged log, which the waiter removes; they show while an update
+  // runs, and in the log of a Setup that was not started by the updater.
+  if not LoadStringFromLockedFile(Source, Text) then
+    Log('Could not read this log to copy it to ' + Dest)
+  else if not SaveStringToFile(Dest, Text, False) then
+    Log('Could not copy this log to ' + Dest);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -721,8 +732,6 @@ var
 begin
   if CurStep = ssPostInstall then begin
     EndMaintenance(); // All program files are now in place.
-    // A record from an earlier update must not speak for this one.
-    DeleteFile(RelaunchRecord);
     // Register the "mdfan engine" logon task and start the engine: hidden and waited, no
     // prompts (Setup is elevated already). --quiet reports through the exit code.
     if (not Exec(EngineExe, 'install --quiet', ExpandConstant('{app}'), SW_HIDE,

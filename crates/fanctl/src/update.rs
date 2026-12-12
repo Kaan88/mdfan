@@ -192,6 +192,12 @@ pub fn failed_update() -> Option<(String, String)> {
     Some((record_fingerprint(&text), message))
 }
 
+/// The message [`failed_update`] gives for `text`, without reading the installation folder.
+#[cfg(test)]
+pub fn failed_update_for_test(text: &str) -> Option<String> {
+    failed_update_message(text, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)
+}
+
 /// FNV-1a of the record; the waiter writes a timestamp into it, so each attempt differs.
 fn record_fingerprint(text: &str) -> String {
     let hash = text.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));

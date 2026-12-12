@@ -14,6 +14,7 @@ mod render {
     use fanctl_core::config::{Config, FunctionKind};
     use fanctl_core::configurations::{Configurations, Name};
     use fanctl_core::fancontrol_import;
+    use fanctl_core::status::EngineState;
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
 
@@ -169,6 +170,26 @@ mod render {
         app
     }
 
+    /// An engine that publishes but controls nothing (`EngineState::Failed`), with the message
+    /// the daemon writes for that case. No header is manual except `unconfirmed`, whose mode the
+    /// engine never reports as BIOS control.
+    fn not_controlling(message: &str, unconfirmed: Option<usize>, now: u64) -> FanApp {
+        let mut app = fresh_app();
+        let mut demo = DemoStatus::new(Config::example());
+        prime(&mut app, &mut demo, 62, now - 1000);
+        let mut block = demo.poll().unwrap();
+        block.unix_ms = now;
+        block.state = EngineState::Failed as u32;
+        block.set_message(message);
+        for (index, channel) in block.channels.iter_mut().enumerate() {
+            channel.manual = if unconfirmed == Some(index) { 2 } else { 0 };
+            channel.target_duty = f32::NAN;
+            channel.applied_duty = f32::NAN;
+        }
+        app.step_for_test(Some(block), now);
+        app
+    }
+
     #[test]
     #[ignore = "writes every screen's PNGs for visual review"]
     fn shots() {
@@ -221,6 +242,28 @@ mod render {
                     size,
                 );
 
+                // 4b. Overview (header recovery needed: an earlier process left SYS_FAN5 manual
+                // and its hand-back could not be confirmed at startup). The text is the daemon's.
+                let now = logic::unix_now_ms();
+                let mut recovery = not_controlling(
+                    "Recovery needed: exit mdfan from the tray, then run `fanctl-poc release all` as administrator. \
+                     No manual writes until then; retrying. Unconfirmed on BIOS control: SYS_FAN5 \
+                     (SYS_FAN5: header is still manual).",
+                    Some(6),
+                    now,
+                );
+                render(&mut recovery, Page::Overview, &format!("overview-recovery{tag}"), dark, &dir, size);
+
+                // 4c. Overview (the selected configuration could not be loaded at startup).
+                let now = logic::unix_now_ms();
+                let mut unavailable = not_controlling(
+                    "Configuration unavailable. mdfan controls no fan; every header reads BIOS control. \
+                     Default.toml: profile \"Case\": temperatures must strictly increase",
+                    None,
+                    now,
+                );
+                render(&mut unavailable, Page::Overview, &format!("overview-config-unavailable{tag}"), dark, &dir, size);
+
                 // 5. Curves (Case profile with 2 unsaved changes).
                 let now = logic::unix_now_ms();
                 let mut curves = fresh_app();
@@ -255,6 +298,11 @@ mod render {
                 setup_shots(&tag, dark, &dir, size);
                 configuration_shots(&store, &tag, dark, &dir, size);
                 render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);
+
+                // 8. Settings as the next window start shows a failed standalone update once.
+                let mut failed = fresh_app();
+                failed.show_update_record_for_test("version=9.9.9\r\nexit=1\r\n");
+                render(&mut failed, Page::Settings, &format!("settings-update-failed{tag}"), dark, &dir, size);
             }
         }
     }

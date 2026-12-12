@@ -518,6 +518,16 @@ impl FanApp {
 }
 
 #[cfg(test)]
+impl FanApp {
+    /// What `check_updates_at_start` shows when `update-result.txt` holds `record`.
+    pub fn show_update_record_for_test(&mut self, record: &str) {
+        self.settings.status = update::failed_update_for_test(record).expect("a failed-update record");
+        self.settings.error = true;
+        self.page = super::Page::Settings;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::demo::DemoStatus;

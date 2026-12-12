@@ -49,10 +49,13 @@ thread_local! {
     static TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static SCHEDULE: RefCell<TickSchedule> = const { RefCell::new(TickSchedule { last: None, due: None }) };
     static IN_TICK: Cell<bool> = const { Cell::new(false) };
-    static QUIT_REASON: Cell<&'static str> = const { Cell::new("exit from the tray") };
+    static QUIT_REASON: Cell<&'static str> = const { Cell::new("the message loop ended") };
+    /// How the stop was asked for; `None` until something asks.
+    static QUIT_KIND: Cell<Option<Stop>> = const { Cell::new(None) };
 }
 
-static CONTROL_FAILED: AtomicBool = AtomicBool::new(false);
+/// A header was still under manual control after the hand-back at shutdown.
+static HEADERS_LEFT_MANUAL: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// The taskbar restarted while the tray was in use: the next tick adds the icon again.
 static TRAY_RECREATE: AtomicBool = AtomicBool::new(false);
@@ -91,9 +94,46 @@ fn apply_requests(daemon: &mut Daemon<RealBoard>, now: Instant) {
     }
 }
 
-fn quit(reason: &'static str) {
-    QUIT_REASON.set(reason);
+/// Why the engine stops. A deliberate stop (the tray's Exit, `stop`/`uninstall`/Setup through
+/// the stop event or the uninstaller's message, the end of the session) exits 0 even when a
+/// header could not be handed back: the logon task restarts the engine after a failed exit
+/// (RestartOnFailure), and that restart would take the writer lease from the recovery tool or
+/// resume control after the user stopped it. The log, the status block and the HKLM
+/// `PendingHeaders` record carry an unconfirmed hand-back instead, and `stop`, `uninstall` and
+/// Setup check that record, not this exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Deliberate,
+    /// A panic in the window procedure or the control timer could not be armed.
+    Failed,
+}
+
+/// The process exit code. A panic out of the message loop, a failure, or a loop that ended
+/// without anything asking it to (`GetMessageW` failed) is 1, so the logon task restarts the
+/// engine; a deliberate stop is 0 whatever the hand-back result.
+fn exit_code(requested: Option<Stop>, loop_panicked: bool) -> u8 {
+    match (requested, loop_panicked) {
+        (Some(Stop::Deliberate), false) => 0,
+        _ => 1,
+    }
+}
+
+fn any_header_manual(block: &StatusBlock) -> bool {
+    block.channels.iter().any(|channel| channel.manual != 0)
+}
+
+/// Ends the message loop. A failure is sticky: a deliberate request after it does not turn
+/// the exit code back to 0, and its reason stays the one logged.
+fn quit(reason: &'static str, stop: Stop) {
+    record_quit(reason, stop);
     win::post_quit();
+}
+
+fn record_quit(reason: &'static str, stop: Stop) {
+    if QUIT_KIND.get() != Some(Stop::Failed) {
+        QUIT_REASON.set(reason);
+        QUIT_KIND.set(Some(stop));
+    }
 }
 
 /// Every fan back to the BIOS and `Stopped` published, once. Safe to call from the window
@@ -113,8 +153,8 @@ fn shutdown(reason: &str) {
     });
     match block {
         Some(Some(block)) => {
-            if block.channels.iter().any(|channel| channel.manual != 0) {
-                CONTROL_FAILED.store(true, Ordering::SeqCst);
+            if any_header_manual(&block) {
+                HEADERS_LEFT_MANUAL.store(true, Ordering::SeqCst);
             }
             publish(&block);
         }
@@ -182,7 +222,7 @@ fn tray_menu(hwnd: HWND) {
         Some(Choice::Open) => open_window(),
         Some(Choice::Pause) => request(Request::Pause),
         Some(Choice::Resume) => request(Request::Resume),
-        Some(Choice::Exit) => quit("exit from the tray"),
+        Some(Choice::Exit) => quit("exit from the tray", Stop::Deliberate),
         Some(Choice::Configuration(name)) => switch_from_tray(hwnd, &name),
         None => {}
     }
@@ -219,7 +259,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             // engine: end, which hands them back to the BIOS.
             log::write(&format!("the window procedure panicked on message 0x{message:04X}; stopping"));
             IN_TICK.set(false);
-            quit("the engine hit an error");
+            quit("the engine hit an error", Stop::Failed);
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
     }
@@ -235,7 +275,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         }
         MSG_PAUSE => request(Request::Pause),
         MSG_RESUME => request(Request::Resume),
-        MSG_EXIT => quit("stopped by the uninstaller"),
+        MSG_EXIT => quit("stopped by the uninstaller", Stop::Deliberate),
         WM_TRAY => match (lparam as u32) & 0xFFFF {
             WM_LBUTTONUP => open_window(),
             // The menu runs a modal loop; the tick timer keeps firing inside it.
@@ -254,7 +294,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         WM_ENDSESSION => {
             if wparam != 0 {
                 shutdown("Windows is ending the session");
-                quit("Windows is ending the session");
+                quit("Windows is ending the session", Stop::Deliberate);
             }
         }
         WM_CLOSE => {}
@@ -280,7 +320,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
 fn on_config_tick(hwnd: HWND) {
     if win::stop_requested() {
         shutdown("maintenance requested a stop");
-        quit("maintenance requested a stop");
+        quit("maintenance requested a stop", Stop::Deliberate);
         return;
     }
     if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
@@ -493,12 +533,19 @@ pub fn run() -> ExitCode {
     win::kill_timer(hwnd, CONFIG_TIMER);
     let reason = if outcome.is_err() { "the engine hit an error" } else { QUIT_REASON.get() };
     shutdown(reason);
+    let code = exit_code(QUIT_KIND.get(), outcome.is_err());
+    if code == 0 && HEADERS_LEFT_MANUAL.load(Ordering::SeqCst) {
+        // Exit 0 so the logon task does not restart the engine before the recovery tool runs.
+        log::write("exiting with code 0 (a deliberate stop) although a header is unconfirmed on BIOS control; run `fanctl-poc release all` as administrator");
+    } else if code != 0 {
+        log::write(&format!("exiting with code {code} ({reason}); the logon task may restart the engine"));
+    }
     if let Some(mut tray) = TRAY.with_borrow_mut(Option::take) {
         tray.remove();
     }
     win::destroy_window(hwnd);
     log::flush();
-    if outcome.is_err() || CONTROL_FAILED.load(Ordering::SeqCst) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    ExitCode::from(code)
 }
 
 fn checked_interval(cached: &Cell<u32>, ms: u32, arm: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
@@ -512,9 +559,8 @@ fn checked_interval(cached: &Cell<u32>, ms: u32, arm: impl FnOnce() -> std::io::
 fn timer_failed(error: std::io::Error) {
     let reason = "the control timer could not be armed";
     log::write(&format!("{reason}: {error}"));
-    CONTROL_FAILED.store(true, Ordering::SeqCst);
     shutdown(reason);
-    quit(reason);
+    quit(reason, Stop::Failed);
 }
 
 fn arm_tick_timer(hwnd: HWND, ms: u32) -> bool {
@@ -628,5 +674,34 @@ mod tests {
             checked_interval(&cache, 500, || Ok(())).unwrap();
             assert_eq!(cache.get(), 500);
         }
+    }
+
+    #[test]
+    fn only_a_failure_exits_non_zero_so_the_logon_task_never_undoes_a_deliberate_stop() {
+        // A deliberate stop with a header left manual: the hand-back result is not an input.
+        let mut block = StatusBlock::default();
+        block.channels[0].manual = 1;
+        assert!(any_header_manual(&block));
+        assert_eq!(exit_code(Some(Stop::Deliberate), false), 0);
+        // A deliberate stop with every header handed back.
+        assert!(!any_header_manual(&StatusBlock::default()));
+        assert_eq!(exit_code(Some(Stop::Deliberate), false), 0);
+        // A panic: out of the message loop, or caught in the window procedure.
+        assert_eq!(exit_code(Some(Stop::Deliberate), true), 1);
+        assert_eq!(exit_code(None, true), 1);
+        assert_eq!(exit_code(Some(Stop::Failed), false), 1);
+        // The control timer could not be armed (Stop::Failed), or the loop ended unasked.
+        assert_eq!(exit_code(None, false), 1);
+    }
+
+    #[test]
+    fn a_failure_stays_the_reason_after_a_later_deliberate_request() {
+        // Thread-locals: this test thread starts with nothing recorded.
+        record_quit("exit from the tray", Stop::Deliberate);
+        assert_eq!((QUIT_KIND.get(), QUIT_REASON.get()), (Some(Stop::Deliberate), "exit from the tray"));
+        record_quit("the control timer could not be armed", Stop::Failed);
+        record_quit("Windows is ending the session", Stop::Deliberate);
+        assert_eq!(QUIT_REASON.get(), "the control timer could not be armed");
+        assert_eq!(exit_code(QUIT_KIND.get(), false), 1);
     }
 }

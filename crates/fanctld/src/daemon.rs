@@ -119,8 +119,9 @@ pub trait Board {
     fn fan_control_running(&mut self) -> Option<bool>;
     /// Under the bus lock, hand back every header an earlier process recorded in the durable
     /// pending mask: release it to automatic mode, confirm that by readback, then clear its
-    /// record. One outcome per recorded index; `Err` when the mask or the bus was unavailable.
-    fn reconcile_recorded(&mut self) -> Result<Reconciled, String>;
+    /// record. With records present, Fan Control is checked under the lock first; while it runs
+    /// or cannot be ruled out nothing is written. One outcome per recorded index.
+    fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError>;
 }
 
 /// Why a manual write did not happen.
@@ -141,11 +142,22 @@ impl From<String> for WriteFailure {
 /// One outcome per header index found in the durable pending mask.
 pub type Reconciled = Vec<(usize, Result<(), String>)>;
 
+/// Why reconciliation did not hand anything back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileError {
+    /// Not attempted, nothing written; retried later (Fan Control running or not ruled out).
+    Deferred(String),
+    /// The recovery records could not be read.
+    Failed(String),
+}
+
 /// Hand-back records left by an earlier engine or recovery run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Recovery {
     /// Not checked yet: nothing is written before the first check.
     Unchecked,
+    /// The check was deferred for this reason; still nothing is written, and it is retried.
+    Waiting(String),
     Clear,
     /// These header bits could not be confirmed on BIOS control: no manual writes at all.
     Needed { headers: u32, why: String },
@@ -466,7 +478,8 @@ impl<B: Board> Daemon<B> {
         self.last_recovery_try = Some(now);
         let count = self.description.map_or(0, |board| board.headers.len());
         let next = match self.board.reconcile_recorded() {
-            Err(error) => Recovery::Needed { headers: (0..count).fold(0, |mask, index| mask | (1 << index)), why: error },
+            Err(ReconcileError::Deferred(why)) => Recovery::Waiting(why),
+            Err(ReconcileError::Failed(error)) => Recovery::Needed { headers: (0..count).fold(0, |mask, index| mask | (1 << index)), why: error },
             Ok(outcomes) => {
                 let mut headers = 0u32;
                 let mut why = None;
@@ -489,6 +502,7 @@ impl<B: Board> Daemon<B> {
         if next != self.recovery {
             match &next {
                 Recovery::Needed { .. } => (self.log)(&format!("{}; no manual writes until it is confirmed", self.recovery_text(&next))),
+                Recovery::Waiting(why) => (self.log)(&format!("headers recorded by an earlier process not checked yet ({why}); no manual writes until then")),
                 Recovery::Clear if self.recovery != Recovery::Unchecked => (self.log)("recorded headers confirmed on BIOS control"),
                 _ => {}
             }
@@ -833,14 +847,18 @@ impl<B: Board> Daemon<B> {
             // One more try each: a busy bus is the usual cause.
             failures = self.release_all(now);
         }
-        if matches!(self.recovery, Recovery::Needed { .. }) && self.description.is_some() {
+        if self.recovery != Recovery::Clear && self.description.is_some() {
             self.reconcile(now);
         }
         let unresolved = match &self.recovery { Recovery::Needed { headers, .. } => *headers, _ => 0 };
         failures += unresolved.count_ones() as usize;
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
-        if failures == 0 {
+        if let Recovery::Waiting(deferred) = &self.recovery {
+            let text = format!("{why}; headers recorded by an earlier process were not checked ({deferred}): run `fanctl-poc release all` with Fan Control closed");
+            self.block.set_message(&text);
+            (self.log)(&text);
+        } else if failures == 0 {
             self.block.set_message(&format!("{why}; all headers taken by this engine were released to the BIOS"));
             (self.log)(&format!("stopped ({why}); all headers taken by this engine were released to the BIOS"));
         } else {
@@ -876,7 +894,10 @@ impl<B: Board> Daemon<B> {
             _ if unresolved != 0 => (EngineState::Failed, recovery),
             Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. mdfan controls no fan; {} {}",
                 bios, self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
-            Mode::Starting => (EngineState::Starting, "Waiting for the first control tick".into()),
+            Mode::Starting => (EngineState::Starting, match &self.recovery {
+                Recovery::Waiting(why) => format!("Checking headers recorded by an earlier process: {why}. No manual writes until then."),
+                _ => "Waiting for the first control tick".into(),
+            }),
             Mode::Controlling => match (&self.config_error, recent_error) {
                 // A write or hand-back failure is more urgent than a refused file: show both.
                 (Some(config), Some(error)) => (EngineState::Running, format!("{error}. The configuration was also refused: {config}")),
@@ -1070,11 +1091,18 @@ mod tests {
             self.ops.push(Op::Restore(channel, *saved));
             Ok(())
         }
-        fn reconcile_recorded(&mut self) -> Result<Reconciled, String> {
+        fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError> {
             if self.records_unreadable {
-                return Err("reading recovery records: access denied".into());
+                return Err(ReconcileError::Failed("reading recovery records: access denied".into()));
             }
             let recorded = self.recorded;
+            if recorded != 0 {
+                match self.fan_control_running() {
+                    Some(false) => {}
+                    Some(true) => return Err(ReconcileError::Deferred("Fan Control is running".into())),
+                    None => return Err(ReconcileError::Deferred("the process scan was incomplete".into())),
+                }
+            }
             Ok((0..32).filter(|index| recorded & (1 << index) != 0).map(|index| {
                 if self.reconcile_fails & (1 << index) != 0 {
                     return (index, Err("could not read header control mode".to_string()));
@@ -2077,5 +2105,34 @@ mod tests {
         assert!(copy.value(slot, 0, false).is_nan(), "{}", copy.value(slot, 0, false));
         // The live status keeps its display fallback.
         assert_eq!(run.daemon.block.sensors[gpu_average].value, 100.0);
+    }
+
+    #[test]
+    fn recorded_headers_are_not_touched_while_fan_control_runs() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, manual: 1 << 6, fan_control: true, ..warm() });
+        for _ in 0..12 {
+            let status = run.tick();
+            assert_ne!(status.state(), EngineState::Failed, "{}", status.message());
+            assert!(!status.message().starts_with("Recovery needed"), "{}", status.message());
+        }
+        assert!(run.ops().is_empty(), "no hand-back write while Fan Control runs");
+        assert_eq!(run.board().recorded, 1 << 6);
+        assert_eq!(logged("not checked yet (Fan Control is running)"), 1);
+        // Fan Control exits: the next retry hands the header back, then control starts.
+        run.board().fan_control = false;
+        run.ticks(6);
+        let ops = run.ops();
+        assert_eq!(ops.first(), Some(&Op::Release(6)), "{ops:?}");
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+    }
+
+    #[test]
+    fn an_unknown_process_scan_also_defers_the_hand_back() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, scan_fails_after: Some(0), ..warm() });
+        run.ticks(6);
+        assert!(run.ops().is_empty());
+        assert_eq!(run.board().recorded, 1 << 6);
+        let block = *run.daemon.shutdown("test");
+        assert!(block.message().contains("not checked (the process scan was incomplete)"), "{}", block.message());
     }
 }

@@ -10,7 +10,7 @@ use fanctl_hw::gpu_temp::GpuTemp;
 use fanctl_hw::isa_mutex::IsaBusMutex;
 use fanctl_hw::pawnio::{PawnDll, PawnError};
 
-use crate::daemon::{Board, Reconciled, WriteFailure};
+use crate::daemon::{Board, ReconcileError, Reconciled, WriteFailure};
 use crate::procs;
 
 /// LHM holds the ISA bus mutex 100 ms around detection.
@@ -103,11 +103,21 @@ impl Board for RealBoard {
         self.processes.is_running(FAN_CONTROL_EXE)
     }
 
-    fn reconcile_recorded(&mut self) -> Result<Reconciled, String> {
+    fn reconcile_recorded(&mut self) -> Result<Reconciled, ReconcileError> {
         // The writer lease is held for the whole engine run, so no other mdfan writer changes
         // the mask or these headers meanwhile.
-        let _guard = self.isa.lock(RESTORE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        let mask = fanctl_core::ownership::pending().map_err(|error| format!("reading recovery records: {error}"))?;
+        let _guard = self.isa.lock(RESTORE_MUTEX_MS)
+            .map_err(|error| ReconcileError::Failed(format!("the bus is busy: {error}")))?;
+        let mask = fanctl_core::ownership::pending()
+            .map_err(|error| ReconcileError::Failed(format!("reading recovery records: {error}")))?;
+        // Like a first manual write: never while Fan Control runs or cannot be ruled out.
+        if mask != 0 {
+            match self.processes.is_running(FAN_CONTROL_EXE) {
+                Some(false) => {}
+                Some(true) => return Err(ReconcileError::Deferred("Fan Control is running".into())),
+                None => return Err(ReconcileError::Deferred("the process scan was incomplete".into())),
+            }
+        }
         Ok((0..32).filter(|index| mask & (1 << index) != 0).map(|index| {
             let outcome = if index >= self.chip.channel_count() {
                 Err("not a header of this chip".to_string())

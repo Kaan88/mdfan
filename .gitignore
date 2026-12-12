@@ -17,3 +17,6 @@
 
 # Installer build output (tools/build-installer.ps1; the .iss's OutputDir, relative to it).
 /installer/dist/
+
+# PawnIO installer downloaded and verified by tools/get-pawnio.ps1 (pinned in installer/pawnio.ini).
+/installer/cache/

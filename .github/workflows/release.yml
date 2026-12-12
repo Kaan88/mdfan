@@ -31,6 +31,8 @@ jobs:
         shell: pwsh
         run: choco install innosetup --yes --no-progress
 
+      # Also downloads the PawnIO installer pinned in installer/pawnio.ini (tools/get-pawnio.ps1)
+      # and fails unless its size and SHA-256 match; ISCC checks the hash once more.
       - name: Build the installer
         shell: pwsh
         run: ./tools/build-installer.ps1 -AppVersion $env:MDFAN_VERSION

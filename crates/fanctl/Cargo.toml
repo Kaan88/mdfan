@@ -18,7 +18,7 @@ mdshared-ui = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 toml = "1.2.3"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",

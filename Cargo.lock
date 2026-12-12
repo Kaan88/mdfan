@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "fanctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "fanctl-core",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "fanctl-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -752,14 +752,14 @@ dependencies = [
 
 [[package]]
 name = "fanctl-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fanctl-core",
 ]
 
 [[package]]
 name = "fanctl-hw"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fanctl-core",
  "libloading 0.9.1",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "fanctl-poc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "embed-resource",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "fanctld"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "fanctl-core",

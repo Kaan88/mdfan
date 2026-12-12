@@ -51,6 +51,8 @@ pub enum PawnError {
     LoaderPolicy(std::io::Error),
     /// The resolved DLL, or a folder above it, can be changed by non-administrators.
     Unprotected(PathBuf, String),
+    /// The DLL's permissions could not be read, so its protection is unknown.
+    ProtectionUnchecked(PathBuf, String),
     DllLoad(libloading::Error),
     Symbol(&'static str, libloading::Error),
     Call { function: &'static str, hr: HRESULT },
@@ -66,7 +68,12 @@ impl std::fmt::Display for PawnError {
             PawnError::LoaderPolicy(e) => write!(f, "cannot restrict DLL search to System32: {e}"),
             PawnError::Unprotected(path, why) => write!(
                 f,
-                "{} is not protected from changes by non-administrators, so mdfan will not load it ({why}). Reinstall PawnIO into Program Files",
+                "{} can be changed by non-administrators, so mdfan will not load it ({why}). Reinstall PawnIO into its default Program Files folder",
+                path.display()
+            ),
+            PawnError::ProtectionUnchecked(path, why) => write!(
+                f,
+                "the permissions of {} could not be checked, so mdfan will not load it ({why})",
                 path.display()
             ),
             PawnError::DllLoad(e) => write!(f, "failed to load PawnIOLib.dll: {e}"),
@@ -99,6 +106,13 @@ fn dll_path() -> Option<PathBuf> {
     }
     let fallback = Path::new(FALLBACK_DLL_PATH);
     fallback.is_file().then(|| fallback.to_path_buf())
+}
+
+fn protection_error(path: &Path, error: crate::protect::ProtectionError) -> PawnError {
+    match error {
+        crate::protect::ProtectionError::Refused(why) => PawnError::Unprotected(path.to_owned(), why),
+        crate::protect::ProtectionError::Unchecked(why) => PawnError::ProtectionUnchecked(path.to_owned(), why),
+    }
 }
 
 /// Read `InstallLocation` from `HKLM\...\Uninstall\PawnIO` (REG_SZ).
@@ -145,7 +159,7 @@ impl PawnDll {
         crate::gpu_temp::restrict_dll_search().map_err(PawnError::LoaderPolicy)?;
         let path = dll_path().ok_or(PawnError::NotInstalled)?;
         // An elevated process must not load a library an ordinary user could replace.
-        crate::protect::verify_protected_file(&path).map_err(|why| PawnError::Unprotected(path.clone(), why.to_string()))?;
+        crate::protect::verify_protected_file(&path).map_err(|error| protection_error(&path, error))?;
         let library =
             unsafe { Library::new(&path) }.map_err(PawnError::DllLoad)?;
         unsafe {
@@ -386,4 +400,16 @@ pub(crate) fn with_fake_ec(ec: &mut FakeEc, run: impl FnOnce(PawnModule<'_>)) {
         _library: libloading::os::windows::Library::this().unwrap().into(),
     };
     run(PawnModule { dll: &dll, handle: (ec as *mut FakeEc).cast() });
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_library_and_a_failed_check_are_reported_differently() {
+    use crate::protect::ProtectionError;
+    let path = Path::new(r"C:\Program Files\PawnIO\PawnIOLib.dll");
+    let refused = protection_error(path, ProtectionError::Refused("Untrusted write access on C:\\Program Files\\PawnIO".into())).to_string();
+    assert!(refused.contains("can be changed by non-administrators") && refused.contains("Reinstall PawnIO"), "{refused}");
+    let unchecked = protection_error(path, ProtectionError::Unchecked("Access is denied.".into())).to_string();
+    assert!(unchecked.contains("could not be checked") && unchecked.contains("Access is denied."), "{unchecked}");
+    assert!(!unchecked.contains("non-administrators") && !unchecked.contains("Reinstall"), "{unchecked}");
 }

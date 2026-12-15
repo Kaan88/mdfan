@@ -4,6 +4,9 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Add timed Trigger, idle/load Auto, multi-input Mix with Sum and Subtract, proportional Sync and Offset, subtracting sensor mixes and `.sensor` files. Curve averages now round down. Existing Auto profiles keep their original controller.
+- Import recognized Fan Control percentage Trigger, Auto, Max mix, Follow offsets and Offset sensors. Report unsupported or unresolved inputs instead of assigning partial mixes.
+
 - Choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix when adding a curve. Add signed Offset and numbered File sensors, with automatic full duty when a required file is missing or stale.
 - Recover recorded NVIDIA fans by GPU UUID after a same-boot engine restart and log policy transitions (#26).
 - Add opt-in NVIDIA GPU 0 fan control on direct GPU curves. A zero command returns control to the driver for native Fan Stop on supported cards.

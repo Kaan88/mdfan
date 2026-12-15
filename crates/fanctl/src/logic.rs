@@ -1122,8 +1122,8 @@ fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
 /// How a derived sensor's kind is written: "Time average \u{b7} 20 s", "Mix \u{b7} maximum".
 pub fn sensor_kind_text(kind: &SensorKind) -> String {
     match kind {
-        SensorKind::Offset { degrees, .. } => format!("Offset · {degrees:+} °C"),
-        SensorKind::File { slot } => format!("File · {slot}.txt"),
+        SensorKind::Offset { degrees, proportional, .. } => format!("Offset · {degrees:+} {}", if *proportional { "%" } else { "°C" }),
+        SensorKind::File { slot } => format!("File · slot {slot}"),
         SensorKind::TimeAverage { time_window_seconds, .. } => {
             format!("Time average \u{b7} {time_window_seconds} s")
         }
@@ -1144,6 +1144,7 @@ pub fn mix_function_text(f: MixFunction) -> &'static str {
         MixFunction::Delta => "delta",
         MixFunction::Avg => "average",
         MixFunction::Sum => "sum",
+        MixFunction::Subtract => "subtract",
     }
 }
 
@@ -1238,7 +1239,7 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
     }
     text.push(' ');
     if let SensorKind::File { slot } = sensor.kind {
-        text.push_str(&format!(r"Read °C from %APPDATA%\mdfan\sensors\{slot}.txt. Refresh within 5 seconds; a missing or invalid reading triggers full duty."));
+        text.push_str(&format!(r"Read °C from %APPDATA%\mdfan\sensors\{slot}.sensor or {slot}.txt (one only). Refresh within 5 seconds; a missing or invalid reading triggers full duty."));
         return Some(text);
     }
     text.push_str(match &sensor.kind {
@@ -1256,6 +1257,7 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
             MixFunction::Avg => "It sits between its inputs.",
             MixFunction::Delta => "It is the spread between its warmest and its coolest input.",
             MixFunction::Sum => "It is the sum of its inputs.",
+            MixFunction::Subtract => "Subtracts the remaining inputs from the first, down to zero.",
         },
     });
     Some(text)

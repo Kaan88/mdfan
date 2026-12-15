@@ -162,7 +162,7 @@ pub(crate) fn resolve_sensor_slot(name: &str, sensors: &[SensorState]) -> Option
 
 enum SensorExec {
     File(usize),
-    Offset(Option<usize>, i16),
+    Offset(Option<usize>, f64, bool),
     Windowed {
         source_slot: Option<usize>,
         sample_count: usize,
@@ -194,7 +194,7 @@ impl SensorState {
     ) -> Self {
         let exec = match &kind {
             SensorKind::File { slot } => SensorExec::File(usize::from(*slot).wrapping_sub(1)),
-            SensorKind::Offset { source, degrees } => SensorExec::Offset(resolve_sensor_slot(source, earlier), *degrees),
+            SensorKind::Offset { source, degrees, proportional } => SensorExec::Offset(resolve_sensor_slot(source, earlier), *degrees, *proportional),
             SensorKind::TimeAverage {
                 source,
                 time_window_seconds,
@@ -242,9 +242,11 @@ impl SensorState {
         match &mut self.exec {
             SensorExec::File(slot) => files.get(*slot).copied().flatten()
                 .filter(|v| (0.0..=150.0).contains(v)).map(f64::from),
-            SensorExec::Offset(slot, degrees) => {
+            SensorExec::Offset(slot, degrees, proportional) => {
                 let temp = values.get((*slot)?)?.as_ref()?;
-                Some(if *temp >= TEMP_FAILSAFE { *temp } else { (*temp + f64::from(*degrees)).clamp(0.0, 150.0) })
+                // CoolerControl custom_sensors_repo.rs::process_scale_offset; keep critical input latched.
+                let adjustment = if *proportional { *temp * *degrees / 100.0 } else { *degrees };
+                Some(if *temp >= TEMP_FAILSAFE { *temp } else { (*temp + adjustment).clamp(0.0, 150.0) })
             }
             SensorExec::Windowed {
                 source_slot,
@@ -293,6 +295,7 @@ impl SensorState {
                     MixFunction::Delta => mix_delta(scratch),
                     MixFunction::Avg => mix_avg(scratch),
                     MixFunction::Sum => mix_sum(scratch),
+                    MixFunction::Subtract => (scratch.first()? - scratch[1..].iter().sum::<f64>()).clamp(0., 150.),
                 })
             }
         }

@@ -293,7 +293,7 @@ mod render {
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
                 if tag == "-min-dark" {
-                    for (kind, name) in [(2, "linear"), (3, "trigger"), (6, "mix")] {
+                    for (kind, name) in [(2, "linear"), (3, "trigger"), (4, "auto"), (5, "sync"), (6, "mix")] {
                         let mut typed = fresh_app();
                         typed.go_to_page(Page::Curves);
                         typed.add_for_test(T::AddCurve, kind);

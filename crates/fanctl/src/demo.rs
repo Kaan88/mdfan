@@ -230,6 +230,7 @@ impl DemoStatus {
                                     - scratch.iter().copied().fold(f32::INFINITY, f32::min)
                             }
                             MixFunction::Avg => scratch.iter().sum::<f32>() / scratch.len() as f32,
+                            MixFunction::Subtract => (scratch[0] - scratch[1..].iter().sum::<f32>()).clamp(0.0, 150.0),
                             MixFunction::Sum => scratch.iter().sum::<f32>().clamp(0.0, 150.0),
                         }
                     }

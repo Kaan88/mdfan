@@ -168,12 +168,12 @@ fn draw_editor(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, wi
 
         }
         let (label, unit) = match app.dds[2].selected() {
-            Some(3) => ("Offset", "°C"), Some(4) => ("File slot", ""), _ => ("Window", "s"),
+            Some(3) => ("Offset", "°C"), Some(5) => ("Offset", "%"), Some(4) => ("File slot", ""), _ => ("Window", "s"),
         };
         p.text(Face::Ui, 13.0, inner.x, l.s_window.cy(), label, pal.muted, 120.0);
         app.draw_number(p, T::SensorWindow, l.s_window, caret_on, window_focused, false);
         ui::unit(p, &pal, l.s_window, unit);
-        if l.s_window_hint.w > 0.0 {
+        if l.s_window_hint.w > 0.0 && matches!(app.dds[2].selected(), Some(0 | 1)) {
             p.text(
                 Face::Ui,
                 11.5,

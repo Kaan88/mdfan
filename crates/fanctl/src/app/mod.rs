@@ -116,6 +116,7 @@ pub enum T {
     CurveFirst,
     CurveSecond,
     CurveOperation,
+    CurveExtra,
     CurveValue(usize),
     DuplicateCurve,
     DeleteCurve,
@@ -198,7 +199,7 @@ const RESPONSE: [T; 8] =
     [T::DevUp, T::DelayUp, T::StepUp, T::DevDown, T::DelayDown, T::StepDown, T::SkipUp, T::SkipDown];
 /// Every number field: the point editor's two, the response's eight, the sensor's window, and
 /// each header's minimum.
-const NUMBERS: [T; 15 + CHANNEL_COUNT] = {
+const NUMBERS: [T; 18 + CHANNEL_COUNT] = {
     let fixed = [
         T::PointTemp,
         T::PointDuty,
@@ -212,7 +213,7 @@ const NUMBERS: [T; 15 + CHANNEL_COUNT] = {
         T::SkipDown,
         T::SensorWindow,
     ];
-    let mut targets = [T::ChanMin(0); 15 + CHANNEL_COUNT];
+    let mut targets = [T::ChanMin(0); 18 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
@@ -234,7 +235,7 @@ const HISTORY_METRIC_SLOT: usize = PROFILE_PICKER_SLOT + 1;
 const HISTORY_RANGE_SLOT: usize = HISTORY_METRIC_SLOT + 1;
 const SETUP_PROFILE_SLOT: usize = HISTORY_RANGE_SLOT + 1;
 const CONFIG_LIST_SLOT: usize = SETUP_PROFILE_SLOT + 1;
-const DROPDOWNS: [T; CONFIG_LIST_SLOT + 6] = {
+const DROPDOWNS: [T; CONFIG_LIST_SLOT + 7] = {
     let fixed = [
         T::InputDd,
         T::ResponseKind,
@@ -243,7 +244,7 @@ const DROPDOWNS: [T; CONFIG_LIST_SLOT + 6] = {
         T::MixFn,
         T::AddSource,
     ];
-    let mut targets = [T::ChanProfile(0); CONFIG_LIST_SLOT + 6];
+    let mut targets = [T::ChanProfile(0); CONFIG_LIST_SLOT + 7];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
@@ -263,6 +264,7 @@ const DROPDOWNS: [T; CONFIG_LIST_SLOT + 6] = {
     targets[CONFIG_LIST_SLOT + 3] = T::CurveFirst;
     targets[CONFIG_LIST_SLOT + 4] = T::CurveSecond;
     targets[CONFIG_LIST_SLOT + 5] = T::CurveOperation;
+    targets[CONFIG_LIST_SLOT + 6] = T::CurveExtra;
     targets
 };
 /// Text fields in slot order.
@@ -286,7 +288,7 @@ const TEXTS: [T; 4 + CHANNEL_COUNT] = {
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
-const NUM_TIMERS: [&str; 15 + CHANNEL_COUNT] = [
+const NUM_TIMERS: [&str; 18 + CHANNEL_COUNT] = [
     "curve-point-temp",
     "curve-point-duty",
     "resp-dev-up",
@@ -314,7 +316,7 @@ const NUM_TIMERS: [&str; 15 + CHANNEL_COUNT] = [
     "chan-min-13",
     "chan-min-14",
     "chan-min-15",
-    "curve-low", "curve-low-duty", "curve-high", "curve-high-duty",
+    "curve-low", "curve-low-duty", "curve-high", "curve-high-duty", "curve-response", "curve-step", "curve-deadband",
 ];
 const TXT_TIMERS: [&str; 4 + CHANNEL_COUNT] = [
     "sensor-name",
@@ -352,6 +354,7 @@ impl T {
             | T::CurveFirst
             | T::CurveSecond
             | T::CurveOperation
+            | T::CurveExtra
             | T::CurveValue(_)
             | T::DuplicateCurve
             | T::DeleteCurve
@@ -430,6 +433,7 @@ impl T {
             T::CurveFirst => CONFIG_LIST_SLOT + 3,
             T::CurveSecond => CONFIG_LIST_SLOT + 4,
             T::CurveOperation => CONFIG_LIST_SLOT + 5,
+            T::CurveExtra => CONFIG_LIST_SLOT + 6,
             T::ProfilePicker => PROFILE_PICKER_SLOT,
             T::HistoryMetric => HISTORY_METRIC_SLOT,
             T::HistoryRange => HISTORY_RANGE_SLOT,
@@ -621,7 +625,7 @@ impl FanApp {
             (0..DROPDOWNS.len()).map(|_| Dropdown::new(Vec::<(usize, String)>::new(), 0)).collect();
         dds[1] = Dropdown::new(vec![(0, "Smoothed"), (1, "Direct")], 0);
         dds[2] = Dropdown::new(curve_types::SENSOR_TYPES, 0);
-        dds[4] = Dropdown::new(vec![(0, "Minimum"), (1, "Maximum"), (2, "Delta"), (3, "Average"), (4, "Sum")], 3);
+        dds[4] = Dropdown::new(vec![(0, "Minimum"), (1, "Maximum"), (2, "Delta"), (3, "Average"), (4, "Sum"), (5, "Subtract")], 3);
         dds[T::HistoryMetric.dd_slot().unwrap()] = Dropdown::new([(0, "Duty %"), (1, "RPM")], 0);
         dds[T::HistoryRange.dd_slot().unwrap()] = Dropdown::new(history::RANGES, 0);
         let mut app = FanApp {
@@ -879,10 +883,10 @@ impl FanApp {
         let mut mixfn = 3usize;
         let mut source_index: Option<usize> = None;
         let kind = match &sensor.kind {
-            SensorKind::Offset { source, degrees } => {
+            SensorKind::Offset { source, degrees, proportional } => {
                 source_index = self.sensor_option_index(source);
-                window = f64::from(*degrees);
-                3
+                window = *degrees;
+                if *proportional { 5 } else { 3 }
             }
             SensorKind::File { slot } => {
                 window = f64::from(*slot);
@@ -905,6 +909,7 @@ impl FanApp {
                     MixFunction::Delta => 2,
                     MixFunction::Avg => 3,
                     MixFunction::Sum => 4,
+                    MixFunction::Subtract => 5,
                 };
                 self.chips = sources.iter().map(|s| Chip::new(self.sensor_label(s)).removable()).collect();
                 2
@@ -922,8 +927,8 @@ impl FanApp {
         let selected = source_index.or(missing.map(|_| options.len() - 1)).unwrap_or(0);
         self.dds[2].select(kind);
         self.dds[4].select(mixfn);
-        let (min, max) = match kind { 3 => (-50.0, 50.0), 4 => (1.0, 16.0), _ => (1.0, 300.0) };
-        self.nums[10].nf = NumberField::new(min, max, 1.0, window).decimals(0);
+        let (min, max) = match kind { 3 | 5 => (-100.0, 100.0), 4 => (1.0, 16.0), _ => (1.0, 300.0) };
+        self.nums[10].nf = NumberField::new(min, max, 1.0, window).decimals(if matches!(kind, 3 | 5) { 2 } else { 0 });
         self.dds[3] = Dropdown::new(options, selected);
         self.dds[5] = Dropdown::new(self.addable_sources(), 0).with_placeholder("Add\u{2026}");
         if kind != 2 {
@@ -1033,7 +1038,7 @@ impl FanApp {
                     match &mut sensor.kind {
                         SensorKind::TimeAverage { time_window_seconds, .. }
                         | SensorKind::ExponentialMovingAvg { time_window_seconds, .. } => *time_window_seconds = v as u16,
-                        SensorKind::Offset { degrees, .. } => *degrees = v as i16,
+                        SensorKind::Offset { degrees, .. } => *degrees = v,
                         SensorKind::File { slot } => *slot = v as u8,
                         SensorKind::Mix { .. } => {}
                     }
@@ -1128,7 +1133,7 @@ impl FanApp {
                 self.add_sensor();
                 self.choose_sensor(T::SensorKind, choice);
             }
-            T::CurveFirst | T::CurveSecond | T::CurveOperation => self.choose_curve_input(t, choice),
+            T::CurveFirst | T::CurveSecond | T::CurveOperation | T::CurveExtra => self.choose_curve_input(t, choice),
             T::ProfilePicker => self.select_profile(choice),
             T::HistoryMetric => {
                 self.history.rpm = choice == 1;
@@ -1211,7 +1216,7 @@ impl FanApp {
                 sensor.kind = match choice {
                     0 => SensorKind::TimeAverage { source, time_window_seconds: window },
                     1 => SensorKind::ExponentialMovingAvg { source, time_window_seconds: window },
-                    3 => SensorKind::Offset { source, degrees: 0 },
+                    3 | 5 => SensorKind::Offset { source, degrees: 0.0, proportional: choice == 5 },
                     4 => SensorKind::File { slot: 1 },
                     _ => SensorKind::Mix { mix_function: MixFunction::Avg, sources: vec![source] },
                 };
@@ -1223,7 +1228,8 @@ impl FanApp {
                         1 => MixFunction::Max,
                         2 => MixFunction::Delta,
                         3 => MixFunction::Avg,
-                        _ => MixFunction::Sum,
+                        4 => MixFunction::Sum,
+                        _ => MixFunction::Subtract,
                     };
                 }
             }
@@ -2740,8 +2746,8 @@ impl FanApp {
                 }
                 stops.extend([T::AddCurve, T::DuplicateCurve, T::DeleteCurve, T::CurveName]);
                 stops.extend([T::ProfilePicker, T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
-                stops.extend([T::CurveFirst, T::CurveSecond, T::CurveOperation]);
-                stops.extend((0..4).map(T::CurveValue));
+                stops.extend([T::CurveFirst, T::CurveSecond, T::CurveOperation, T::CurveExtra]);
+                stops.extend((0..7).map(T::CurveValue));
                 stops.extend(RESPONSE);
                 stops.push(T::NvidiaFans);
                 stops.push(T::LimitCheck);
@@ -3568,6 +3574,13 @@ mod tests {
                 assert!(matches!(app.profile().unwrap().curve, fanctl_core::config::Curve::Sync {offset: -12, ..}));
             }
         }
+        app.choose(T::CurveOperation, 4);
+        let name = app.edit.profiles[1].name.clone();
+        app.choose(T::CurveExtra, 0);
+        assert_eq!(app.profile().unwrap().curve.inputs().nth(2), Some(name.as_str()));
+        app.edit.validate().unwrap();
+        app.choose(T::CurveExtra, 0);
+        assert_eq!(app.profile().unwrap().curve.inputs().count(), 2);
         app.choose(T::CurveOperation, 2);
         app.select_profile(app.cur_profile - 1);
         assert!(!app.can_name_curve());
@@ -3578,7 +3591,7 @@ mod tests {
         app.go_to_page(Page::Sensors);
         app.choose(T::AddSensor, 3);
         app.store_number(T::SensorWindow, -7.);
-        assert!(matches!(app.cur_sensor_sensor().unwrap().kind, SensorKind::Offset { degrees: -7, .. }));
+        assert!(matches!(app.cur_sensor_sensor().unwrap().kind, SensorKind::Offset { degrees: -7.0, .. }));
         app.choose(T::AddSensor, 4);
         app.store_number(T::SensorWindow, 16.);
         assert!(matches!(app.cur_sensor_sensor().unwrap().kind, SensorKind::File { slot: 16 }));

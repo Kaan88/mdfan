@@ -19,22 +19,25 @@ Each table requires `name` and `kind`. Enter the fields for the chosen kind.
 
 | `kind` | Required keys | Values |
 |---|---|---|
-| `offset` | `source`, `degrees` | Signed integer correction from −50 to 50 °C; a critical source stays critical |
+| `offset` | `source`, `degrees` | Signed correction from −100 to 100 °C (or percent with `proportional = true`); a critical source stays critical |
 | `file` | `slot` | Integer 1–16; see [file sensors](USING-MDFAN.md#file-sensors) |
 | `time_average` | `source`, `time_window_seconds` | One source name and a window of 1–300 seconds |
 | `exponential_moving_avg` | `source`, `time_window_seconds` | Same inputs, with exponential weighting |
-| `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg` or `sum` |
+| `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg`, `sum` or `subtract` |
 
 A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. Files are limited to 1 MiB, 128 sensors, 128 profiles, 16 channel tables, 128 inputs per mix and 512 points per curve. A file over the sensor, profile or channel count gets that single error and no further checks. Selectors are limited to 256 bytes. Validation stops checking a sensor or profile once its name or its input or point list exceeds the limit, quotes at most 31 bytes of a name in a message, and reports at most 32 problems and 4 KiB of text, followed by a count of the rest. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
 
 ## Profiles and functions
 
-Use `curve = { kind = "flat" }` with one point (only duty matters). For `linear`, `trigger` or `auto`, provide two increasing temperatures below 100 °C with nondecreasing duties. Only Graph and Linear support a custom response function.
+Use `curve = { kind = "flat" }` with one point (only duty matters). For `linear`, `trigger`, `auto_load` or legacy `auto`, provide two increasing temperatures below 100 °C with nondecreasing duties. Only Graph and Linear support Smoothed response. Other types accept a default function or imported direct rates with both minimum steps set to one and positive maximum steps.
+
+- `curve = { kind = "trigger", response = 1 }`: require a sustained crossing for 0–60 seconds (omitted: immediate).
+- `curve = { kind = "auto_load", step = 2, deadband = 3, response = 1 }`: idle and load points. Step is 1–100 percentage points, deadband 0–50 °C and less than the temperature span, response 0–60 seconds. All three are integers. Existing `kind = "auto"` retains the legacy target/upper-limit controller.
 
 Sync and Mix take earlier curves by exact name. Set `sensor = ""` and `speed_profile = []` for both. Examples:
 
-- `curve = { kind = "sync", source = "Intake", offset = -5 }` (integer percentage points, −100 to 100).
-- `curve = { kind = "mix", first = "Processor", second = "Graphics", operation = "max" }` (distinct inputs; operations: `min`, `max`, `average`).
+- `curve = { kind = "sync", source = "Intake", offset = -5 }` (integer percentage points, −100 to 100; add `proportional = true` for a relative percentage).
+- `curve = { kind = "mix", first = "Processor", second = "Graphics", operation = "max" }` (distinct inputs; optionally add `extra = ["Intake"]`; operations: `min`, `max`, `average`, `sum`, `subtract`).
 
 See [curve behavior](PROFILES.md#curve-types) for the meaning of each parameter.
 

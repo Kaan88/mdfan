@@ -420,10 +420,12 @@ impl Layout {
                 self.plot_card.h = self.footer_top - 14.0 - plot_y;
                 self.settings = Rect::default();
                 if !profile.curve.composed() {
-                    self.input_dd = Rect::new(left + 20.0, plot_y + 174.0, 226.0, DROPDOWN_H);
+                    let row = if matches!(profile.curve, fanctl_core::config::Curve::Trigger { .. } | fanctl_core::config::Curve::Load { .. }) { 238. } else { 174. };
+                    self.input_dd = Rect::new(left + 20.0, plot_y + row, 226.0, DROPDOWN_H);
                 }
             }
             self.typed.layout(self.plot_card, &profile.curve);
+            if app.cur_profile <= 2 { self.typed.extra = Rect::default(); }
             if self.settings.w == 0.0 { return; }
         }
 
@@ -723,6 +725,7 @@ impl Layout {
             T::CurveFirst => self.typed.first,
             T::CurveSecond => self.typed.second,
             T::CurveOperation => self.typed.operation,
+            T::CurveExtra => self.typed.extra,
             T::AddCurve => self.add_curve,
             T::DuplicateCurve => self.duplicate_curve,
             T::DeleteCurve => self.delete_curve,

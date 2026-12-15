@@ -67,6 +67,7 @@ pub(super) struct Sensor {
     pub allow_missing_sensor: Option<bool>,
     pub file_full_name: Option<String>,
     pub offset: Option<f64>,
+    pub proportional: Option<bool>,
 }
 
 impl Sensor {
@@ -89,6 +90,16 @@ pub(super) struct Curve {
     pub percent: Option<f64>,
     pub selected_control: Option<Source>,
     pub selected_fan_curves: Option<Vec<CurveRef>>,
+    pub selected_mix_function: Option<u8>,
+    pub idle_temperature: Option<f32>,
+    pub load_temperature: Option<f32>,
+    pub idle_fan_speed: Option<f64>,
+    pub load_fan_speed: Option<f64>,
+    #[serde(alias = "SelectedStep")]
+    pub step: Option<f64>,
+    #[serde(alias = "DeadBand", alias = "SelectedDeadband", alias = "SelectedDeadBand")]
+    pub deadband: Option<f64>,
+    pub response_time: Option<f64>,
     pub selected_offset: Option<f64>,
     pub proportional: Option<bool>,
     pub hysteresis_config: Option<Hysteresis>,

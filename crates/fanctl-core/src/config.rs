@@ -57,12 +57,11 @@ pub struct CustomSensor {
     pub kind: SensorKind,
 }
 
-/// CoolerControl's `CustomSensorKind` (Mix, TimeAverage, ExponentialMovingAvg; File and Offset are
-/// not used here).
+/// Derived inputs, evaluated in declaration order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SensorKind {
-    Offset { source: String, degrees: i16 },
+    Offset { source: String, degrees: f64, #[serde(default)] proportional: bool },
     File { slot: u8 },
     TimeAverage {
         source: String,
@@ -101,6 +100,7 @@ pub enum MixFunction {
     Delta,
     Avg,
     Sum,
+    Subtract,
 }
 
 /// A Mix or Sync references earlier curves only. This makes evaluation order explicit.
@@ -111,15 +111,24 @@ pub enum Curve {
     Graph,
     Flat,
     Linear,
-    Trigger,
+    Trigger { #[serde(default)] response: u8 },
+    // Keep the original two-point feedback controller for saved profiles.
     Auto,
-    Sync { source: String, offset: i16 },
-    Mix { first: String, second: String, operation: Operation },
+    #[serde(rename = "auto_load")]
+    Load { step: u8, deadband: u8, response: u8 },
+    Sync { source: String, offset: i16, #[serde(default)] proportional: bool },
+    Mix {
+        first: String,
+        second: String,
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Operation { Max, Min, Average }
+pub enum Operation { Max, Min, Average, Sum, Subtract }
 
 impl Curve {
     pub fn is_graph(&self) -> bool { matches!(self, Self::Graph) }
@@ -130,7 +139,8 @@ impl Curve {
             Self::Mix { first, second, .. } => [Some(first.as_str()), Some(second.as_str())],
             _ => [None, None],
         };
-        refs.into_iter().flatten()
+        let extra: &[String] = match self { Self::Mix { extra, .. } => extra, _ => &[] };
+        refs.into_iter().flatten().chain(extra.iter().map(String::as_str))
     }
 
     pub fn composed(&self) -> bool { matches!(self, Self::Sync { .. } | Self::Mix { .. }) }
@@ -351,8 +361,8 @@ impl Config {
                 continue;
             }
             match sensor.kind {
-                SensorKind::Offset { degrees, .. } if !(-50..=50).contains(&degrees) =>
-                    errors.push(format!("{}: offset must be -50..50 °C", sensor.name)),
+                SensorKind::Offset { degrees, .. } if !(-100.0..=100.0).contains(&degrees) =>
+                    errors.push(format!("{}: offset must be -100..100", sensor.name)),
                 SensorKind::File { slot } if !(1..=16).contains(&slot) =>
                     errors.push(format!("{}: file slot must be 1..16", sensor.name)),
                 _ => {}
@@ -385,7 +395,15 @@ impl Config {
             if !check_name(&mut errors, "profile", &profile.name) {
                 continue;
             }
+            if matches!(&profile.curve, Curve::Mix { extra, .. } if extra.len() > 126) {
+                errors.push(format!("{}: too many mix inputs", profile.name));
+                continue;
+            }
+            let mut seen = HashSet::new();
             for input in profile.curve.inputs() {
+                if !seen.insert(input) {
+                    errors.push(format!("{}: choose distinct curves", profile.name));
+                }
                 if !profiles.contains_key(input) {
                     errors.push(format!("{}: {} must be an earlier curve", profile.name, shown(input)));
                 }
@@ -394,11 +412,15 @@ impl Config {
             match &profile.curve {
                 Curve::Sync { offset, .. } if !(-100..=100).contains(offset) =>
                     errors.push(format!("{}: sync offset must be -100..100", profile.name)),
-                Curve::Mix { first, second, .. } if first == second =>
-                    errors.push(format!("{}: choose two distinct curves", profile.name)),
+                Curve::Trigger { response } if *response > 60 =>
+                    errors.push(format!("{}: response must be 0..60 s", profile.name)),
+                Curve::Load { step, deadband, response } if !(1..=100).contains(step)
+                    || *response > 60 || *deadband > 50
+                    || (points.len() == 2 && f32::from(*deadband) >= points[1].0 - points[0].0) =>
+                    errors.push(format!("{}: use step 1..100, response 0..60 s and a deadband 0..50 °C smaller than the temperature span", profile.name)),
                 Curve::Flat if points.len() != 1 =>
                     errors.push(format!("{}: Flat needs one duty point", profile.name)),
-                Curve::Linear | Curve::Trigger | Curve::Auto if points.len() != 2
+                Curve::Linear | Curve::Trigger { .. } | Curve::Load { .. } | Curve::Auto if points.len() != 2
                     || points[0].1 > points[1].1 || points[1].0 >= 100.0 =>
                     errors.push(format!("{}: use two increasing temperatures below 100 °C and nondecreasing duties", profile.name)),
                 _ => {}
@@ -406,8 +428,12 @@ impl Config {
             if profile.curve.composed() && (!profile.sensor.is_empty() || !points.is_empty()) {
                 errors.push(format!("{}: composed curves use curve inputs only", profile.name));
             }
-            if !matches!(profile.curve, Curve::Graph | Curve::Linear) && profile.function != Function::default() {
-                errors.push(format!("{}: this curve type requires the default response", profile.name));
+            if !matches!(profile.curve, Curve::Graph | Curve::Linear) && profile.function != Function::default()
+                && !(profile.function.step_size_min == 1 && profile.function.step_size_min_decreasing == 1
+                    && profile.function.step_size_max > 0 && profile.function.step_size_max_decreasing > 0
+                    && matches!(profile.function.kind, FunctionKind::Identity)
+                    && profile.function.threshold_hopping && !profile.function.bypass_min_at_extremes) {
+                errors.push(format!("{}: only direct up/down step limits are supported for this type", profile.name));
             }
             if profiles.insert(profile.name.as_str(), profile).is_some() {
                 errors.push(format!("profile name \"{}\" is used twice", profile.name));

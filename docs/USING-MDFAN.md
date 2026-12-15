@@ -36,17 +36,17 @@ A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM samp
 
 ## Managing curves and sensors
 
-Open **Curves → Add curve** and pick Graph, Flat, Linear, Trigger or Auto. They start on CPU package. Choose Sync to follow an earlier curve with a duty offset, or Mix to combine two earlier curves. Sync appears after your first curve and Mix after your second. For example, create a CPU curve and a GPU curve, then choose Mix → Maximum and assign that mix to your case fans. See [curve types](PROFILES.md#curve-types). **Duplicate** copies the selected curve's input, points and response, including pending changes. Adding and duplicating select the new curve and leave it unassigned. Edit **Name** while the curve is unassigned. On **Fans**, choose the curve for the headers you want it to control.
+Open **Curves → Add curve** and pick Graph, Flat, Linear, Trigger or Auto. They start on CPU package. Choose Sync to follow an earlier curve with a duty offset, or Mix to combine earlier curves. Use **Additional curves** to add or remove inputs after the first two. For Subtract, select the starting duty first. Sync appears after your first curve and Mix after your second. For example, create a CPU curve and a GPU curve, then choose Mix → Maximum and assign that mix to your case fans. See [curve types](PROFILES.md#curve-types). **Duplicate** copies the selected curve's input, points and response, including pending changes. Adding and duplicating select the new curve and leave it unassigned. Edit **Name** while the curve is unassigned. On **Fans**, choose the curve for the headers you want it to control.
 
 Use **Delete** in the Curves toolbar to remove a whole curve. **Remove** above the graph removes just one point. To delete a derived sensor, select it on **Sensors** and use **Delete** beside **Add sensor** at the bottom of the list (**Add** in narrow windows).
 
 If an item is in use, the footer names its dependents. Reassign fans and change any Sync or Mix references before deleting their curve. For a GPU assignment, clear **Control NVIDIA GPU 0 fans** on Curves first. Change any curve inputs, averages or mixes that read a sensor before deleting it. You can stage these changes together, then **Apply** to save or **Revert** to discard them.
 
-On **Sensors → Add sensor**, select a time average, exponential average, mix, offset or file. Offset adds a signed number of degrees to an input. A negative correction cannot lower an input already at 100 °C or above.
+On **Sensors → Add sensor**, select a time average, exponential average, mix, offset or file. Offset adds a signed number of degrees to an input; Offset (%) applies a relative correction. A negative correction cannot lower an input already at 100 °C or above.
 
 ### File sensors
 
-Choose a slot from 1 to 16. Have the producer update `%APPDATA%\mdfan\sensors\1.txt` for slot 1, and so on. Create the sensors folder first. Write one Celsius value such as `42.5` (0–150, UTF-8 without BOM, at most 64 bytes) and replace the file atomically every second. No unit suffix. A missing, unreadable, future-dated, invalid or more than five-second-old sample is unavailable at the next check. Affected curves request full duty. The demo does not read files. In demo mode, Apply runs your edits on simulated inputs in memory.
+Choose a slot from 1 to 16. Have the producer update `%APPDATA%\mdfan\sensors\1.sensor` for slot 1, and so on. Create the sensors folder first. A `.sensor` file uses the first line; the legacy `.txt` format accepts one value only. Use one file per slot: if both exist, the reading is unavailable. Write one Celsius value such as `42.5` (0–150, UTF-8; `.sensor` also accepts a BOM, at most 64 bytes) and replace the file atomically every second. No unit suffix. A missing, unreadable, future-dated, invalid or more than five-second-old sample is unavailable at the next check. Affected curves request full duty. The demo does not read files. In demo mode, Apply runs your edits on simulated inputs in memory.
 
 ## Sensors and history
 
@@ -64,13 +64,13 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 | In the export | What mdfan does |
 |---|---|
-| Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum mixes. File, offset, unsupported sources, cycles and dependent curves are reported |
-| Graph, linear, flat duty | Converts to points on a percentage curve. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
+| Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum/subtract mixes and absolute or proportional offsets. File paths, unsupported sources, cycles and dependent curves are reported |
+| Graph, Linear, Flat, Trigger, Auto | Imports recognizable percentage fields. Auto uses mdfan feedback. Flat with explicit hysteresis stays a graph. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
 | Directional hysteresis, delays, ignore at limits | Imports supported response fields and uses mdfan’s sustained-window behavior |
 | Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
-| Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Unsupported offset or proportional Follow assignments stay on BIOS control |
+| Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Whole-point or proportional Follow offsets become Sync curves before floors. Reassigning the original header later does not retarget the Sync |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
-| RPM-based, mix-of-curves, Trigger or Auto curves | Unsupported. Temperature mixes are a separate supported sensor feature |
+| Curve mixes | Imports confirmed Max (function 0), including nested mixes. Other function IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
 | Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
 
 ## Engine, tray and recovery

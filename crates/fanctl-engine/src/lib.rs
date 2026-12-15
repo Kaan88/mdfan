@@ -186,34 +186,123 @@ impl ChannelState {
     }
 }
 
+// Fan Control's documented idle/load zones, trend and asymmetric timing
+// (https://getfancontrol.com/docs/). The precise controller is mdfan's:
+// don't replay a short excursion after it has gone away.
+#[derive(Default, Clone, Copy)]
+struct Feedback {
+    duty: Option<f64>,
+    previous: Option<f64>,
+    pending: i8,
+    elapsed: f64,
+}
+
+impl Feedback {
+    fn ready(&mut self, direction: i8, delay: f64, period: f64) -> bool {
+        if self.pending != direction {
+            self.pending = direction;
+            self.elapsed = 0.;
+        } else {
+            self.elapsed += period;
+        }
+        if direction != 0 && self.elapsed >= delay {
+            self.elapsed = 0.;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update(&mut self, p: &ProcessedProfile, temp: f64) -> Option<u8> {
+        let &[(low, min), (high, max)] = p.config.speed_profile.as_slice() else { return None };
+        let (low, high) = (f64::from(low), f64::from(high));
+        let (min, max) = (f64::from(min), f64::from(max));
+        let prior = self.duty.map(|v| v.clamp(min, max));
+        let previous = self.previous.replace(temp);
+        let linear = |t: f64| min + (max - min) * ((t - low) / (high - low)).clamp(0.0, 1.0);
+        let duty = match p.config.curve {
+            Curve::Trigger { response } => {
+                let old = prior.unwrap_or(if temp <= low { min } else { max });
+                let direction = if temp >= high && old < max { 1 }
+                    else if temp <= low && old > min { -1 } else { 0 };
+                if self.ready(direction, response.into(), p.poll_rate) {
+                    if direction > 0 { max } else { min }
+                } else { old }
+            }
+            Curve::Load { step, deadband, response } => {
+                let band = high - f64::from(deadband);
+                if temp < band || temp >= high + f64::from(deadband.max(1)) {
+                    self.pending = 0;
+                    linear(temp)
+                } else {
+                    let old = if previous.is_some_and(|t| t < band) {
+                        prior.unwrap_or(min).max(linear(band))
+                    } else { prior.unwrap_or_else(|| linear(temp)) };
+                    let rising = temp > previous.unwrap_or(temp);
+                    let falling = temp < previous.unwrap_or(temp);
+                    let direction = if temp > high || rising { 1 } else if falling { -1 } else { 0 };
+                    let factor = if direction < 0 { 2. } else { 1. };
+                    if self.ready(direction, f64::from(response) * factor, p.poll_rate) {
+                        old + f64::from(direction) * f64::from(step) / factor
+                    } else { old }
+                }
+            }
+            Curve::Auto => {
+                let old = prior.unwrap_or_else(|| linear(temp));
+                if temp >= high { max } else { old + (temp - low).clamp(-2.0, 8.0) * p.poll_rate }
+            }
+            _ => return None,
+        }.clamp(min, max);
+        self.duty = Some(duty);
+        Some(duty.round() as u8)
+    }
+}
+
+// CoolerControl 0d73fb9, engine/commanders/mix.rs, MixFold.
+// NOTE(port): a missing member overrides even Min and Subtract.
+fn combine(operation: Operation, mut inputs: impl Iterator<Item = Option<u8>>) -> Option<u8> {
+    let first = inputs.next()??;
+    let mut result = usize::from(first);
+    let mut count = 1;
+    for next in inputs {
+        let next = usize::from(next?);
+        count += 1;
+        result = match operation {
+            Operation::Max => result.max(next),
+            Operation::Min => result.min(next),
+            Operation::Average | Operation::Sum => result + next,
+            Operation::Subtract => result.saturating_sub(next),
+        };
+    }
+    if operation == Operation::Average { result /= count; }
+    Some(result.min(100) as u8)
+}
+
 struct Demand {
-    sources: [Option<usize>; 2],
+    sources: Vec<Option<usize>>,
     state: ChannelState,
     duty: Option<u8>,
-    adaptive: Option<f64>,
+    adaptive: Feedback,
     referenced: bool,
 }
 
 impl Demand {
     // None propagates through every composition, including a minimum or negative offset.
     fn evaluate(&mut self, p: &ProcessedProfile, values: &[Option<f64>], earlier: &[Demand]) -> Option<u8> {
-        let input = |n: usize| earlier.get(self.sources[n]?)?.duty;
+        let mut inputs = self.sources.iter().map(|slot| earlier.get((*slot)?)?.duty);
         let points = &p.config.speed_profile;
         match p.config.curve {
-            Curve::Sync { offset, .. } => return Some((i16::from(input(0)?) + offset).clamp(0, 100) as u8),
-            Curve::Mix { operation, .. } => {
-                let (a, b) = (input(0)?, input(1)?);
-                return Some(match operation {
-                    Operation::Max => a.max(b),
-                    Operation::Min => a.min(b),
-                    Operation::Average => (a + b).div_ceil(2),
-                });
+            Curve::Sync { offset, proportional, .. } => {
+                let duty = f64::from(inputs.next()??);
+                let scale = if proportional { duty / 100.0 } else { 1.0 };
+                return Some((duty + f64::from(offset) * scale).round().clamp(0., 100.) as u8);
             }
+            Curve::Mix { operation, .. } => return combine(operation, inputs),
             _ => {}
         }
         let temp = values[p.sensor_slot?];
         if temp.is_none_or(|t| t >= CRITICAL_TEMP) {
-            self.adaptive = Some(100.0);
+            self.adaptive = Feedback { duty: Some(100.), ..Feedback::default() };
             if matches!(p.config.curve, Curve::Graph | Curve::Linear) {
                 Engine::fail_safe(&mut self.state);
             }
@@ -223,21 +312,7 @@ impl Demand {
         match p.config.curve {
             Curve::Graph | Curve::Linear => Engine::run_channel(&mut self.state, p, values).applied_duty,
             Curve::Flat => Some(points.first()?.1),
-            Curve::Trigger | Curve::Auto => {
-                let &[(low, min), (high, max)] = points.as_slice() else { return None };
-                let (low, high) = (f64::from(low), f64::from(high));
-                let (min, max) = (f64::from(min), f64::from(max));
-                let duty = if matches!(p.config.curve, Curve::Trigger) {
-                    if temp >= high { max } else if temp <= low { min } else { self.adaptive.unwrap_or(max) }
-                } else {
-                    // Feedback around the lower target. Ramp down more slowly than up;
-                    // the upper temperature always requests the configured maximum.
-                    let prior = self.adaptive.unwrap_or_else(|| min + (max - min) * ((temp - low) / (high - low)).clamp(0.0, 1.0));
-                    if temp >= high { max } else { prior + (temp - low).clamp(-2.0, 8.0) * p.poll_rate }
-                }.clamp(min, max);
-                self.adaptive = Some(duty);
-                Some(duty.round() as u8)
-            }
+            Curve::Trigger { .. } | Curve::Load { .. } | Curve::Auto => self.adaptive.update(p, temp),
             Curve::Sync { .. } | Curve::Mix { .. } => unreachable!(),
         }
     }
@@ -298,13 +373,13 @@ impl Engine {
             .map(|profile| ProcessedProfile::new(profile, poll_rate, &sensors))
             .collect();
         let demands = profiles.iter().enumerate().map(|(i, profile)| {
-            let mut inputs = profile.config.curve.inputs().map(|name|
+            let inputs = profile.config.curve.inputs().map(|name|
                 profiles[..i].iter().position(|other| other.config.name == name));
             Demand {
-                sources: [inputs.next().flatten(), inputs.next().flatten()],
+                sources: inputs.collect(),
                 state: ChannelState::new(i, 0, profile, poll_rate),
                 duty: None,
-                adaptive: None,
+                adaptive: Feedback::default(),
                 referenced: profiles[i+1..].iter().any(|p| p.config.curve.inputs().any(|n| n == profile.config.name)),
             }
         }).collect();
@@ -471,8 +546,17 @@ impl Engine {
             if profile.config.curve.is_graph() {
                 *out = Self::run_channel(channel, profile, &self.values);
             } else {
-                let duty = self.demands[channel.profile_index].duty.unwrap_or(100);
-                let applied = duty.max(channel.min_duty);
+                let Some(duty) = self.demands[channel.profile_index].duty else {
+                    *out = Self::fail_safe(channel);
+                    continue;
+                };
+                // Imported control rates belong to the destination, after combining demands.
+                let f = &profile.config.function;
+                let applied = if let Some(last) = channel.last_written
+                    && !matches!(profile.config.curve, Curve::Linear)
+                    && f.step_size_min_decreasing == 1 {
+                    duty.clamp(last.saturating_sub(f.step_size_max_decreasing), last.saturating_add(f.step_size_max))
+                } else { duty }.max(channel.min_duty);
                 *out = ChannelCommand {
                     controlled: true, target_duty: Some(f32::from(duty)), applied_duty: Some(applied),
                     write: channel.last_written != Some(applied),
@@ -608,6 +692,8 @@ mod tests {
         SOURCE_GPU_CORE,
     };
 
+    mod parity { include!("parity.rs"); } // hardware-free recorded inputs
+
     fn typed(curve: Curve, points: &[(f32,u8)]) -> Config {
         let mut cfg = Config::example();
         cfg.profiles.truncate(1);
@@ -633,7 +719,7 @@ mod tests {
         let points = [(40.0, 30), (70.0, 90)];
         assert_eq!(series(&typed(Curve::Flat, &[(0.0, 44)]), &[5., 98., 100.]), [44, 44, 100]);
         assert_eq!(series(&typed(Curve::Linear, &points), &[20., 55., 95., 100.]), [30, 60, 90, 100]);
-        assert_eq!(series(&typed(Curve::Trigger, &points), &[55., 40., 55., 70., 55., 40.]), [90,30,30,90,90,30]);
+        assert_eq!(series(&typed(Curve::Trigger { response: 0 }, &points), &[55., 40., 55., 70., 55., 40.]), [90,30,30,90,90,30]);
         let out = series(&typed(Curve::Auto, &points), &[30., 45., 45., 40., 39., 70., 100.]);
         assert!(out[2] > out[1] && out[2] == out[3] && out[4] < out[3], "{out:?}");
         assert_eq!(&out[5..], &[90,100]);
@@ -650,10 +736,10 @@ mod tests {
         mix.name = "Mixed".into();
         mix.sensor.clear();
         mix.speed_profile.clear();
-        mix.curve = Curve::Mix { first: cfg.profiles[0].name.clone(), second: gpu.name.clone(), operation: Operation::Average };
+        mix.curve = Curve::Mix { first: cfg.profiles[0].name.clone(), second: gpu.name.clone(), operation: Operation::Average, extra: vec![] };
         let mut sync = mix.clone();
         sync.name = "Follower".into();
-        sync.curve = Curve::Sync { source: mix.name.clone(), offset: -10 };
+        sync.curve = Curve::Sync { source: mix.name.clone(), offset: -10, proportional: false };
         cfg.channels[0].profile = Some(sync.name.clone());
         cfg.profiles.extend([gpu,mix,sync]);
         assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
@@ -673,7 +759,7 @@ mod tests {
         let mut cfg = typed(Curve::Linear, &[(0.,0), (80.,80)]);
         cfg.sensors = vec![
             CustomSensor { name: "Water".into(), kind: SensorKind::File { slot: 2 } },
-            CustomSensor { name: "Adjusted".into(), kind: SensorKind::Offset { source: "Water".into(), degrees: -10 } },
+            CustomSensor { name: "Adjusted".into(), kind: SensorKind::Offset { source: "Water".into(), degrees: -10., proportional: false } },
         ];
         cfg.profiles[0].sensor = "Adjusted".into();
         assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);

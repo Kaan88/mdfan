@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::board::{BoardDescription, Header};
 use crate::config::{
-    BUILTIN_SOURCES, CHANNEL_COUNT, Channel, Config, CustomSensor, Function, FunctionKind, MAX_NAME_LEN,
+    BUILTIN_SOURCES, CHANNEL_COUNT, Channel, Config, Curve as Kind, Operation, CustomSensor, Function, FunctionKind, MAX_NAME_LEN,
     MAX_TIME_WINDOW_SECONDS, MixFunction, Profile, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE, SensorKind,
 };
 use schema::{Control, Curve, Export, Sensor, Source};
@@ -234,6 +234,7 @@ fn sensor_kind(sensor: &Sensor, sources: &mut Sources, notes: &mut Notes) -> Res
             1 => MixFunction::Max,
             2 => MixFunction::Min,
             3 => MixFunction::Sum,
+            4 => MixFunction::Subtract,
             _ => return Err("Unsupported temperature mix function.".into()),
         };
         if inputs.is_empty() {
@@ -244,10 +245,14 @@ fn sensor_kind(sensor: &Sensor, sources: &mut Sources, notes: &mut Notes) -> Res
             sources: inputs.into_iter().collect::<Result<_, _>>()?,
         });
     }
+    if let Some(degrees) = sensor.offset && sensor.file_full_name.is_none() {
+        if !(-100.0..=100.0).contains(&degrees) || inputs.len() != 1 {
+            return Err("Offset needs one source and a correction in −100..100.".into());
+        }
+        return Ok(SensorKind::Offset { source: inputs.remove(0)?, degrees, proportional: sensor.proportional.unwrap_or(false) });
+    }
     let kind = if sensor.file_full_name.is_some() {
         "File"
-    } else if sensor.offset.is_some() {
-        "Offset"
     } else {
         "Unknown"
     };
@@ -358,10 +363,21 @@ fn import_controls(
             let (curve, leader, follows, inherited) = resolve_curve(control, curves, &curve_ids, follow_target)?;
             let minimum = control_minimum(control, header)?.max(inherited);
             let rates = rates(leader, notes)?;
-            let profile = profiles.assign(curve, rates, curves, notes)?;
+            let mut profile = profiles.assign(curve, rates, curves, notes)?;
             if !follows.is_empty() {
-                for follow in follows {
-                    if followed.insert(follow) {
+                for follow in follows.into_iter().rev() {
+                    let offset = curves[follow].selected_offset.unwrap_or(0.) as i16;
+                    if offset != 0 {
+                        let proportional = curves[follow].proportional.unwrap_or(false);
+                        let name = profiles.names.take(&curves[follow].name, "Sync");
+                        profiles.variants.push(Profile {
+                            curve: Kind::Sync { source: profile, offset, proportional },
+                            name: name.clone(), sensor: String::new(), speed_profile: vec![], function: Function::default(),
+                        });
+                        profile = name;
+                        followed.insert(follow);
+                        notes.carried(&curves[follow].name, format!("Sync → {profile}; offset before header floors, inherited minimum retained."));
+                    } else if followed.insert(follow) {
                         notes.carried(&curves[follow].name, format!("Follow curve shares ‘{profile}’."));
                     }
                 }
@@ -404,9 +420,9 @@ fn import_controls(
     channels.sort_by_key(|channel| channel.index);
     (
         profiles
-            .entries
+            .order
             .into_iter()
-            .flatten()
+            .filter_map(|i| profiles.entries[i].take())
             .chain(profiles.variants)
             .collect(),
         channels,
@@ -464,7 +480,8 @@ fn resolve_curve<'a>(
         if curves[curve].command_mode.unwrap_or(0) != 0 {
             return Err(format!("‘{}’ uses RPM instead of percent duty.", selected.name));
         }
-        if curves[curve].selected_offset.unwrap_or(0.0) != 0.0 || curves[curve].proportional == Some(true) {
+        let offset = curves[curve].selected_offset.unwrap_or(0.0);
+        if !(-100.0..=100.0).contains(&offset) || offset.fract() != 0. || (curves[curve].proportional == Some(true) && curves[curve].selected_offset.is_none()) {
             return Err(format!("Unsupported offset or proportional Follow on ‘{}’.", selected.name));
         }
         follows.push(curve);
@@ -512,7 +529,92 @@ fn set_rates(function: &mut Function, Rates(up, down): Rates) {
     function.step_size_max_decreasing = down;
 }
 
+// Resolve by export index, but emit in dependency order. Never drop an unavailable
+// input from a mix: that could silently lower a Max demand.
+fn resolve_mixes(
+    curves: &[Curve],
+    ids: &HashMap<&str, Option<usize>>,
+    entries: &mut [Option<Profile>],
+    names: &mut Names,
+    notes: &mut Notes,
+) -> Vec<usize> {
+    let mut order: Vec<_> = (0..entries.len()).filter(|&i| entries[i].is_some()).collect();
+    let mut pending: Vec<_> = curves.iter().enumerate().filter_map(|(i, c)| {
+        (c.selected_fan_curves.is_some() && lookup(ids, &c.name) == Some(i)).then_some(i)
+    }).collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|&i| {
+            let curve = &curves[i];
+            let children = curve.selected_fan_curves.as_ref().unwrap();
+            // Fan Control V288: 0 is Max here but Average on sensors (see the plugin trace).
+            if curve.command_mode.unwrap_or(0) != 0 || curve.selected_mix_function != Some(0)
+                || curve.selected_control.is_some() {
+                notes.omitted(&curve.name, "Only verified percentage Max mixes (function 0) can be imported.");
+                return false;
+            }
+            let mut seen = HashSet::new();
+            if !(2..=128).contains(&children.len()) || !children.iter().all(|c| seen.insert(&c.name)) {
+                notes.omitted(&curve.name, "Mix needs distinct curve inputs.");
+                return false;
+            }
+            let Some(inputs) = children.iter().map(|child| {
+                let id = lookup(ids, &child.name)?;
+                Some(entries[id].as_ref()?.name.clone())
+            }).collect::<Option<Vec<_>>>() else { return true };
+            let mut inputs = inputs.into_iter();
+            let name = names.take(&curve.name, "Mix");
+            notes.carried(&curve.name, format!("Maximum of all inputs → {name}"));
+            entries[i] = Some(Profile {
+                curve: Kind::Mix { first: inputs.next().unwrap(), second: inputs.next().unwrap(),
+                    extra: inputs.collect(), operation: Operation::Max },
+                name, sensor: String::new(), speed_profile: vec![], function: Function::default(),
+            });
+            order.push(i);
+            false
+        });
+        if pending.len() == before {
+            for i in pending { notes.omitted(&curves[i].name, "Mix has a cyclic, missing or unsupported input."); }
+            break;
+        }
+    }
+    order
+}
+
+fn timed_profile(curve: &Curve, sensor: Option<String>, notes: &mut Notes) -> Result<Profile, String> {
+    let (Some(low), Some(high)) = (curve.idle_temperature, curve.load_temperature) else {
+        return Err("Idle and load temperatures are both required.".into());
+    };
+    if !(0.0..100.0).contains(&low) || !(low..100.0).contains(&high) || low == high {
+        return Err("Idle and load must increase below 100 °C.".into());
+    }
+    let integer = |value: f64, max: u8| {
+        if !(0.0..=f64::from(max)).contains(&value) || value.fract() != 0.0 {
+            Err(format!("Expected a whole number in 0–{max}."))
+        } else { Ok(value as u8) }
+    };
+    let response = integer(curve.response_time.or(curve.selected_response_time.map(f64::from)).unwrap_or(1.), 60)?;
+    let (kind, min, max) = match (curve.idle_fan_speed, curve.load_fan_speed) {
+        (Some(min), Some(max)) => (Kind::Trigger { response }, min, max),
+        (None, None) => {
+            let step = integer(curve.step.ok_or("Missing Auto step.")?, 100)?;
+            let deadband = integer(curve.deadband.ok_or("Missing Auto deadband.")?, 50)?;
+            if step == 0 || f32::from(deadband) >= high - low { return Err("Invalid Auto settings.".into()); }
+            notes.omitted(&curve.name, "Auto uses mdfan's feedback algorithm; review load behavior.");
+            (Kind::Load { response, step, deadband },
+                curve.minimum_fan_speed.ok_or("Missing Auto minimum.")?,
+                curve.maximum_fan_speed.ok_or("Missing Auto maximum.")?)
+        }
+        _ => return Err("Incomplete trigger duties.".into()),
+    };
+    if min > max { return Err("Load duty must not be below idle duty.".into()); }
+    let duty = percentages(&curve.name, &[min,max], notes)?;
+    Ok(Profile { name: String::new(), sensor: sensor.ok_or("Missing temperature source.")?,
+        speed_profile: vec![(low,duty[0]), (high,duty[1])], curve: kind, function: Function::default() })
+}
+
 struct Profiles {
+    order: Vec<usize>,
     entries: Vec<Option<Profile>>,
     used: HashMap<(usize, Rates), String>,
     assigned: HashSet<usize>,
@@ -528,13 +630,14 @@ impl Profiles {
         notes: &mut Notes,
     ) -> Self {
         let mut names = Names::default();
-        let entries = curves
+        let mut entries: Vec<_> = curves
             .iter()
             .map(|curve| {
                 if ids.get(curve.name.as_str()) == Some(&None) {
                     notes.omitted(&curve.name, "Curve name is ambiguous.");
                     return None;
                 }
+                if curve.selected_fan_curves.is_some() { return None; }
                 match profile(curve, sources, notes) {
                     Ok(Some(mut profile)) => {
                         profile.name = names.take(&curve.name, "Profile");
@@ -549,7 +652,9 @@ impl Profiles {
                 }
             })
             .collect();
+        let order = resolve_mixes(curves, ids, &mut entries, &mut names, notes);
         Self {
+            order,
             entries,
             used: HashMap::new(),
             assigned: HashSet::new(),
@@ -600,28 +705,24 @@ fn profile(curve: &Curve, sources: &mut Sources, notes: &mut Notes) -> Result<Op
         return Err("RPM curves are unsupported. mdfan uses percent duty.".into());
     }
     if curve.selected_control.is_some() {
-        if curve.selected_offset.is_some_and(|value| value != 0.0) || curve.proportional == Some(true) {
-            notes.omitted(
-                &curve.name,
-                "Follow offset and proportional mode have no shared-profile equivalent.",
-            );
-        }
         return Ok(None);
     }
-    if let Some(children) = &curve.selected_fan_curves {
-        let names = children
-            .iter()
-            .map(|child| child.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!("Mix curve is unsupported. Its inputs are {names}."));
+    if curve.idle_temperature.is_some() || curve.load_temperature.is_some()
+        || curve.idle_fan_speed.is_some() || curve.load_fan_speed.is_some() {
+        return timed_profile(curve, sensor, notes).map(Some);
     }
+    let response = hysteresis(curve, notes)?;
+    let mut kind = Kind::Graph;
     let (sensor, speed_profile) = if let Some(percent) = curve.percent {
         let duty = percentages(&curve.name, &[percent], notes)?[0];
         notes.omitted(
             &curve.name,
             "Fixed duty becomes temperature-sensitive at the 100 °C failsafe.",
         );
+        if matches!(response, FunctionKind::Identity) {
+            return Ok(Some(Profile { name: String::new(), sensor: SOURCE_CPU_PACKAGE.into(),
+                curve: Kind::Flat, speed_profile: vec![(0.,duty)], function: Function::default() }));
+        }
         (SOURCE_CPU_PACKAGE.into(), vec![(0.0, duty), (99.99, duty)])
     } else {
         let mut points = if let Some(points) = &curve.points {
@@ -634,13 +735,11 @@ fn profile(curve: &Curve, sources: &mut Sources, notes: &mut Notes) -> Result<Op
             if low >= high {
                 return Err("Linear curve limits must increase.".into());
             }
-            let mut points = vec![(low, duties[0]), (high, duties[1])];
-            if high < 99.99 && duties[1] < 100 {
-                points.push((99.99, duties[1]));
-            }
-            points
+            if high >= 100. || duties[0] > duties[1] { return Err("Linear needs increasing limits below 100 °C and nondecreasing duty.".into()); }
+            kind = Kind::Linear;
+            vec![(low, duties[0]), (high, duties[1])]
         } else {
-            return Err("Unsupported curve type (for example Trigger or Auto).".into());
+            return Err("Unsupported curve type.".into());
         };
         if points.iter().any(|(temp, _)| !(0.0..=150.0).contains(temp)) {
             return Err("Curve temperatures must be within 0–150 °C.".into());
@@ -664,12 +763,12 @@ fn profile(curve: &Curve, sources: &mut Sources, notes: &mut Notes) -> Result<Op
         (sensor.ok_or("Curve has no selected temperature source.")?, points)
     };
     let mut function = Function {
-        kind: hysteresis(curve, notes)?,
+        kind: response,
         ..Function::default()
     };
     set_rates(&mut function, Rates(8, 8));
     Ok(Some(Profile {
-        curve: Default::default(),
+        curve: kind,
         name: String::new(),
         sensor,
         speed_profile,

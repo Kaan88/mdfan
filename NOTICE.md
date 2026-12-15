@@ -13,7 +13,7 @@ comments mention held local copies of these sources while porting; it is not com
 | `crates/fanctl-engine/src/curve.rs` | `engine/utils.rs` (`normalize_profile`, `interpolate_profile`) |
 | `crates/fanctl-engine/src/functions.rs` | `engine/processors/functions.rs`, `engine/processors/profiles.rs` |
 | `crates/fanctl-engine/src/sensors.rs` | `repositories/custom_sensors_repo.rs` |
-| `crates/fanctl-engine/src/lib.rs` | `engine/commanders/graph.rs` (processor order); tests from `engine/tests.rs` |
+| `crates/fanctl-engine/src/lib.rs` | `engine/commanders/graph.rs` (processor order), `engine/commanders/mix.rs` (`MixFold` arithmetic); tests from `engine/tests.rs` |
 
 Deliberate differences are marked `NOTE(port)` in the source.
 

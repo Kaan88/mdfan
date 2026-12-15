@@ -69,11 +69,11 @@ fn noted(notes: &[Note], name: &str, detail: &str) -> bool {
 }
 
 #[test]
-fn a_follower_inherits_the_rounded_up_floor_and_rejects_transforms() {
+fn a_follower_keeps_the_rounded_up_floor_and_rejects_ambiguous_offsets() {
     let json = std::str::from_utf8(EXAMPLE).unwrap().replace("\"MinimumPercent\":28", "\"MinimumPercent\":70.2");
     let imported = from_json(json.as_bytes(), Some(TEST_BOARD)).unwrap();
     assert_eq!(imported.config.channels[3].min_duty, 71);
-    for flag in ["\"Proportional\":true", "\"SelectedOffset\":10"] {
+    for flag in ["\"Proportional\":true", "\"SelectedOffset\":101"] {
         let json = json.replace("\"Name\":\"Follow\",", &format!("\"Name\":\"Follow\",{flag},"));
         let imported = from_json(json.as_bytes(), Some(TEST_BOARD)).unwrap();
         assert!(imported.config.channels[3].profile.is_none());
@@ -117,10 +117,13 @@ fn imports_curves_channels_and_shared_followers() {
         }
     );
     assert_eq!(config.profiles[1].speed_profile, [(34.0, 21), (77.0, 100)]);
-    assert_eq!(config.profiles[2].speed_profile, [(0.0, 56), (99.99, 56)]);
+    assert_eq!(config.profiles[2].speed_profile, [(0.0, 56)]);
     assert_eq!(config.profiles[2].sensor, SOURCE_CPU_PACKAGE);
-    assert_eq!(config.profiles[3].function.step_size_max, 15);
-    assert_eq!(config.profiles[3].function.step_size_max_decreasing, 7);
+    assert_eq!(config.profiles[1].curve, Kind::Linear);
+    assert_eq!(config.profiles[2].curve, Kind::Flat);
+    assert!(matches!(config.profiles[3].curve, Kind::Mix { operation: Operation::Max, .. }));
+    assert_eq!(config.profiles[4].function.step_size_max, 15);
+    assert_eq!(config.profiles[4].function.step_size_max_decreasing, 7);
     assert!(noted(&notes.carried_over, "Follow", "shares"));
     assert!(noted(
         &notes.carried_over,
@@ -136,7 +139,7 @@ fn imports_curves_channels_and_shared_followers() {
         ("Spare", "disabled"),
         ("Bottom", "disabled"),
         ("GPU fan", "does not refer to a motherboard header"),
-        ("Combined duty", "Mix curve"),
+
         ("RPM", "RPM"),
         ("Side", "Board Duty"),
     ] {
@@ -149,6 +152,7 @@ fn imports_sources_and_orders_custom_sensors_by_dependency() {
     let Import { config, notes } = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap();
     let sensor = |name: &str| &config.sensors.iter().find(|s| s.name == name).unwrap().kind;
     assert_eq!(config.sensors[0].name, "Smoothed");
+    assert_eq!(sensor("Offset"), &SensorKind::Offset { source: SOURCE_GPU_CORE.into(), degrees: 12., proportional: false });
     assert_eq!(
         sensor("Smoothed"),
         &SensorKind::TimeAverage {
@@ -167,6 +171,7 @@ fn imports_sources_and_orders_custom_sensors_by_dependency() {
         ("Average", MixFunction::Avg),
         ("Minimum", MixFunction::Min),
         ("Total", MixFunction::Sum),
+        ("Difference", MixFunction::Subtract),
     ] {
         assert_eq!(
             sensor(name),
@@ -179,9 +184,9 @@ fn imports_sources_and_orders_custom_sensors_by_dependency() {
     assert!(noted(&notes.carried_over, "CPU Package", SOURCE_CPU_PACKAGE));
     assert!(noted(&notes.carried_over, "GPU Core", SOURCE_GPU_CORE));
     for (name, detail) in [
-        ("Difference", "Unsupported temperature mix"),
+
         ("File", "File custom sensor"),
-        ("Offset", "Offset custom sensor"),
+
         ("Board Temp", "Unsupported temperature source"),
         ("Board Mix", "Board Temp"),
         ("Trigger", "Board Temp"),
@@ -350,4 +355,49 @@ fn reports_each_control_when_the_export_and_board_chips_do_not_match() {
     assert!(config.channels.is_empty());
     assert!(noted(&notes.not_carried, "CPU", "No supported board description"));
     assert!(noted(&notes.not_carried, "Rear", "No supported board description"));
+}
+
+#[test]
+fn nested_maximum_orders_dependencies_and_omits_unknown_or_cyclic_mixes() {
+    let json = br#"{"FanControl":{"FanCurves":[
+        {"Name":"Top","SelectedMixFunction":0,"SelectedFanCurves":[{"Name":"M"},{"Name":"A"},{"Name":"B"}]},
+        {"Name":"Cycle","SelectedMixFunction":0,"SelectedFanCurves":[{"Name":"Cycle"},{"Name":"A"}]},
+        {"Name":"Unverified","SelectedMixFunction":9,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"M","SelectedMixFunction":0,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"A","Percent":43},{"Name":"B","Percent":60}],
+        "Controls":[
+          {"Identifier":"/lpc/nct6687d/control/0","Enable":true,"SelectedFanCurve":{"Name":"Top"}},
+          {"Identifier":"/lpc/nct6687d/control/2","Enable":true,"SelectedFanCurve":{"Name":"Cycle"}},
+          {"Identifier":"/lpc/nct6687d/control/3","Enable":true,"SelectedFanCurve":{"Name":"Unverified"}}]}}"#;
+    let Import {config, notes} = from_json(json, Some(TEST_BOARD)).unwrap();
+    assert_eq!(config.profiles.iter().map(|p|p.name.as_str()).collect::<Vec<_>>(), ["A","B","M","Top"]);
+    assert_eq!(config.profiles[3].curve.inputs().collect::<Vec<_>>(), ["M","A","B"]);
+    assert_eq!(config.channels[0].profile.as_deref(),Some("Top"));
+    assert!(config.channels[1..].iter().all(|c| c.profile.is_none()));
+    assert!(noted(&notes.not_carried,"Cycle","cyclic"));
+    assert!(noted(&notes.not_carried,"Unverified","verified percentage"));
+}
+
+#[test]
+fn imports_timed_percent_profiles_offsets_and_follow_transforms() {
+    let json = br#"{"FanControl":{
+        "CustomSensors":[{"Identifier":"Scaled","NickName":"Scaled","Offset":-5.5,"Proportional":true,
+            "SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/22"}}],
+        "FanCurves":[
+          {"Name":"Fan","SelectedTempSource":{"Identifier":"Scaled"},"IdleFanSpeed":30,"LoadFanSpeed":80,
+            "IdleTemperature":50,"LoadTemperature":70,"SelectedResponseTime":3},
+          {"Name":"Adaptive","SelectedTempSource":{"Identifier":"Scaled"},"IdleTemperature":50,"LoadTemperature":75,
+            "MinimumFanSpeed":20,"MaximumFanSpeed":100,"Step":2,"Deadband":3,"ResponseTime":2},
+          {"Name":"Sync","SelectedControl":{"Identifier":"/lpc/nct6687d/control/0"},"SelectedOffset":-10,"Proportional":true}],
+        "Controls":[
+          {"Identifier":"/lpc/nct6687d/control/0","Enable":true,"SelectedFanCurve":{"Name":"Fan"},"MinimumPercent":40},
+          {"Identifier":"/lpc/nct6687d/control/2","Enable":true,"SelectedFanCurve":{"Name":"Sync"}}]}}"#;
+    let config = from_json(json, Some(TEST_BOARD)).unwrap().config;
+    assert!(matches!(config.sensors[0].kind, SensorKind::Offset { degrees:-5.5, proportional:true, .. }));
+    assert_eq!(config.profiles[0].curve,Kind::Trigger {response:3});
+    assert_eq!(config.profiles[1].curve,Kind::Load {step:2,deadband:3,response:2});
+    assert_eq!(config.profiles[2].curve,Kind::Sync {source:"Fan".into(), offset:-10,proportional:true});
+    assert_eq!(config.channels[1].min_duty,40);
+    assert_eq!(config.channels[1].profile.as_deref(),Some("Sync"));
+    assert_eq!(Config::from_toml(&config.to_toml()).unwrap(),config);
 }

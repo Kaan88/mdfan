@@ -18,6 +18,12 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 
 ## Fans and Find my fans
 
+On the [Gigabyte B650 GAMING X AX V2](boards/gigabyte-b650-gaming-x-ax-v2.md),
+Default assigns both CPU_OPT and SYS_FAN3_PUMP to Pump with a 60% minimum.
+Leave pump protection enabled unless you have confirmed a fan is connected.
+The optional Board T1, T2 and T5 sensors are chip inputs; their physical locations
+have not been established.
+
 Select **Organize** on Fans. Drag a fan name or its grip to reorder the
 rows on Fans and Overview. A group moves together. With a grip focused,
 the Up and Down arrow keys also move the row.

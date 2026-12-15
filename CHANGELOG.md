@@ -4,15 +4,13 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Restrict new IT8689E control to owner verification builds, protect CPU_OPT as a possible pump, and verify the complete saved state on hand-back (#25).
+## 0.3.0-rc.1 - 2026-12-16
 
-- Name fan groups and customize their automatic colors in Organize. Dragging lifts a card and animates it into place.
-- Fans → Organize supports drag-and-drop ordering and named groups with a single profile assignment. Each fan keeps its own RPM, minimum duty and start/stop thresholds.
-- Find my fans can mark a dual-purpose fan/pump connector as a case fan. Pump protection stays on by default.
-
-- Add optional IT8689E motherboard temperature inputs T1, T2 and T5 to Sensors, history and curve selection.
-- Add experimental Gigabyte B650 GAMING X AX V2 fan control on IT8689E revision 2 and AMD Raphael Tctl/Tdie readings. Interrupted recovery remains unverified on hardware.
-- Recognize Fan Control AMD Tctl/Tdie and NVAPI device 0 core sensor IDs. Import per-header Start and Stop percentages and apply them with the existing minimum and pump floors.
+- Add experimental Gigabyte B650 GAMING X AX V2 control on IT8689E revision 2, AMD Raphael Tctl/Tdie and optional board temperature inputs T1, T2 and T5 (#25).
+- Verify saved BIOS state on hand-back. The board owner confirmed all five header mappings and individual automatic restoration; recovery after forced termination still needs hardware verification (#25).
+- Keep CPU_OPT and SYS_FAN3_PUMP at a 50% minimum by default. Find my fans can mark a confirmed fan on a dual-purpose connector as fan-only (#25).
+- Drag fans into order and organize them into named, colored groups with a shared profile and individual minimums and start/stop thresholds (#25).
+- Import Fan Control AMD Tctl/Tdie and NVAPI device 0 core sources and per-header Start and Stop percentages (#25).
 
 ## 0.2.2 - 2026-12-13
 

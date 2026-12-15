@@ -1,13 +1,8 @@
 # Gigabyte B650 GAMING X AX V2
 
-Experimental. Standard builds refuse new manual control while physical isolation is pending.
-Recovery remains available for previously recorded headers. Only the board owner should build
-with `cargo build --release --features fanctl-hw/it8689e-owner-test` for the staged checks in
-[the port guide](../ADDING-A-BOARD.md). Confirm each physical connection before running the engine.
-Record the original mode, output-enable bit and duty, then compare after hand-back.
-
-Normal operation and installer hand-back have been exercised on hardware. Manual control
+Experimental. The owner verified PCB revision 1.0 with BIOS F42e. Manual control
 requires IT8689E revision 2 and a header initially in BIOS automatic mode.
+Recovery after forced termination still needs a hardware check.
 
 | Item | Expected value |
 |---|---|
@@ -20,11 +15,11 @@ requires IT8689E revision 2 and a header initially in BIOS automatic mode.
 ## Headers
 
 The [board manual, pp. 20–21](https://download.gigabyte.com/FileList/Manual/mb_manual_b650-gx-v2_1201_e.pdf)
-lists five headers with a Sense pin. The order below is provisional. The non-V2
+lists five headers with a Sense pin. The owner confirmed the order below. The non-V2
 B650 GAMING X AX mapping in LibreHardwareMonitor includes a sixth header.
-Do not reuse it for V2. Verify labels against the board before enabling writes.
+Do not reuse that mapping for V2.
 
-| Index | Proposed connector | Role | Tach |
+| Index | Verified connector | Role | Tach |
 |---|---|---|---|
 | 0 | CPU_FAN | CPU | Yes |
 | 1 | SYS_FAN1 | System | Yes |
@@ -73,11 +68,20 @@ Restart the computer to recover a manual channel without a usable record.
 ## Verification
 
 - Firmware strings checked against Windows. IT8689E identifiers seen in a Fan Control export.
-- Synthetic RPM, duty, mode, temperature, importer and fake-board tests cover the proposed mapping.
+- Synthetic RPM, duty, mode, temperature, importer and fake-board tests cover the mapping.
 - Owner ran `fanctl-poc --once` with Fan Control active. Both temperatures and
   all five channels returned data. All five reported manual mode. A separate
   Fan Control IPC reading confirmed the five active indices, CPU Tctl/Tdie
-  and GPU sources. Simultaneous comparison and physical header tracing are pending.
+  and GPU sources. Simultaneous comparison with a reference monitor remains pending.
+- [Physical isolation](https://github.com/Kaan88/mdfan/pull/25#issuecomment-7752198855)
+  on combined build `f0999cc` confirmed all five labels. On standalone #25
+  `9f3ad84` with the owner-test feature, the owner tested each header separately:
+  [manual control and automatic readback passed](https://github.com/Kaan88/mdfan/pull/25#issuecomment-7752448765).
+  SYS_FAN3_PUMP missed one initial RPM sample. No pump was attached. Raw register
+  pairs were not captured for independent comparison.
+- [Combined build `4f692c4`](https://github.com/Kaan88/mdfan/pull/25#issuecomment-7752303113)
+  restored all five on S3 suspend, reacquired them on wake and restored them on
+  graceful exit. The release candidate itself has not been tested on hardware.
 - A combined Windows build reported manual control on all five wired indices.
   During an installer update the previous engine logged automatic readback
   for all five. The restarted engine resumed control. This does not exercise

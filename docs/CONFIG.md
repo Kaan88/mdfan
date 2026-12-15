@@ -1,6 +1,6 @@
 # Engine configuration reference
 
-One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the board default. The defaults below apply when **individual TOML keys are omitted**. A complete document includes its channel list. To release all assigned headers, use `channel = []`.
+One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the MSI default. The defaults below apply when **individual TOML keys are omitted**. A complete document includes its channel list. To release all assigned headers, use `channel = []`.
 
 ## Top level
 
@@ -104,7 +104,7 @@ once. Omitted channels follow in hardware order. Older arrays such as
 
 | Key in `[[channel]]` | Default or requirement | Meaning |
 |---|---|---|
-| `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). Board-aware validation rejects indices beyond the physical headers |
+| `index` | Required | Integer 0–15, in chip order. Use a physical index from the [MSI](boards/msi-mpg-z790-carbon-wifi.md) or [Gigabyte](boards/gigabyte-b650-gaming-x-ax-v2.md) header table. Board-aware validation rejects indices beyond the physical headers |
 | `name` | Required | Display name |
 | `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
 | `case_fan` | false | Only for dual-purpose fan/pump headers. Set true only after verifying a case fan is connected. This permits duty below 50% including stop. Dedicated pump headers reject this setting |
@@ -115,7 +115,7 @@ once. Omitted channels follow in hardware order. Older arrays such as
 
 Include at least one `[[channel]]` table or specify `channel = []` at the top level to leave all fans on BIOS control. Empty files and prefixes missing the channel list are refused.
 
-The supported board’s generated Default lists every header. CPU headers start on CPU with a 30% floor, pump headers on Pump with a 60% floor and system headers on BIOS with a zero floor. CPU, Pump and Case all use the 20-second CPU average, asymmetric Smoothed settings shown above, and 4-point rises / 2-point falls per tick with a one-point minimum in both directions.
+Each board’s generated Default lists every header. CPU headers start on CPU with a 30% floor, pump and dual-purpose headers on Pump with a 60% floor and system headers on BIOS with a zero floor. CPU, Pump and Case all use the 20-second CPU average, asymmetric Smoothed settings shown above, and 4-point rises / 2-point falls per tick with a one-point minimum in both directions.
 
 ## Saving and migration
 

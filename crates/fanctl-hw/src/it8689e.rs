@@ -45,12 +45,9 @@ fn probe(port: &LpcPort<'_>) -> Result<(u16, u8), DetectError> {
     Ok((base, port.read_byte(0x22).map_err(Io)? & 0xf))
 }
 
-fn allow_manual() -> Result<(), String> {
-    if cfg!(feature = "it8689e-owner-test") {
-        Ok(())
-    } else {
-        Err("IT8689E control disabled pending physical header verification".into())
-    }
+// Only the five channels on revision 2 have been physically verified (PR #25).
+fn verified_channel(revision: u8, index: usize) -> bool {
+    revision == 2 && index < 5 && index < TACH.len()
 }
 
 impl It8689e<'_> {
@@ -66,7 +63,7 @@ impl It8689e<'_> {
     }
 
     fn ensure_control(&self, i: usize) -> Result<(), String> {
-        if self.revision != 2 || i >= TACH.len() {
+        if !verified_channel(self.revision, i) {
             return Err("unsupported IT8689E revision or channel".into());
         }
         self.check().map_err(|e| e.to_string())
@@ -176,7 +173,6 @@ impl Chip for It8689e<'_> {
     }
     fn save(&self, i: usize) -> Result<SavedChannel, String> {
         self.ensure_control(i)?;
-        allow_manual()?;
         let bios = Bios::capture(self, i)?;
         bios.persist()?;
         Ok(Box::new(bios))
@@ -184,7 +180,6 @@ impl Chip for It8689e<'_> {
 
     fn write(&self, i: usize, raw: u8) -> Result<(), String> {
         self.ensure_control(i)?;
-        allow_manual()?;
         control::manual(self, i, raw)
     }
 
@@ -224,8 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn manual_control_requires_owner_build() {
-        assert_eq!(allow_manual().is_ok(), cfg!(feature = "it8689e-owner-test"));
+    fn only_revision_two_and_the_five_verified_headers_allow_control() {
+        for revision in 0..=15 {
+            for index in 0..=6 {
+                assert_eq!(verified_channel(revision, index), revision == 2 && index <= 4);
+            }
+        }
     }
 
     #[test]

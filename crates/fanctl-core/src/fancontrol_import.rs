@@ -73,7 +73,40 @@ pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Impor
     );
     let (profiles, channels) =
         import_controls(&setup.fan_curves, &setup.controls, board, &mut sources, &mut notes);
+    let mut tray_sensors: Vec<crate::config::TraySensor> = Vec::new();
+    for icon in export.main_window.and_then(|w| w.tray_icons).unwrap_or_default() {
+        let Some(sensor) = icon.sensor_id else { continue };
+        let id = &sensor.identifier;
+        let source = sources.known.get(id).cloned().or_else(|| {
+            // Fan Control can list tray-only sources absent from the sensor inventory.
+            if id == "/amdcpu/0/temperature/2" {
+                Some(SOURCE_CPU_PACKAGE.to_owned())
+            } else if id.strip_prefix("NVApiWrapper/0-").and_then(|s| s.strip_suffix("/sensor/0"))
+                .is_some_and(|s| !s.is_empty() && !s.contains('/')) {
+                Some(SOURCE_GPU_CORE.to_owned())
+            } else {
+                builtin_source(id, sensor.name()).map(str::to_owned)
+            }
+        });
+        let Some(source) = source else {
+            notes.omitted(sensor.name(), "Unknown tray temperature source.");
+            continue;
+        };
+        let Some(color) = icon.color else { continue };
+        let color = if color.len() == 9 && color.starts_with('#')
+            && color[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
+            format!("#{}", &color[3..])
+        } else { color };
+        let pin = crate::config::TraySensor { source, color };
+        if pin.rgb().is_none() || tray_sensors.iter().any(|s| s.source == pin.source) {
+            notes.omitted(sensor.name(), "Invalid tray color or duplicate sensor.");
+            continue;
+        }
+        notes.carried(sensor.name(), format!("Tray temperature in {}.", pin.color));
+        tray_sensors.push(pin);
+    }
     let config = Config {
+        tray_sensors,
         poll_interval_ms: 1000,
         sensors,
         profiles,

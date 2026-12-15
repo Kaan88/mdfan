@@ -63,6 +63,15 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 ### The tray and stopping the engine
 
+Select **Sensors → Tray icons** to pin a temperature. Choose its color in the
+Windows color dialog. To edit a pinned sensor, select its entry and choose
+**Change color** or **Remove from tray**. Click **Apply** to save the current
+configuration. The [TOML file](CONFIG.md#temperature-tray-icons) accepts exact
+hex colors. Each icon shows rounded degrees Celsius. Hover for the sensor name.
+Windows may initially put new icons in the notification overflow. The engine
+keeps them updated while the editor is closed. Fan Control import carries over
+recognized sensor IDs and the RGB portion of the exported colors.
+
 Left-click the tray icon to open the window. The right-click menu has **Open mdfan**, **Pause control (fans back to BIOS)** or **Resume control**, a **Configuration** submenu, and **Exit (fans back to BIOS)**. The tooltip shows the CPU and GPU temperatures while the engine controls the fans, and otherwise its state, for example "paused, fans on BIOS control" or "header recovery needed, see the window".
 
 - **Pause** hands every header back to BIOS control. The engine keeps reading sensors and stays paused, also through sleep, until you resume.

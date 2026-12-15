@@ -145,6 +145,27 @@ fn imports_curves_channels_and_shared_followers() {
 }
 
 #[test]
+fn imports_argb_tray_colors_and_rejects_bad_or_duplicate_entries() {
+    let bytes = br##"{"FanControl":{"FanCurves":[],"Controls":[]},
+        "MainWindow":{"TrayIcons":[
+            {"SensorId":{"Identifier":"/amdcpu/0/temperature/2"},"Color":"#FF123456"},
+            {"SensorId":{"Identifier":"NVApiWrapper/0-Test/sensor/0"},"Color":"#00abcd"},
+            {"SensorId":{"Identifier":"/amdcpu/0/temperature/2"},"Color":"#ffffff"},
+            {"SensorId":{"Identifier":"NVApiWrapper/1-Test/sensor/0"},"Color":"#cccccc"}
+        ]}}"##;
+    let mut cfg = from_json(bytes, None).unwrap().config;
+    assert_eq!(cfg.tray_sensors.len(), 2);
+    assert_eq!(cfg.tray_sensors[0].source, SOURCE_CPU_PACKAGE);
+    assert_eq!(cfg.tray_sensors[0].rgb(), Some(0x123456));
+    assert_eq!(cfg.tray_sensors[1].source, SOURCE_GPU_CORE);
+    assert_eq!(cfg.tray_sensors[1].rgb(), Some(0xabcd));
+    cfg.tray_sensors[1].color = "#ff12zz".into();
+    assert!(cfg.validate().is_err());
+    cfg.tray_sensors[1] = cfg.tray_sensors[0].clone();
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
 fn imports_sources_and_orders_custom_sensors_by_dependency() {
     let Import { config, notes } = from_json(EXAMPLE, Some(TEST_BOARD)).unwrap();
     let sensor = |name: &str| &config.sensors.iter().find(|s| s.name == name).unwrap().kind;

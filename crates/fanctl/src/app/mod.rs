@@ -24,6 +24,7 @@ mod import;
 mod layout;
 mod overview;
 mod sensors;
+mod tray_settings;
 mod setup;
 mod settings;
 mod ui;
@@ -132,6 +133,7 @@ pub enum T {
     HistoryRange,
     HistoryLegend,
     SensorRow(usize),
+    TraySettings,
     AddSensor,
     RemoveSensor,
     SensorName,
@@ -345,7 +347,7 @@ impl T {
             | T::HistoryRange
             | T::HistoryLegend
             | T::SensorRow(_)
-            | T::AddSensor
+            | T::TraySettings | T::AddSensor
             | T::RemoveSensor
             | T::SensorName
             | T::SensorKind
@@ -432,7 +434,7 @@ impl T {
                 | T::RemovePoint
                 | T::LimitCheck
                 | T::SensorRow(_)
-                | T::AddSensor
+                | T::TraySettings | T::AddSensor
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
@@ -1237,7 +1239,8 @@ impl FanApp {
             && i < self.edit.sensors.len()
         {
             self.sensor_scroll = 0.0;
-            self.edit.sensors.remove(i);
+            let removed = self.edit.sensors.remove(i);
+            self.edit.tray_sensors.retain(|pin| pin.source != removed.name);
             self.cur_sensor = if self.edit.sensors.is_empty() {
                 None
             } else {
@@ -2091,7 +2094,7 @@ impl FanApp {
                 }
             }
             Page::Sensors => {
-                for t in [T::AddSensor, T::RemoveSensor, T::HistoryLegend, T::HistorySeries] {
+                for t in [T::TraySettings, T::AddSensor, T::RemoveSensor, T::HistoryLegend, T::HistorySeries] {
                     if let Some(hit) = check(t) {
                         return Some(hit);
                     }
@@ -2206,6 +2209,13 @@ impl FanApp {
             }
             T::SensorRow(i) => {
                 self.select_sensor(i);
+                cx.request_redraw_all();
+            }
+            T::TraySettings => {
+                self.let_go();
+                if tray_settings::edit(&mut self.edit) {
+                    self.after_edit();
+                }
                 cx.request_redraw_all();
             }
             T::AddSensor => {
@@ -2598,6 +2608,7 @@ impl FanApp {
                     stops.push(T::SensorRow(i));
                 }
                 stops.extend([
+                    T::TraySettings,
                     T::AddSensor,
                     T::RemoveSensor,
                     T::SensorName,

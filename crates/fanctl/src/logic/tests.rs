@@ -552,6 +552,7 @@ fn a_cycle_in_the_config_ends_the_search() {
     let config = Config {
         poll_interval_ms: 1000,
         sensors: vec![sensor("A", vec!["B"]), sensor("B", vec!["A"]), sensor("C", vec!["gpu_core", "A"])],
+        tray_sensors: vec![],
         profiles: vec![],
         channels: vec![],
     };

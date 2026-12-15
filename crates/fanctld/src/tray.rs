@@ -1,5 +1,6 @@
 //! The tray icon and its menu.
 
+pub(crate) mod numbers;
 use fanctl_core::configurations::Name;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
@@ -77,6 +78,7 @@ fn load_icon() -> HICON {
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
+    numbers: numbers::Numbers,
     shown: bool,
 }
 
@@ -96,7 +98,7 @@ fn copy_tip(dst: &mut [u16], text: &str) {
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
-        Tray { hwnd, icon: load_icon(), shown: false }
+        Tray { hwnd, icon: load_icon(), numbers: Default::default(), shown: false }
     }
 
     fn data(&self, tip: &str) -> NOTIFYICONDATAW {
@@ -114,6 +116,7 @@ impl Tray {
 
     /// Adds the icon; also after the taskbar restarted (its old icon is gone then).
     pub fn add(&mut self, tip: &str) {
+        self.numbers.invalidated();
         let data = self.data(tip);
         // SAFETY: `data` is a fully initialised struct for our window.
         self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
@@ -146,7 +149,12 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
+    pub fn sync_sensors(&mut self, samples: &[numbers::Sample]) {
+        self.numbers.sync(self.hwnd, samples);
+    }
+
     pub fn remove(&mut self) {
+        self.sync_sensors(&[]);
         let data = self.data("");
         // SAFETY: as in `add`.
         unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };

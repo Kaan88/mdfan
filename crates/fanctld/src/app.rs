@@ -42,6 +42,7 @@ thread_local! {
     static SECTION: RefCell<Option<Section>> = const { RefCell::new(None) };
     static HISTORY: RefCell<Option<HistorySection>> = const { RefCell::new(None) };
     static CONFIG_FILE: RefCell<Option<ConfigWorker>> = const { RefCell::new(None) };
+    static SAMPLES: RefCell<Vec<tray::numbers::Sample>> = const { RefCell::new(Vec::new()) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     static REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
     /// The hardware could not be opened yet: its block is published every tick instead, and
@@ -439,6 +440,7 @@ fn on_tick(hwnd: HWND) {
         });
         alerts = Some(daemon.take_stall_alerts());
         text = Some(daemon.tray_text());
+        SAMPLES.with_borrow_mut(|samples| daemon.swap_tray_samples(samples));
         PAUSED.store(matches!(daemon.mode(), Mode::Paused(_)), Ordering::SeqCst);
         interval_ms = timer_ms(daemon.poll_interval());
     });
@@ -480,6 +482,9 @@ fn on_tick(hwnd: HWND) {
             }
         });
     }
+    SAMPLES.with_borrow(|samples| TRAY.with_borrow_mut(|tray| {
+        if let Some(tray) = tray { tray.sync_sensors(samples); }
+    }));
     if let Some(text) = text.filter(|text| TIP.with_borrow(|tip| tip != text)) {
         TIP.with_borrow_mut(|tip| tip.clone_from(&text));
         TRAY.with_borrow_mut(|tray| {

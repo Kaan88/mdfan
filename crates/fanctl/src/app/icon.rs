@@ -29,6 +29,10 @@ static APPLIED: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn owner() -> HWND {
+    WINDOW.load(Ordering::Relaxed)
+}
+
 pub fn set_config_pending(pending: bool) {
     let hwnd = WINDOW.load(Ordering::Relaxed);
     if hwnd.is_null() || PENDING.load(Ordering::Relaxed) == pending {

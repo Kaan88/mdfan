@@ -539,6 +539,7 @@ mod tests {
         Engine::new(&Config {
             poll_interval_ms: 1000,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 name: "Test Profile".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
@@ -1363,6 +1364,7 @@ mod tests {
         let config = Config {
             poll_interval_ms: 1000,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 name: "Flat".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
@@ -1393,6 +1395,7 @@ mod tests {
         let mut config = Config {
             poll_interval_ms: 1000,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 name: "Flat".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
@@ -1477,7 +1480,7 @@ mod tests {
     // ---- Ports of the custom-sensors-repo failsafe tests ----
 
     fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
-        Config { poll_interval_ms: 1000, sensors, profiles: vec![], channels: vec![] }
+        Config { sensors, profiles: vec![], channels: vec![], ..Config::generic() }
     }
 
     #[test]

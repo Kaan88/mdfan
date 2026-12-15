@@ -217,6 +217,7 @@ pub struct Daemon<B: Board> {
     description: Option<&'static BoardDescription>,
     engine: Engine,
     config: Config,
+    tray_samples: Vec<crate::tray::numbers::Sample>,
     config_mtime: u64,
     config_error: Option<String>,
     mode: Mode,
@@ -336,6 +337,7 @@ impl<B: Board> Daemon<B> {
             description,
             engine: Engine::with_headers(&config, Some(headers)),
             config,
+            tray_samples: Vec::new(),
             config_mtime,
             config_error,
             mode,
@@ -566,6 +568,7 @@ impl<B: Board> Daemon<B> {
         };
 
         if self.suspended {
+            self.tray_samples.clear();
             self.release_all(now);
             self.block.tick = self.ticks;
             self.block.unix_ms = unix_ms;
@@ -623,6 +626,7 @@ impl<B: Board> Daemon<B> {
         let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
         fill_status(output, &inputs, &mut self.block);
         self.commands = output.channels;
+        crate::tray::numbers::sample(&mut self.tray_samples, &self.config, &inputs, output);
 
         let snapshot = self.board.snapshot();
         observe_modes(&mut self.unverified, snapshot.as_ref());
@@ -1039,6 +1043,10 @@ impl<B: Board> Daemon<B> {
                 left.clamp(0.0, f32::from(IDENTIFY_SECONDS)) as u8
             });
         }
+    }
+
+    pub fn swap_tray_samples(&mut self, other: &mut Vec<crate::tray::numbers::Sample>) {
+        std::mem::swap(&mut self.tray_samples, other);
     }
 
     /// The tray icon's tooltip.

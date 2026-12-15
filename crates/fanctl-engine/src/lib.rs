@@ -1480,7 +1480,7 @@ mod tests {
     // ---- Ports of the custom-sensors-repo failsafe tests ----
 
     fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
-        Config { poll_interval_ms: 1000, nvidia_profile: None, sensors, profiles: vec![], channels: vec![] }
+        Config { sensors, profiles: vec![], channels: vec![], ..Config::generic() }
     }
 
     #[test]

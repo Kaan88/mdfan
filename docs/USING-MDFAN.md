@@ -23,7 +23,7 @@ rows on Fans and Overview. A group moves together. With a grip focused,
 the Up and Down arrow keys also move the row.
 
 Choose **New group** for one fan, then choose that group for each additional
-member. Type a name in **Group name**. A new group gets an unused color.
+member. The suggested name is selected immediately. Type to replace it or edit **Group name** later. A new group gets an unused color.
 Click the color dot to customize it. Dragging lifts a card, and the line
 shows where it will land. Escape cancels the drag.
 Use the group's single profile selector to set the curve for every

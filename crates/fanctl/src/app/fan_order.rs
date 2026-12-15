@@ -440,6 +440,8 @@ mod tests {
         app.sync_channels();
 
         app.choose(T::FanGroup(0), 1);
+        assert!(app.focus.is_focused(T::ChanName(0)));
+        assert_eq!(app.texts[1].field.field_mut().selected_text(), "Group 1");
         app.choose(T::FanGroup(4), 1);
         app.choose(T::FanGroup(2), 1);
         assert_eq!(&order(&app.edit, 5)[..5], &[0, 4, 2, 1, 3]);

@@ -1130,6 +1130,10 @@ impl FanApp {
             T::FanGroup(i) => {
                 if let Some(&value) = self.dds[GROUP_SLOT + usize::from(i)].value(choice) {
                     self.group_with(i, value);
+                    if value == usize::MAX && self.edit.fan_group(i).is_some() {
+                        self.focus.focus(T::ChanName(i));
+                        self.texts[1 + usize::from(i)].field.field_mut().select_all();
+                    }
                 }
             }
             T::SensorKind | T::SensorSource | T::MixFn | T::AddSource => self.choose_sensor(t, choice),
@@ -1789,6 +1793,15 @@ impl FanApp {
                 InputOutcome::Chosen(choice) => {
                     self.set_focus(cx, Some(t));
                     self.choose(t, choice);
+                    if let T::FanGroup(id) = t
+                        && self.focus.is_focused(T::ChanName(id)) {
+                        let count = self.headers().len();
+                        let order = fan_order::order(&self.edit, count);
+                        if let Some(pos) = order[..count].iter().position(|&i| i == usize::from(id)) {
+                            let visible = layout.f_visible.len().max(1);
+                            self.fan_scroll = self.fan_scroll.min(pos).max((pos+1).saturating_sub(visible));
+                        }
+                    }
                     cx.request_redraw_all();
                     return true;
                 }
@@ -2987,6 +3000,9 @@ impl App for FanApp {
             }
         }
         self.draw_all(p, (w, h), caret_on, cx.focused(), |p, r| cx.frost(p, r));
+        if self.organizing && matches!(self.focus.focused(), Some(T::ChanName(_))) {
+            self.update_ime(cx);
+        }
         // Windows 11's snap layouts over the maximize button, clear of the resize band.
         if !chrome::NATIVE_FRAME {
             let mut max = ui::caption_rects(w)[1];

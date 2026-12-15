@@ -40,6 +40,9 @@ pub struct Config {
     /// Channels not listed are left to the BIOS.
     #[serde(rename = "channel")]
     pub channels: Vec<Channel>,
+    /// Display order in groups of physical header IDs. A group shares its profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fan_layout: Vec<Vec<u8>>,
 }
 
 fn default_poll_interval_ms() -> u32 {
@@ -275,6 +278,18 @@ pub fn named_revision(revision: u32, name: &str) -> u32 {
 }
 
 impl Config {
+    /// A physical header remains independent when absent from the display layout.
+    pub fn fan_group(&self, index: u8) -> Option<&[u8]> {
+        self.fan_layout.iter().find(|g| g.contains(&index)).map(Vec::as_slice)
+    }
+
+    pub fn ungroup(&mut self, index: u8) {
+        if let Some(pos) = self.fan_layout.iter().position(|g| g.len() > 1 && g.contains(&index)) {
+            self.fan_layout[pos].retain(|&i| i != index);
+            self.fan_layout.insert(pos + 1, vec![index]);
+        }
+    }
+
     /// Stable fingerprint of the settings alone. Zero means unknown.
     pub fn revision(&self) -> u32 {
         fnv1a(2166136261, self.to_toml().bytes()).max(1)
@@ -454,6 +469,36 @@ impl Config {
             }
         }
 
+        let mut listed = [false; CHANNEL_COUNT];
+        for group in &self.fan_layout {
+            if group.is_empty() || group.len() > CHANNEL_COUNT {
+                errors.push("fan_layout requires nonempty groups of physical headers".into());
+                break;
+            }
+            let mut leader = None;
+            for &index in group {
+                let Some(slot) = listed.get_mut(usize::from(index)) else {
+                    errors.push("fan_layout contains an invalid header".into());
+                    break;
+                };
+                if std::mem::replace(slot, true) || board.is_some_and(|b| usize::from(index) >= b.headers.len()) {
+                    errors.push("fan_layout contains a duplicate or unavailable header".into());
+                    break;
+                }
+                if group.len() > 1 {
+                    let Some(ch) = self.channels.iter().find(|c| c.index == index) else {
+                        errors.push("grouped headers must be configured".into());
+                        break;
+                    };
+                    if board.and_then(|b| b.headers.get(usize::from(index))).is_some_and(|h| h.configured(Some(ch)).min_duty() > 0) {
+                        errors.push("Keep pump headers independent".into());
+                    }
+                    if *leader.get_or_insert(ch.profile.as_deref()) != ch.profile.as_deref() {
+                        errors.push("Grouped fans must use the same profile".into());
+                    }
+                }
+            }
+        }
         errors.finish()
     }
 
@@ -511,6 +556,7 @@ impl Config {
                 channel(6, "SYS_FAN5", None, 0),
                 channel(7, "SYS_FAN6", None, 0),
             ],
+            fan_layout: Vec::new(),
         }
     }
 
@@ -554,6 +600,7 @@ impl Config {
                     tach: true,
                 }
             }).collect(),
+            fan_layout: Vec::new(),
         }
     }
 

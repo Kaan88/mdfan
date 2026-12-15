@@ -107,10 +107,11 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
         // A card too short for its rows loses the bottom of the last ones, not its frame.
         let body = Rect::new(l.fan_card.x, l.fan_head.bottom(), l.fan_card.w, l.fan_card.bottom() - l.fan_head.bottom());
         let clip = p.clip(body);
-        for i in l.overview_visible.clone() {
+        for pos in l.overview_visible.clone() {
+            let i = l.order[pos];
             let row = &ov.rows[i];
             let r = l.fan_rows[i];
-            if i > l.overview_visible.start {
+            if pos > l.overview_visible.start {
                 ui::divider(p, &pal, r.x, r.y, r.w);
             }
             let hovered = row.clickable && hover == Some(T::FanRow(i));

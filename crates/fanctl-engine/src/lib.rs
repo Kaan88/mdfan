@@ -573,6 +573,7 @@ mod tests {
                 start_duty: 0, stop_duty: 0, case_fan: false,
                 tach: true,
             }],
+            fan_layout: Vec::new(),
         })
     }
 
@@ -1407,6 +1408,7 @@ mod tests {
                 Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
                 Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
             ],
+            fan_layout: Vec::new(),
         };
         let mut runner = Runner::new(&config);
         let output = runner.tick(Some(20.0), Some(20.0));
@@ -1433,6 +1435,7 @@ mod tests {
                 function: Function::default(),
             }],
             channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, case_fan: false, tach: true }],
+            fan_layout: Vec::new(),
         };
         let mut runner = Runner::new(&config);
         assert!(runner.tick(Some(20.0), None).channels[0].write);
@@ -1510,7 +1513,7 @@ mod tests {
     // ---- Ports of the custom-sensors-repo failsafe tests ----
 
     fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
-        Config { poll_interval_ms: 1000, sensors, profiles: vec![], channels: vec![] }
+        Config { sensors, profiles: vec![], channels: vec![], ..Config::generic() }
     }
 
     #[test]

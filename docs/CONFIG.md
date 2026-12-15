@@ -71,6 +71,15 @@ ignore_hysteresis_at_limits = true
 
 **Supply all three of `deviance`, `response_delay` and `only_downward` for Standard.** Validation names the profile and each missing setting. A rejected reload preserves the running configuration. With Identity, omit the Standard fields. Top-level, profile, function and channel tables reject unknown keys. The sensor and function-kind variant fields lack that strict unknown-key check.
 
+## Fan order and shared profiles
+
+**Fans → Organize** saves a top-level `fan_layout` array. For example,
+`fan_layout = [[0, 2], [1], [3]]` shows channels 0 and 2 together ahead of
+1 and 3. Omitted channels follow in hardware order. Each physical index can
+appear once. All members must reference the same profile or all use BIOS
+control. Pump headers must remain independent. Control, tachometer, stall
+and minimum settings are always keyed by physical index.
+
 ## Channels
 
 | Key in `[[channel]]` | Default or requirement | Meaning |

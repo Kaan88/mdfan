@@ -1367,6 +1367,9 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
             });
         }
     }
+    if saved.fan_layout != edit.fan_layout {
+        edits.push(PendingEdit { page: Page::Fans, phrase: "to fan order and groups".into(), changes: 1, fans: None });
+    }
     for added in &edit.profiles[common..] {
         edits.push(PendingEdit {
             page: Page::Curves,

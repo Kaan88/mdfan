@@ -25,12 +25,40 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     } else {
         format!("{count} headers · {used_count} driven by mdfan")
     };
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.find_fans.x - 10.0);
-    super::setup::draw_entry(app, p, l, window_focused);
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.organize.x - 10.0);
+    button::draw(p,&pal,l.organize,if app.organizing {"Done"} else {"Organize"},Kind::Secondary,
+        app.button_look(T::OrganizeFans,l,window_focused));
+    if !app.organizing { super::setup::draw_entry(app, p, l, window_focused); }
 
     let cols = l.f_cols;
     ui::card(p, &pal, l.f_card);
     let head_cy = l.f_card.y + 22.0;
+    if app.organizing {
+        let x=l.left+l.width*0.40;
+        ui::caption(p,cols.name_x,head_cy,"FAN / HEADER",pal.muted);
+        ui::caption(p,x,head_cy,"SHARED PROFILE",pal.muted);
+        ui::caption(p,l.right-150.0,head_cy,"MOVE GROUP",pal.muted);
+        for pos in l.f_visible.clone() {
+            let i=l.order[pos];
+            let r=l.c_reading[i];
+            let name=logic::channel_of(&app.edit,i).map_or(headers[i].name,|c| c.name.as_str());
+            let w=x-cols.name_x-8.0;
+            p.text(Face::Semibold,12.5,cols.name_x,r.cy()-7.0,name,pal.text,w);
+            p.text(Face::Ui,11.0,cols.name_x,r.cy()+7.0,headers[i].name,pal.muted,w);
+            if l.c_profile[i].w>0.0 {
+                let look=app.dropdown_look(T::ChanProfile(i as u8),l.c_profile[i],window_focused,false);
+                draw_dropdown(p,&pal,l.c_profile[i],&app.dds[6+i],look);
+            } else { p.text(Face::Ui,12.0,x,r.cy(),"Independent",pal.muted,140.0); }
+            for (down,rect,label) in [(false,l.up[i],"Up"),(true,l.down[i],"Down")] {
+                if rect.w>0.0 {
+                    button::draw(p,&pal,rect,label,Kind::Secondary,app.button_look(T::MoveFan(i as u8,down),l,window_focused));
+                }
+            }
+        }
+        p.paragraph(Face::Ui,12.0,l.f_note.x,l.f_note.y,l.f_note.w,
+            "Joining a fan adopts its profile. Changing the profile affects the whole group. Minimum speeds and RPM readings stay separate. Choose Independent to unlink. Select Done, then Apply.",pal.muted);
+        return;
+    }
     ui::caption(p, cols.name_x, head_cy, "NAME", pal.muted);
     ui::caption(p, cols.prof_x, head_cy, "PROFILE", pal.muted);
     ui::caption(p, cols.min_x, head_cy, "MINIMUM", pal.muted);
@@ -41,7 +69,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
 
     let controlling = app.identify_enabled();
     let note_pump = logic::pump_note();
-    for i in l.f_visible.clone() {
+    for pos in l.f_visible.clone() {
+        let i = l.order[pos];
         let index = i as u8;
         let channel = logic::channel_of(&app.edit, i);
         let used = channel.is_some_and(|c| c.profile.is_some());
@@ -55,8 +84,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             .map(|status| status.rpm);
         let speed = logic::fan_speed(&headers[i], channel, rpm);
         let row_cy = l.c_name[i].cy();
-        if i > l.f_visible.start {
-            let row_top = (l.c_name[i - 1].cy() + row_cy) / 2.0;
+        if pos > l.f_visible.start {
+            let row_top = (l.c_name[l.order[pos-1]].cy() + row_cy) / 2.0;
             ui::divider(p, &pal, l.f_card.x + 16.0, row_top, l.f_card.w - 32.0);
         }
 

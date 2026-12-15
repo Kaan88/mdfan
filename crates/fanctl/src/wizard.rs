@@ -81,6 +81,7 @@ impl Wizard {
 
     pub fn no(&mut self) {
         if matches!(self.step, Step::Answer { .. }) {
+            self.draft.ungroup(self.index as u8);
             let channel = self.channel_mut();
             channel.profile = None;
             self.advance();
@@ -156,6 +157,9 @@ impl Wizard {
         }
         let profile = choice.checked_sub(1).and_then(|i| self.draft.profiles.get(i)).map(|p| p.name.clone());
         let floor = self.assigned_header().min_duty();
+        if floor > 0 || logic::channel_of(&self.draft, self.index).is_some_and(|c| c.profile != profile) {
+            self.draft.ungroup(self.index as u8);
+        }
         let channel = self.channel_mut();
         if profile.is_some() { channel.min_duty = channel.min_duty.max(floor); }
         channel.name = name.into();

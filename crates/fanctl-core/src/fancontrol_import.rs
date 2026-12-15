@@ -76,6 +76,7 @@ pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Impor
     let config = Config {
         poll_interval_ms: 1000,
         sensors,
+        fan_layout: Vec::new(),
         profiles,
         channels,
     };

@@ -18,6 +18,7 @@
 mod configurations;
 mod curves;
 mod fans;
+mod fan_order;
 mod history;
 mod icon;
 mod import;
@@ -149,6 +150,8 @@ pub enum T {
     NoTach(u8),
     Identify(u8),
     FindFans,
+    OrganizeFans,
+    MoveFan(u8,bool),
     SetupPrimary,
     SetupNo,
     SetupCancel,
@@ -355,7 +358,7 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::OrganizeFans | T::MoveFan(..) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
@@ -437,6 +440,7 @@ impl T {
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
+                | T::OrganizeFans | T::MoveFan(..)
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
@@ -495,6 +499,7 @@ pub struct FanApp {
     board: BoardIdentity,
     pub status: Option<StatusBlock>,
     fan_scroll: usize,
+    organizing: bool,
     overview_scroll: usize,
     view: EngineView,
     watch: [Watch; 2],
@@ -609,6 +614,7 @@ impl FanApp {
             board,
             status: None,
             fan_scroll: 0,
+            organizing: false,
             overview_scroll: 0,
             view: EngineView::Off,
             watch: [Watch::default(); 2],
@@ -812,7 +818,13 @@ impl FanApp {
                 .as_deref()
                 .and_then(|name| self.edit.profiles.iter().position(|p| p.name == name))
                 .map_or(0, |k| k + 1);
-            self.dds[6 + i] = Dropdown::new(options.clone(), selected);
+            self.dds[6 + i] = if self.organizing {
+                self.group_picker(i)
+            } else if self.edit.fan_group(i as u8).is_some_and(|g| g.len() > 1) {
+                let mut linked=options.clone();
+                for (_,label) in &mut linked { label.push_str(" · group"); }
+                Dropdown::new(linked, selected)
+            } else { Dropdown::new(options.clone(), selected) };
             let floor = f64::from(self.headers().get(i).map_or(0, |header| header.configured(logic::channel_of(&self.edit, i)).min_duty()));
             self.nums[11 + i].nf = NumberField::new(floor, 100.0, 1.0, min_duty.max(floor));
         }
@@ -1082,13 +1094,12 @@ impl FanApp {
                 self.sync_response();
             }
             T::ChanProfile(i) => {
-                let index = i;
-                if let Some(channel) = self.edit.channels.iter_mut().find(|c| c.index == index) {
-                    channel.profile = if choice == 0 {
-                        None
-                    } else {
-                        self.edit.profiles.get(choice - 1).map(|p| p.name.clone())
-                    };
+                if self.organizing {
+                    if let Some(&(value,_)) = self.dds[6 + usize::from(i)].options().get(choice) {
+                        self.group_with(i, value);
+                    }
+                } else {
+                    self.assign_fan_profile(i, choice);
                 }
             }
             T::SensorKind | T::SensorSource | T::MixFn | T::AddSource => self.choose_sensor(t, choice),
@@ -1254,6 +1265,10 @@ impl FanApp {
         if page == self.page {
             return;
         }
+        if self.organizing {
+            self.organizing = false;
+            self.sync_channels();
+        }
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1334,7 +1349,8 @@ impl FanApp {
             }
             BannerAction::ShowStalled(index) => {
                 self.go_to_page(Page::Fans);
-                self.fan_scroll = index;
+                self.fan_scroll = fan_order::order(&self.edit, self.headers().len()).iter()
+                    .position(|&i|i==index).unwrap_or(0);
                 Effect::None
             }
         }
@@ -2058,7 +2074,7 @@ impl FanApp {
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
-        if let Some(hit) = check(T::FindFans) {
+        if let Some(hit) = check(T::OrganizeFans).or_else(|| check(T::FindFans)) {
             return Some(hit);
         }
         if self.page.edits() {
@@ -2075,7 +2091,7 @@ impl FanApp {
                         return Some(hit);
                     }
                 }
-                for i in layout.overview_visible.clone() {
+                for i in layout.overview_visible.clone().map(|pos|layout.order[pos]) {
                     if let Some(hit) = check(T::FanRow(i)) {
                         return Some(hit);
                     }
@@ -2111,7 +2127,10 @@ impl FanApp {
                 }
             }
             Page::Fans => {
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
+                    if let Some(hit) = check(T::MoveFan(i as u8,false)).or_else(||check(T::MoveFan(i as u8,true))) {
+                        return Some(hit);
+                    }
                     if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
                         return Some(hit);
                     }
@@ -2230,6 +2249,17 @@ impl FanApp {
                     self.send(command, cx.now());
                     cx.request_redraw_all();
                 }
+            }
+            T::OrganizeFans => {
+                self.commit_numbers(|_| true);
+                self.organizing = !self.organizing;
+                self.sync_channels();
+                cx.request_redraw_all();
+            }
+            T::MoveFan(id,down) => {
+                self.move_fan(id,down);
+                self.after_edit();
+                cx.request_redraw_all();
             }
             T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach | T::SetupCaseFan => {
                 self.setup_action(t, cx.now());
@@ -2363,7 +2393,7 @@ impl FanApp {
             }
             for (i, (a, b)) in old_overview.rows.iter().zip(&self.overview.rows).enumerate() {
                 if a != b
-                    && layout.overview_visible.contains(&i)
+                    && layout.overview_visible.clone().any(|pos|layout.order[pos]==i)
                     && let Some(&r) = layout.fan_rows.get(i)
                 {
                     cx.request_redraw(r);
@@ -2399,7 +2429,7 @@ impl FanApp {
             }
             Page::Fans => {
                 let identify_changed = identify_busy != self.identify_busy();
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let changed = channel_changed(old_status.as_ref(), self.status.as_ref(), i);
                     if changed {
                         cx.request_redraw(layout.c_reading[i]);
@@ -2576,12 +2606,12 @@ impl FanApp {
             }
             return;
         }
-        stops.push(T::FindFans);
+        stops.extend([T::FindFans,T::OrganizeFans]);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
                 stops.push(T::BannerAction);
-                for i in layout.overview_visible.clone() {
+                for i in layout.overview_visible.clone().map(|pos|layout.order[pos]) {
                     stops.push(T::FanRow(i));
                 }
             }
@@ -2614,9 +2644,9 @@ impl FanApp {
                 stops.push(T::AddSource);
             }
             Page::Fans => {
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
-                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
+                    stops.extend([T::MoveFan(index,false),T::MoveFan(index,true),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
             Page::Settings => stops.extend(settings::TARGETS),

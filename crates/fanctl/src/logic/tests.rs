@@ -554,6 +554,7 @@ fn a_cycle_in_the_config_ends_the_search() {
         sensors: vec![sensor("A", vec!["B"]), sensor("B", vec!["A"]), sensor("C", vec!["gpu_core", "A"])],
         profiles: vec![],
         channels: vec![],
+        fan_layout: Vec::new(),
     };
     assert_eq!(sensors_reading(&config, "A"), vec![0, 1, 2]);
     assert_eq!(sensors_reading(&config, "gpu_core"), vec![2]);

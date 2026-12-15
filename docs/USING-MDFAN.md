@@ -18,6 +18,13 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 
 ## Fans and Find my fans
 
+Select **Organize** to change the order on Fans and Overview. Choose **Join**
+beside a fan to adopt another fan's profile. Use **Up** and **Down** to move
+a group. Choose **Independent** to unlink a member and keep its profile.
+Select **Done**, then **Apply**. Changing a grouped fan's profile assigns it
+to all members. Each fan keeps its minimum, start/stop values, RPM and alerts.
+An individual assignment in Find my fans unlinks a member if its profile changes.
+
 Each row corresponds to a physical header. Assign a profile to enable control, enter a descriptive name and choose a minimum duty the connected fan can sustain. Choose **BIOS control** and Apply to release a previously assigned header. A controlled pump always has at least a 50% floor. Check **No tach** for a connected fan without an RPM signal. It can still follow PWM changes. A missing reading, a measured zero and a header configured with no tach have different meanings. Overview reports unconfirmed ownership when manual or BIOS ownership cannot be verified.
 
 **Identify** requests full duty on one header for about five seconds. The engine must be controlling. It saves the header before its first write and, after the test, returns to the profile or restores BIOS control for a previously unassigned header. Pause cancels the test. Observe the actual fan and speed response.

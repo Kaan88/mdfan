@@ -1509,6 +1509,24 @@ mod tests {
     }
 
     #[test]
+    fn gigabyte_v2_only_takes_the_requested_pump_and_restores_it() {
+        let id = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(id.description.unwrap());
+        cfg.channels.retain(|ch| ch.index == 3);
+        cfg.channels[0].profile = Some("CPU".into());
+        cfg.channels[0].min_duty = 0;
+        cfg.channels[0].stop_duty = 60;
+        let now = Instant::now();
+        let mut daemon = Daemon::new(warm(), &id, cfg, 0, None, now, quiet);
+        let status = daemon.tick(now, 0, None);
+        assert_eq!(status.channel_count(), 5);
+        assert_eq!(status.channels[3].applied_duty, 50.0);
+        assert_eq!(daemon.board.ops, [Op::Take(3), Op::Write(3, 128)]);
+        daemon.shutdown("test exit");
+        assert!(matches!(daemon.board.ops.last(), Some(Op::Restore(3, _))));
+    }
+
+    #[test]
     fn the_last_channel_can_be_a_pump() {
         use fanctl_core::board::HeaderRole;
         use fanctl_core::config::Channel;
@@ -1526,7 +1544,7 @@ mod tests {
         let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
         let mut config = Config::example();
         config.channels = vec![Channel {
-            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, tach: true,
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, stop_duty: 0, tach: true,
         }];
         let now = Instant::now();
         let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);

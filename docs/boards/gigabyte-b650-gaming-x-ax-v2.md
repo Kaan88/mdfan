@@ -1,0 +1,70 @@
+# Gigabyte B650 GAMING X AX V2
+
+Experimental. Only reads have been exercised on hardware. Manual control
+requires IT8689E revision 2 and a header initially in BIOS automatic mode.
+
+| Item | Expected value |
+|---|---|
+| BaseBoardManufacturer | `Gigabyte Technology Co., Ltd.` |
+| BaseBoardProduct | `B650 GAMING X AX V2` |
+| Monitor | ITE IT8689E, ID 0x8689, primary configuration port 0x2E. Revision 2, base 0x0A40 observed |
+| CPU | AMD Raphael, family 19h model 61h, Tctl/Tdie over AMDFamily17 |
+| GPU | Optional NVML device 0 core temperature |
+
+## Headers
+
+The [board manual, pp. 20–21](https://download.gigabyte.com/FileList/Manual/mb_manual_b650-gx-v2_1201_e.pdf)
+lists five headers with a Sense pin. The order below is provisional. The non-V2
+B650 GAMING X AX mapping in LibreHardwareMonitor includes a sixth header.
+Do not reuse it for V2. Verify labels against the board before enabling writes.
+
+| Index | Proposed connector | Role | Tach |
+|---|---|---|---|
+| 0 | CPU_FAN | CPU | Yes |
+| 1 | SYS_FAN1 | System | Yes |
+| 2 | SYS_FAN2 | System | Yes |
+| 3 | SYS_FAN3_PUMP | Pump, 50% minimum | Yes |
+| 4 | CPU_OPT | Secondary CPU fan | Yes |
+
+CPU_OPT can also carry a pump. Confirm its use before enabling control.
+Channel 5 is outside the board table.
+
+## Registers
+
+The diagnostic selects LDN 04 and verifies the base twice. It checks the bank,
+vendor and configuration before reading at base + 5/+6 under the ISA bus mutex.
+The extended duty register is reported only in manual mode. A dash in automatic
+mode means unavailable. The mode bit describes automatic versus software control.
+
+| Index | Tach low/high | Control | Extended duty |
+|---|---|---|---|
+| 0 | 0D/18 | 15 | 63 |
+| 1 | 0E/19 | 16 | 6B |
+| 2 | 0F/1A | 17 | 73 |
+| 3 | 80/81 | 7F | 7B |
+| 4 | 82/83 | A7 | A3 |
+
+## Control and hand-back
+
+Save both per-channel registers and, for indices 0–2, the output-enable bit
+in register 13h. Reject an already manual header. The primary IT8689E uses
+7Fh for manual mode followed by the extended duty byte. Restore the exact
+firmware mode byte, the original enable bit and the duty byte. Check each
+write and confirm automatic mode before clearing the pending bit.
+
+The per-header state is also stored under the volatile HKLM software key
+`mdfan/IT8689E` before arming `PendingHeaders`. It survives process termination
+within the same boot. Recovery only targets recorded channels. With no valid
+record, never infer an automatic temperature selector from a manual byte.
+Restart the computer to recover a manual channel without a usable record.
+
+## Verification
+
+- Firmware strings checked against Windows. IT8689E identifiers seen in a Fan Control export.
+- Synthetic RPM, duty, mode, temperature, importer and fake-board tests cover the proposed mapping.
+- Owner ran `fanctl-poc --once` with Fan Control active. Both temperatures and
+  all five channels returned data. All five reported manual mode. A separate
+  Fan Control IPC reading confirmed the five active indices, CPU Tctl/Tdie
+  and GPU sources. Simultaneous comparison and physical header tracing are pending.
+- Manual control and recovery are built and unit-tested, not run on hardware. See the
+  [board port checklist](../ADDING-A-BOARD.md) for the owner verification sequence.

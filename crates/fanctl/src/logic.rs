@@ -1961,7 +1961,7 @@ pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescripti
         for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
             if channels.iter().all(|channel| channel.index != index) {
-                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, tach: true });
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, tach: true });
             }
         }
     }

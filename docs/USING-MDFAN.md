@@ -50,14 +50,15 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 | In the export | What mdfan does |
 |---|---|
-| Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum mixes. File, offset, unsupported sources, cycles and dependent curves are reported |
+| Intel package / AMD Tctl/Tdie / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum mixes. File, offset, unsupported sources, cycles and dependent curves are reported |
 | Graph, linear, flat duty | Converts to points on a percentage curve. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
 | Directional hysteresis, delays, ignore at limits | Imports supported response fields and uses mdfan’s sustained-window behavior |
 | Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
 | Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Unsupported offset or proportional Follow assignments stay on BIOS control |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
 | RPM-based, mix-of-curves, Trigger or Auto curves | Unsupported. Temperature mixes are a separate supported sensor feature |
-| Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
+| Start and Stop | Imports per-header percentages rounded up. Start lasts one poll. Minimum duty and pump floors still apply |
+| A maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
 
 ## Engine, tray and recovery
 

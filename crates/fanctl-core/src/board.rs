@@ -88,6 +88,19 @@ pub static BOARDS: &[BoardDescription] = &[BoardDescription {
             role: HeaderRole::System,
         },
     ],
+}, BoardDescription {
+    name: "Gigabyte B650 GAMING X AX V2",
+    manufacturer: "Gigabyte Technology Co., Ltd.",
+    product: "B650 GAMING X AX V2",
+    chip: "IT8689E",
+    // V2 has five connectors. See docs/boards/gigabyte-b650-gaming-x-ax-v2.md.
+    headers: &[
+        Header { name: "CPU_FAN", has_tach: true, role: HeaderRole::Cpu },
+        Header { name: "SYS_FAN1", has_tach: true, role: HeaderRole::System },
+        Header { name: "SYS_FAN2", has_tach: true, role: HeaderRole::System },
+        Header { name: "SYS_FAN3_PUMP", has_tach: true, role: HeaderRole::Pump },
+        Header { name: "CPU_OPT", has_tach: true, role: HeaderRole::Cpu },
+    ],
 }];
 
 /// Reference board for the demo, parity replay and existing test fixtures.
@@ -229,6 +242,25 @@ mod tests {
         assert!(board.check_chip("NCT6687D", 8).is_ok());
         assert!(board.check_chip("NCT6687DR", 8).is_err());
         assert!(board.check_chip("NCT6687D", 7).is_err());
+    }
+
+    #[test]
+    fn gigabyte_v2_identity_and_channel_limits() {
+        let vendor = "Gigabyte Technology Co., Ltd.";
+        let b = lookup(vendor, "b650 gaming x ax v2").unwrap();
+        assert!(lookup(vendor, "B650 GAMING X AX").is_none());
+        assert!(lookup("Gigabyte", b.product).is_none());
+        assert!(b.check_chip("IT8689E", 5).is_ok());
+        assert!(b.check_chip("IT8688E", 6).is_err());
+        assert!(b.check_chip("IT8689E", 4).is_err());
+        let mut cfg = crate::config::Config::generic_for(b);
+        assert_eq!(cfg.channels.len(), 5);
+        assert_eq!(cfg.channels[4].profile.as_deref(), Some("CPU"));
+        assert!(cfg.channels[1].profile.is_none());
+        assert_eq!(cfg.channels[3].min_duty, 60);
+        cfg.validate_for_board(Some(b)).unwrap();
+        cfg.channels[3].min_duty = 49;
+        assert!(cfg.validate_for_board(Some(b)).is_err());
     }
 
     #[test]

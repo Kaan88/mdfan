@@ -4,6 +4,9 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Add experimental Gigabyte B650 GAMING X AX V2 fan control on IT8689E revision 2 and AMD Raphael Tctl/Tdie readings. Only reads have been exercised on hardware.
+- Recognize Fan Control AMD Tctl/Tdie and NVAPI device 0 core sensor IDs. Import per-header Start and Stop percentages and apply them with the existing minimum and pump floors.
+
 ## 0.2.2 - 2026-12-13
 
 - The window now starts the engine when it opens and finds it stopped, as Overview's **Start the engine** button does. Turn this off in Settings → Engine → **Start the engine when this window opens**. Exiting the engine from the tray while the window is open still stops it.

@@ -21,6 +21,7 @@ pub enum DetectError {
     UnknownChips(Vec<(u16, u16)>),
     /// Neither config port returned a readable chip ID.
     NoChip,
+    InvalidMonitor(&'static str),
     /// More than one chip matched a single-chip driver.
     MultipleChips(&'static str),
     /// The two base-address reads disagreed (`Lpc_LpcIO_detection.cs:436-445`).
@@ -40,6 +41,7 @@ impl std::fmt::Display for DetectError {
                 }
                 write!(f, "no registered driver matched")
             }
+            DetectError::InvalidMonitor(reason) => write!(f, "invalid hardware monitor: {reason}"),
             DetectError::NoChip => {
                 write!(f, "no Super I/O chip answered at config ports 0x2E/0x4E")
             }

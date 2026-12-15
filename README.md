@@ -10,9 +10,9 @@
 mdfan sets motherboard fan speeds from temperature curves. A small elevated engine, `mdfan-engine.exe`, starts at logon, reads the CPU (and optionally GPU) temperature, drives the fan headers you assign and owns the tray icon. The window, `mdfan.exe`, shows the readings and edits the settings; closing it leaves the engine running. Every header you do not assign stays on the motherboard's own (BIOS) fan control.
 
 > [!WARNING]
-> **mdfan is new and has been checked on one board only.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. Manual fan writes, the hand-back to BIOS control and the engine driving fans are **built and unit-tested, not yet run on hardware**. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
+> **mdfan is new and hardware verification is incomplete.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. Manual fan writes, the hand-back to BIOS control and the engine driving fans are **built and unit-tested, not yet run on hardware**. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
 
-## Supported board
+## Supported boards
 
 | Component | Support |
 |---|---|
@@ -20,7 +20,14 @@ mdfan sets motherboard fan speeds from temperature curves. A small elevated engi
 | CPU temperature | Intel CPU package temperature through PawnIO |
 | GPU temperature | Optional: NVIDIA device 0 through NVML in the NVIDIA driver. The default configuration uses only the CPU |
 
-The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any other board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
+The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any unlisted board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
+
+### Experimental Gigabyte support
+
+[Gigabyte B650 GAMING X AX V2](docs/boards/gigabyte-b650-gaming-x-ax-v2.md)
+supports IT8689E revision 2 and AMD Raphael Tctl/Tdie. Only a read-only snapshot
+has been checked on hardware. Manual writes and BIOS hand-back still need owner
+verification. Read the [verification steps](docs/ADDING-A-BOARD.md) before using control.
 
 ## Requirements
 

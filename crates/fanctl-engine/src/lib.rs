@@ -148,6 +148,9 @@ impl ProcessedProfile {
 struct ChannelState {
     profile_index: usize,
     min_duty: u8,
+    start_duty: u8,
+    stop_duty: u8,
+    after_start: Option<u8>,
     /// Present exactly when the profile's function is `Standard`.
     standard: Option<StandardState>,
     threshold: ThresholdState,
@@ -160,6 +163,8 @@ impl ChannelState {
     fn new(
         profile_index: usize,
         min_duty: u8,
+        start_duty: u8,
+        stop_duty: u8,
         profile: &ProcessedProfile,
         poll_rate: f64,
     ) -> Self {
@@ -173,6 +178,9 @@ impl ChannelState {
         Self {
             profile_index,
             min_duty,
+            start_duty,
+            stop_duty,
+            after_start: None,
             standard,
             threshold: ThresholdState::new(),
             latch: LatchState::new(),
@@ -248,6 +256,8 @@ impl Engine {
             channels[index] = Some(ChannelState::new(
                 profile_index,
                 channel.min_duty.max(headers.map_or(0, |headers| headers[index].min_duty())),
+                channel.start_duty,
+                channel.stop_duty,
                 &profiles[profile_index],
                 poll_rate,
             ));
@@ -308,7 +318,9 @@ impl Engine {
                 && self.poll_rate == next.poll_rate
                 && self.profiles[old_channel.profile_index].config
                     == next.profiles[new_channel.profile_index].config;
-            if same_profile {
+            if same_profile && new_channel.start_duty == old_channel.start_duty
+                && new_channel.stop_duty == old_channel.stop_duty {
+                new_channel.after_start = old_channel.after_start;
                 new_channel.standard = old_channel.standard.clone();
                 new_channel.threshold = old_channel.threshold.clone();
                 new_channel.latch = old_channel.latch.clone();
@@ -395,6 +407,7 @@ impl Engine {
             channel.threshold.last_manual_speeds_set.push_back(MAX_DUTY_VALUE);
             channel.latch.no_duty_set_counter = 0;
             let write = channel.last_written != Some(MAX_DUTY_VALUE);
+            channel.after_start = None;
             channel.last_written = Some(MAX_DUTY_VALUE);
             self.output.channels[index] = ChannelCommand {
                 controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
@@ -439,13 +452,20 @@ impl Engine {
             standard_post_process(standard, data.duty);
         }
         latch_end(&mut channel.latch, &mut data);
+        // End a startup pulse even when hysteresis holds the next tick.
+        data.duty = data.duty.or(channel.after_start.take());
         let applied = match data.duty {
             Some(duty) => {
                 // The function's step decision, then the channel's min_duty floor, then the
                 // pump floor. NOTE(port): CoolerControl has no min-duty floor in the engine
                 // (device-side clamping); the function state tracks the pre-floor duty, so the
                 // floor behaves like a write-time clamp, not like a function input.
-                let floored = duty.max(channel.min_duty);
+                let requested = if duty < channel.stop_duty { 0 } else { duty };
+                let mut floored = requested.max(channel.min_duty);
+                if channel.last_written.unwrap_or_default() == 0 && floored > 0 && floored < channel.start_duty {
+                    channel.after_start = Some(duty);
+                    floored = channel.start_duty;
+                }
                 channel.last_written = Some(floored);
                 channel.last_written
             }
@@ -550,6 +570,7 @@ mod tests {
                 name: "fan1".into(),
                 profile: Some("Test Profile".into()),
                 min_duty: 0,
+                start_duty: 0, stop_duty: 0,
                 tach: true,
             }],
         })
@@ -1359,6 +1380,18 @@ mod tests {
     }
 
     #[test]
+    fn a_start_pulse_lasts_one_tick_and_missing_input_forces_full_speed() {
+        let mut e = flat_engine(vec![(20.0, 0), (80.0, 60)], Function::default());
+        let ch = e.channels[0].as_mut().unwrap();
+        ch.start_duty = 40;
+        ch.stop_duty = 20;
+        assert_eq!(run_ticks(&mut e, &[Some(35.0), Some(40.0), Some(40.0), Some(35.0), None]),
+            [0, 40, 20, 0, 0]);
+        // A lost sensor overrides stop after the normal three-second grace period.
+        assert_eq!(e.tick(8.0, &Inputs { cpu_package: None, gpu_core: None }).channels[0].applied_duty, Some(100));
+    }
+
+    #[test]
     fn min_duty_and_pump_floors_hold() {
         let config = Config {
             poll_interval_ms: 1000,
@@ -1370,9 +1403,9 @@ mod tests {
                 function: Function::default(),
             }],
             channels: vec![
-                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, tach: true },
-                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, tach: true },
-                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, tach: true },
+                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, tach: true },
+                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, stop_duty: 0, tach: true },
+                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, tach: true },
             ],
         };
         let mut runner = Runner::new(&config);
@@ -1399,7 +1432,7 @@ mod tests {
                 speed_profile: vec![(0.0, 0), (150.0, 0)],
                 function: Function::default(),
             }],
-            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, tach: true }],
+            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, tach: true }],
         };
         let mut runner = Runner::new(&config);
         assert!(runner.tick(Some(20.0), None).channels[0].write);

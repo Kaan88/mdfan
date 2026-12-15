@@ -7,7 +7,7 @@
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, HANDLE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, HANDLE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -28,7 +28,7 @@ const SECURITY_DESCRIPTOR_SDDL: &str = "D:(A;;GA;;;WD)";
 
 #[derive(Debug)]
 pub enum MutexError {
-    Create(u32),
+    Create(&'static str, u32),
     Wait(u32),
     Timeout,
 }
@@ -36,11 +36,11 @@ pub enum MutexError {
 impl std::fmt::Display for MutexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MutexError::Create(e) => {
-                write!(f, "failed to create/open mutex \"{ISA_BUS_MUTEX_NAME}\": Win32 error {e}")
+            MutexError::Create(name, e) => {
+                write!(f, "failed to create/open mutex \"{name}\": Win32 error {e}")
             }
-            MutexError::Wait(e) => write!(f, "waiting on the ISA bus mutex failed: Win32 error {e}"),
-            MutexError::Timeout => write!(f, "timed out waiting for the ISA bus mutex"),
+            MutexError::Wait(e) => write!(f, "waiting on the bus mutex failed: Win32 error {e}"),
+            MutexError::Timeout => write!(f, "timed out waiting for the bus mutex"),
         }
     }
 }
@@ -54,7 +54,11 @@ pub struct IsaBusMutex {
 
 impl IsaBusMutex {
     pub fn open() -> Result<Self, MutexError> {
-        let handle = unsafe { create_or_open_mutex()? };
+        Self::named(ISA_BUS_MUTEX_NAME)
+    }
+
+    pub(crate) fn named(name: &'static str) -> Result<Self, MutexError> {
+        let handle = unsafe { create_or_open_mutex(name)? };
         Ok(Self { handle })
     }
 
@@ -86,7 +90,13 @@ impl Drop for IsaBusGuard<'_> {
     }
 }
 
-unsafe fn create_or_open_mutex() -> Result<HANDLE, MutexError> {
+impl Drop for IsaBusMutex {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle); }
+    }
+}
+
+unsafe fn create_or_open_mutex(bus: &'static str) -> Result<HANDLE, MutexError> {
     unsafe {
         let sddl = to_wide(SECURITY_DESCRIPTOR_SDDL);
         let mut security_descriptor: *mut core::ffi::c_void = ptr::null_mut();
@@ -97,18 +107,18 @@ unsafe fn create_or_open_mutex() -> Result<HANDLE, MutexError> {
             ptr::null_mut(),
         ) == 0
         {
-            return Err(MutexError::Create(GetLastError()));
+            return Err(MutexError::Create(bus, GetLastError()));
         }
         let attributes = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: security_descriptor,
             bInheritHandle: 0,
         };
-        let name = to_wide(ISA_BUS_MUTEX_NAME);
+        let name = to_wide(bus);
         let handle = CreateMutexExW(&attributes, name.as_ptr(), 0, MUTEX_ALL_ACCESS);
         LocalFree(security_descriptor);
         if handle.is_null() {
-            Err(MutexError::Create(GetLastError()))
+            Err(MutexError::Create(bus, GetLastError()))
         } else {
             Ok(handle)
         }

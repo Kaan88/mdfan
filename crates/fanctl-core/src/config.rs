@@ -207,9 +207,19 @@ pub struct Channel {
     /// Floor for the duty written, in percent.
     #[serde(default)]
     pub min_duty: u8,
+    /// One-tick boost when leaving zero, before enforcing the header floor.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_duty: u8,
+    /// Positive commands below this value request a stop.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stop_duty: u8,
     /// Whether the connected fan provides a speed signal. Omitted means true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub tach: bool,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 fn is_true(value: &bool) -> bool {
@@ -416,6 +426,9 @@ impl Config {
             if std::mem::replace(&mut seen[index], true) {
                 errors.push(format!("channel index {} is listed twice", channel.index));
             }
+            if channel.start_duty > 100 || channel.stop_duty > 100 {
+                errors.push(format!("channel {name}: start_duty and stop_duty must be in 0-100"));
+            }
             if channel.min_duty > 100 {
                 errors.push(format!("channel \"{}\": min_duty {} is above 100", name, channel.min_duty));
             }
@@ -444,6 +457,7 @@ impl Config {
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
+            start_duty: 0, stop_duty: 0,
             tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
@@ -525,6 +539,7 @@ impl Config {
                     name: header.name.into(),
                     profile: profile.map(str::to_owned),
                     min_duty,
+                    start_duty: 0, stop_duty: 0,
                     tach: true,
                 }
             }).collect(),

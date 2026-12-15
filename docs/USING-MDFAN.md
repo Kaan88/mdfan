@@ -180,3 +180,16 @@ Apply or revert edits before choosing **Install PawnIO …**. Windows elevates t
 The engine stop and start and PawnIO's installer run with the same system-built environment as the updater's Setup, with `TEMP` in the protected staging directory. The helper never uninstalls PawnIO. It removes the staged file and directory, then writes the outcome to `pawnio-result.txt` in the installation folder. The window shows that result when the helper exits. A failure, or exit code 3010 (restart Windows to finish), that no window has shown yet appears once on Settings at the next start.
 
 The `managed\mdfan` marker in Hub’s per-user data directory makes the window display **Updates are managed by Hub** and leave mdfan's own checking and installation to Hub. Hub does not manage the driver, so the PawnIO check and install still run. Demo mode disables both. [Release assets and Hub manifest](RELEASING.md)
+
+## Electrical drive
+
+The second line under **Now** on Fans is the electrical drive. PWM means
+pulse-width control. DC means voltage control. Automatic and manual describe
+who controls speed and are independent of this mode. A stopped fan can use
+either mode. The percentage in diagnostics is a command, not a voltage reading.
+
+The NCT6687D and IT8689E backends have no verified electrical-mode register
+mapping yet. They report **Unknown** unless you add [display labels](CONFIG.md#optional-electrical-drive-labels).
+PWM* and DC* are saved labels. The app never guesses from RPM, connector names
+or duty. The status v4 mapping carries separate duty validity and drive fields.
+Update the window and engine together.

@@ -636,6 +636,16 @@ pub fn fan_chip(profile: Option<&str>, driven: bool, failsafe: bool, temp: f32) 
     (format!("{profile} \u{b7} {temp:.1} \u{b0}C"), RowTone::Neutral)
 }
 
+pub fn drive_text(config: &Config, header: &str, raw: u8) -> &'static str {
+    use fanctl_core::config::DriveMode;
+    match (DriveMode::decode(raw), config.drive_labels.get(header)) {
+        (Some(mode), _) => mode.label(),
+        (None, Some(DriveMode::Pwm)) => "PWM*",
+        (None, Some(DriveMode::Dc)) => "DC*",
+        (None, None) => "Unknown",
+    }
+}
+
 pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -> Speed {
     if !header.has_speed_signal(channel) {
         Speed::NoTach
@@ -690,7 +700,7 @@ pub fn fan_rows(
                 live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)
             } else if sampled && live().is_some_and(|c| c.manual == 0) {
                 // The BIOS's own PWM register, while an engine that reads the hardware is up.
-                live().map(|c| Duty::Bios(f32::from(c.pwm_raw) * 100.0 / 255.0)).unwrap_or(Duty::None)
+                live().filter(|c| c.duty_valid == 1).map(|c| Duty::Bios(f32::from(c.pwm_raw) * 100.0 / 255.0)).unwrap_or(Duty::None)
             } else {
                 Duty::None
             };
@@ -1213,7 +1223,7 @@ pub fn pump_note() -> String {
 /// The note under the Fans page explains Identify, the pump floor, and the tach setting.
 pub fn fans_note() -> String {
     format!(
-        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %. Check No tach if the connected fan has no speed signal."
+        "Identify runs one header at full speed for {IDENTIFY_SECONDS} seconds, so you can see which fan it is. A header without a profile stays on BIOS control. The pump never runs below {PUMP_MIN_DUTY} %. Check No tach if the connected fan has no speed signal. * marks a saved PWM or DC label. Unknown means no drive reading."
     )
 }
 

@@ -3287,6 +3287,7 @@ fn channel_changed(old: Option<&StatusBlock>, new: Option<&StatusBlock>, i: usiz
             let (a, b) = (&a.channels[i], &b.channels[i]);
             a.rpm != b.rpm
                 || a.pwm_raw != b.pwm_raw
+                || a.drive_mode != b.drive_mode || a.duty_valid != b.duty_valid
                 || a.manual != b.manual
                 || a.controlled != b.controlled
                 || a.identify != b.identify

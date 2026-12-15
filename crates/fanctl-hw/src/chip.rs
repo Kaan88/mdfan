@@ -20,6 +20,8 @@ pub struct ChannelReading {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub channels: [ChannelReading; CHANNEL_COUNT],
+    /// Populate only from documented electrical-mode readback, never from duty or RPM.
+    pub drive_modes: [Option<fanctl_core::config::DriveMode>; CHANNEL_COUNT],
     /// First read error of the batch, if any.
     pub error: Option<String>,
 }

@@ -256,7 +256,7 @@ impl DemoStatus {
             sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; MAX_SENSORS],
             channels: [ChannelStatus {
                 rpm: 0,
-                pwm_raw: 0,
+                pwm_raw: 0, drive_mode: 0, duty_valid: 0, reserved: [0; 2],
                 manual: 0,
                 controlled: 0,
                 identify: 0,
@@ -329,6 +329,13 @@ impl DemoStatus {
             };
             block.channels[index] = ChannelStatus {
                 rpm,
+                // Synthetic examples only. The real drivers must never infer a mode by index.
+                drive_mode: match index {
+                    0 | 1 => fanctl_core::config::DriveMode::Pwm as u8,
+                    2 => fanctl_core::config::DriveMode::Dc as u8,
+                    _ => 0,
+                },
+                duty_valid: 1, reserved: [0; 2],
                 pwm_raw: duty.map(|duty| (duty * 2.55).round().clamp(0.0, 255.0) as u8).unwrap_or(89),
                 manual,
                 controlled: 1,

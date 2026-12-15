@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Distinguish electrical drive from automatic/manual ownership on Fans and in diagnostics. Show missing duty as unavailable. Optional PWM and DC labels are marked with an asterisk. Update the window and engine together for status v4.
+
 ## 0.2.2 - 2026-12-13
 
 - The window now starts the engine when it opens and finds it stopped, as Overview's **Start the engine** button does. Turn this off in Settings → Engine → **Start the engine when this window opens**. Exiting the engine from the tray while the window is open still stops it.

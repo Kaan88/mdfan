@@ -178,7 +178,7 @@ impl StatusSource for ShmStatus {
                 return None;
             }
         }
-        // SAFETY: open checked the header and mapped the full v3 block.
+        // SAFETY: open checked the header and mapped the full v4 block.
         if let Some(block) = unsafe { read_consistent(self.view.Value as *const StatusBlock) } {
             self.last_good = Some(block);
         }

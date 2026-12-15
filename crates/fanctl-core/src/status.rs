@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use crate::config::CHANNEL_COUNT;
 
 /// Shared-memory section name (per logon session).
-pub const SHM_NAME: &str = "Local\\mdfan-status-v3";
-pub const PREVIOUS_SHM_NAME: &str = "Local\\mdfan-status-v2";
+pub const SHM_NAME: &str = "Local\\mdfan-status-v4";
+pub const PREVIOUS_SHM_NAME: &str = "Local\\mdfan-status-v3";
 pub const MAGIC: u32 = 0x4643_544C; // "FCTL"
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Most custom sensors reported.
 pub const MAX_SENSORS: usize = 16;
 pub const NAME_LEN: usize = 32;
@@ -62,7 +62,7 @@ pub struct SensorValue {
 pub struct ChannelStatus {
     /// Measured RPM. A zero or unavailable reading is encoded as 0.
     pub rpm: u16,
-    /// PWM output register, 0..=255.
+    /// Normalized output register, 0..=255. Meaningful only with duty_valid == 1.
     pub pwm_raw: u8,
     /// Sampled mode: 1 = manual, 0 = BIOS auto, 2 = no current reading.
     pub manual: u8,
@@ -70,14 +70,18 @@ pub struct ChannelStatus {
     pub controlled: u8,
     /// Seconds left of an Identify run (the header at full speed), 0 when none.
     pub identify: u8,
-    /// 1 when the engine detected a stall. This uses a zeroed reserved byte of v3.
+    /// 1 when the engine detected a stall.
     pub stalled: u8,
-    /// 1 when RPM was sampled this tick. This uses the other reserved byte of v3.
+    /// 1 when RPM was sampled this tick.
     pub rpm_valid: u8,
     /// The profile's duty before step limits and the floor, %; NaN when not controlled.
     pub target_duty: f32,
     /// The duty written this tick, %; NaN when not controlled.
     pub applied_duty: f32,
+    /// 0 unavailable, 1 PWM, 2 voltage. Decode untrusted values as unknown.
+    pub drive_mode: u8,
+    pub duty_valid: u8,
+    pub reserved: [u8; 2],
 }
 
 #[repr(C)]
@@ -135,7 +139,7 @@ impl Default for StatusBlock {
             sensors: [SensorValue { name: [0; NAME_LEN], value: f32::NAN }; MAX_SENSORS],
             channels: [ChannelStatus {
                 rpm: 0,
-                pwm_raw: 0,
+                pwm_raw: 0, drive_mode: 0, duty_valid: 0, reserved: [0; 2],
                 manual: 0,
                 controlled: 0,
                 identify: 0,
@@ -198,18 +202,18 @@ pub fn str_from_padded(buf: &[u8]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
-// v3 is made entirely of initialized 32-bit words. Assert the layout so that adding
+// v4 is made entirely of initialized 32-bit words. Assert the layout so that adding
 // implicit padding cannot silently introduce an uninitialized byte into the word copy.
-const _: () = assert!(size_of::<ChannelStatus>() == 16 && size_of::<SensorValue>() == NAME_LEN + 4);
+const _: () = assert!(size_of::<ChannelStatus>() == 20 && size_of::<SensorValue>() == NAME_LEN + 4);
 const _: () = assert!(size_of::<StatusBlock>() == 64 + BOARD_NAME_LEN + MAX_SENSORS * (NAME_LEN + 4)
-    + CHANNEL_COUNT * 16 + TEXT_LEN);
+    + CHANNEL_COUNT * 20 + TEXT_LEN);
 const WORDS: usize = size_of::<StatusBlock>() / 4;
 const SEQUENCE: usize = std::mem::offset_of!(StatusBlock, seq) / 4;
 
 /// Publish one snapshot using aligned atomic words, including the sequence counter.
 ///
 /// # Safety
-/// One writer owns a writable, aligned mapping of at least one v3 block. All concurrent
+/// One writer owns a writable, aligned mapping of at least one v4 block. All concurrent
 /// readers use atomic word loads. The local source is initialized and does not alias it.
 pub unsafe fn publish(dst: *mut StatusBlock, value: &StatusBlock) {
     let dst = unsafe { &*dst.cast::<[AtomicU32; WORDS]>() };
@@ -224,9 +228,9 @@ pub unsafe fn publish(dst: *mut StatusBlock, value: &StatusBlock) {
 }
 
 /// # Safety
-/// The v3 mapping is aligned and readable for a full block. On the supported Windows x64
+/// The v4 mapping is aligned and readable for a full block. On the supported Windows x64
 /// target aligned 32-bit atomic loads use read-only instructions. No RMW or mutable reference
-/// is used on the reader's view. All bit patterns are valid for the plain v3 fields.
+/// is used on the reader's view. All bit patterns are valid for the plain v4 fields.
 pub unsafe fn read_consistent(src: *const StatusBlock) -> Option<StatusBlock> {
     let src = unsafe { &*src.cast::<[AtomicU32; WORDS]>() };
     for _ in 0..8 {
@@ -300,20 +304,22 @@ mod tests {
     fn layout_size_is_stable() {
         // Changing the layout means bumping VERSION and SHM_NAME.
         use std::mem::{offset_of, size_of};
-        assert_eq!(VERSION, 3);
+        assert_eq!(VERSION, 4);
         assert_eq!(CHANNEL_COUNT, 16);
         assert_eq!(offset_of!(StatusBlock, version), 4);
         assert_eq!(offset_of!(StatusBlock, channel_count), 56);
         assert_eq!(offset_of!(StatusBlock, board_name), 64);
         assert_eq!(offset_of!(StatusBlock, channels), 768);
-        assert_eq!(offset_of!(StatusBlock, message), 1024);
-        assert_eq!(size_of::<StatusBlock>(), 1280);
+        assert_eq!(offset_of!(StatusBlock, message), 1088);
+        assert_eq!(size_of::<StatusBlock>(), 1344);
         assert_eq!(offset_of!(ChannelStatus, stalled), 6);
         assert_eq!(offset_of!(ChannelStatus, rpm_valid), 7);
         assert_eq!(offset_of!(ChannelStatus, target_duty), 8);
-        assert_eq!(size_of::<ChannelStatus>(), 16);
+        assert_eq!(offset_of!(ChannelStatus, drive_mode), 16);
+        assert_eq!(offset_of!(ChannelStatus, duty_valid), 17);
+        assert_eq!(size_of::<ChannelStatus>(), 20);
 
-        let old = StatusBlock { version: 2, ..StatusBlock::default() };
+        let old = StatusBlock { version: 3, ..StatusBlock::default() };
         assert!(unsafe { read_consistent(&old) }.is_none());
     }
 }

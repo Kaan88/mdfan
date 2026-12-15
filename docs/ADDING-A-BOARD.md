@@ -100,7 +100,7 @@ when adding a CPU temperature source. Keep the NCT6687D and existing config test
 
 If the window changes, regenerate its headless PNGs with
 `cargo test -p fanctl -- --ignored shots`. When changing the status layout, bump the format
-version and mapping name for an incompatible layout and test the size, field offsets, and version refusal. The status v3 limit is 16 physical headers and 16 custom sensors. History v1 has 16 fan slots and 32 sensor slots including CPU and GPU. Verify both mappings reject incompatible readers and history uses board order after a configuration switch.
+version and mapping name for an incompatible layout and test the size, field offsets, and version refusal. The status v4 limit is 16 physical headers and 16 custom sensors. History v1 has 16 fan slots and 32 sensor slots including CPU and GPU. Verify both mappings reject incompatible readers and history uses board order after a configuration switch.
 
 ## 4. Verify on the board (owner only)
 

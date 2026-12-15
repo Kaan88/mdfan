@@ -305,7 +305,7 @@ fn render(
         cpu_text,
         gpu_text
     );
-    text.push_str("idx  header       label           RPM    PWM %   mode\n");
+    text.push_str("idx  header       label           RPM   duty %   ownership  drive\n");
     let mut system_number = 0;
     for (index, header) in board.headers.iter().enumerate() {
         let reading = snapshot.channels[index];
@@ -326,9 +326,10 @@ fn render(
                 format!("System {system_number}")
             }
         };
+        let drive = snapshot.drive_modes[index].map_or("unknown", |mode| mode.label());
         let header = header.name;
         text.push_str(&format!(
-            "{index:<4} {header:<12} {label:<13} {rpm_text:>6}  {pwm_text:>5}  {mode_text}\n"
+            "{index:<4} {header:<12} {label:<13} {rpm_text:>6}  {pwm_text:>5}  {mode_text:<10} {drive}\n"
         ));
     }
     if let Some(error) = &snapshot.error {

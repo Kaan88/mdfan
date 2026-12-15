@@ -1011,6 +1011,9 @@ impl<B: Board> Daemon<B> {
         for (channel, status) in block.channels.iter_mut().enumerate() {
             status.stalled = u8::from(controlling && self.stalls[channel].stalled);
             status.rpm_valid = 0;
+            status.drive_mode = 0;
+            status.duty_valid = 0;
+            status.pwm_raw = 0;
             status.manual = 2; // mode unavailable in the current snapshot
             if let Some(snapshot) = snapshot {
                 let reading = snapshot.channels[channel];
@@ -1018,7 +1021,9 @@ impl<B: Board> Daemon<B> {
                 status.rpm_valid = u8::from(reading.rpm.is_some());
                 if let Some(pwm) = reading.pwm_out {
                     status.pwm_raw = pwm;
+                    status.duty_valid = 1;
                 }
+                status.drive_mode = snapshot.drive_modes[channel].map_or(0, |mode| mode as u8);
                 if let Some(manual) = reading.manual {
                     status.manual = u8::from(manual);
                 }
@@ -1026,6 +1031,7 @@ impl<B: Board> Daemon<B> {
             if self.unverified[channel] {
                 // The sample predates a failed transaction: neither its mode nor its PWM holds.
                 status.manual = 2;
+                status.duty_valid = 0;
                 status.pwm_raw = 0;
             }
             if unresolved & (1 << channel) != 0 && status.manual == 0 {
@@ -1137,6 +1143,7 @@ mod tests {
         fn snapshot(&mut self) -> Option<Snapshot> {
             self.calls.snapshots += 1;
             (!self.busy).then(|| Snapshot {
+                drive_modes: [None; CHANNEL_COUNT],
                 channels: std::array::from_fn(|index| fanctl_hw::chip::ChannelReading {
                     rpm: Some(if self.stopped & (1 << index) == 0 { 900 } else { 0 }),
                     pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
@@ -1541,6 +1548,23 @@ mod tests {
         assert_eq!(daemon.board.ops, [Op::Take(15), Op::Write(15, 128)]);
         daemon.shutdown("test exit");
         assert_eq!(daemon.board.ops.last(), Some(&Op::Restore(15, 143)));
+    }
+
+    #[test]
+    fn a_missing_sample_clears_drive_and_output_without_faking_zero() {
+        use fanctl_core::config::DriveMode;
+        let mut run = Run::new(warm());
+        run.tick();
+        let mut snap = Snapshot::default();
+        snap.channels[2].manual = Some(false);
+        snap.channels[2].pwm_out = Some(0);
+        snap.drive_modes[2] = Some(DriveMode::Dc);
+        run.daemon.fill_daemon_status(run.now(), 0, Some(&snap));
+        let measured = run.daemon.block.channels[2];
+        assert_eq!((measured.manual, measured.drive_mode, measured.duty_valid), (0, 2, 1));
+        run.daemon.fill_daemon_status(run.now(), 0, None);
+        let missing = run.daemon.block.channels[2];
+        assert_eq!((missing.manual, missing.drive_mode, missing.duty_valid), (2, 0, 0));
     }
 
     #[test]

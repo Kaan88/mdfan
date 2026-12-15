@@ -28,6 +28,9 @@ pub const MAX_TIME_WINDOW_SECONDS: u16 = 300;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Owner-supplied notes keyed by physical connector. Never used for control.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub drive_labels: std::collections::BTreeMap<String, DriveMode>,
     /// Engine tick in milliseconds.
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u32,
@@ -194,6 +197,31 @@ pub enum FunctionKind {
     },
 }
 
+/// Electrical drive is independent of manual versus automatic ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveMode {
+    Pwm = 1,
+    Dc = 2,
+}
+
+impl DriveMode {
+    pub fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Pwm),
+            2 => Some(Self::Dc),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pwm => "PWM",
+            Self::Dc => "DC",
+        }
+    }
+}
+
 /// One fan header and what drives it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +321,12 @@ impl Config {
             errors.push(format!("poll_interval_ms {} is outside 500..=5000", self.poll_interval_ms));
         }
 
+        if self.drive_labels.len() > CHANNEL_COUNT || self.drive_labels.keys().any(|name|
+            name.is_empty() || name.len() > MAX_NAME_LEN ||
+            board.is_some_and(|b| !b.headers.iter().any(|h| h.name == name))
+        ) {
+            errors.push("drive_labels must use physical header names from this board".into());
+        }
         let mut known: HashSet<&str> = BUILTIN_SOURCES.into_iter().collect();
         for sensor in &self.sensors {
             // An oversized name or input list ends this sensor's checks: its diagnostics would
@@ -476,6 +510,7 @@ impl Config {
                 profile("Pump", "CPU Avg", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
                 profile("Case", "Case Temp", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
             ],
+            drive_labels: Default::default(),
             channels: vec![
                 channel(0, "CPU fan", Some("CPU"), 30),
                 channel(1, "Pump", Some("Pump"), 60),
@@ -514,6 +549,7 @@ impl Config {
                 profile("Pump", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
                 profile("Case", &[(20.0, 30), (55.0, 30), (70.0, 40), (80.0, 55), (88.0, 75), (95.0, 100)]),
             ],
+            drive_labels: Default::default(),
             channels: board.headers.iter().take(CHANNEL_COUNT).enumerate().map(|(index, header)| {
                 let (profile, min_duty) = match header.role {
                     HeaderRole::Cpu => (Some("CPU"), 30),

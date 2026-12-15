@@ -71,7 +71,7 @@ Windows may initially put new icons in the notification overflow. The engine
 keeps them updated while the editor is closed. Fan Control import carries over
 recognized sensor IDs and the RGB portion of the exported colors.
 
-While any temperature icon is visible, it replaces the main icon. Every number
+Pinned temperatures appear during normal control. During startup, pause, recovery or a configuration error, the main icon returns so you can read the engine status. When a temperature icon is visible, it replaces the main icon. Every number
 supports the same clicks and menu. Notifications use the first available
 temperature icon. Removing the last sensor brings back the main icon.
 

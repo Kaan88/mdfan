@@ -83,7 +83,11 @@ fn bitmap(text: &str, rgb: u32) -> [u8; MASK + SIDE * 4] {
 }
 
 #[derive(Default)]
-pub(super) struct Numbers(Vec<Option<Sample>>);
+pub(super) struct Numbers {
+    visible: Vec<Option<Sample>>,
+    digits: String,
+    tooltip: String,
+}
 
 fn notify(hwnd: HWND, slot: usize) -> NOTIFYICONDATAW {
     // SAFETY: the shell accepts a zero-initialized notification with size and ID.
@@ -96,19 +100,25 @@ fn notify(hwnd: HWND, slot: usize) -> NOTIFYICONDATAW {
 
 impl Numbers {
     pub(super) fn sync(&mut self, hwnd: HWND, samples: &[Sample]) {
-        for i in samples.len()..self.0.len() {
+        for i in samples.len()..self.visible.len() {
             let data = notify(hwnd, i);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &data);
             }
         }
-        self.0.resize_with(samples.len(), || None);
-        for (i, (cached, s)) in self.0.iter_mut().zip(samples).enumerate() {
+        self.visible.resize_with(samples.len(), || None);
+        for (i, (cached, s)) in self.visible.iter_mut().zip(samples).enumerate() {
             if cached.as_ref() == Some(s) {
                 continue;
             }
-            let text = s.value.map_or_else(|| "-".into(), |v| v.to_string());
-            let bytes = bitmap(&text, s.color);
+            use std::fmt::Write;
+            let text = &mut self.digits;
+            text.clear();
+            match s.value {
+                Some(v) => write!(text, "{v}").unwrap(),
+                None => text.push('-'),
+            }
+            let bytes = bitmap(text, s.color);
             let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
             // SAFETY: a complete icon resource lives through the synchronous call.
             let icon = unsafe {
@@ -134,11 +144,13 @@ impl Numbers {
                 SOURCE_GPU_CORE => "GPU core",
                 other => other,
             };
-            let tip = match s.value {
-                Some(v) => format!("{name} · {v} °C"),
-                None => format!("{name} · unavailable"),
-            };
-            copy_tip(&mut data.szTip, &tip);
+            let tip = &mut self.tooltip;
+            tip.clear();
+            match s.value {
+                Some(v) => write!(tip, "{name} · {v} °C").unwrap(),
+                None => write!(tip, "{name} · unavailable").unwrap(),
+            }
+            copy_tip(&mut data.szTip, tip);
             // SAFETY: Explorer copies the icon before return. Drop our copy on every path.
             let ok = unsafe {
                 let ok = (cached.is_some() && Shell_NotifyIconW(NIM_MODIFY, &data) != 0)
@@ -146,16 +158,23 @@ impl Numbers {
                 DestroyIcon(icon);
                 ok
             };
-            *cached = ok.then(|| s.clone());
+            if ok {
+                let previous = cached.get_or_insert_default();
+                previous.name.clone_from(&s.name);
+                previous.color = s.color;
+                previous.value = s.value;
+            } else {
+                *cached = None;
+            }
         }
     }
 
     pub(super) fn first_visible(&self) -> Option<u32> {
-        self.0.iter().position(Option::is_some).map(|i| TRAY_ID + 1 + i as u32)
+        self.visible.iter().position(Option::is_some).map(|i| TRAY_ID + 1 + i as u32)
     }
 
     pub(super) fn invalidated(&mut self) {
-        self.0.fill(None);
+        self.visible.fill(None);
     }
 }
 
@@ -177,7 +196,7 @@ mod tests {
 
     #[test]
     fn only_successfully_added_icons_replace_the_main_icon() {
-        let mut icons = Numbers(vec![None, Some(Sample::default())]);
+        let mut icons = Numbers { visible: vec![None, Some(Sample::default())], ..Default::default() };
         assert_eq!(icons.first_visible(), Some(TRAY_ID+2));
         icons.invalidated();
         assert_eq!(icons.first_visible(), None);

@@ -1046,7 +1046,12 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn swap_tray_samples(&mut self, other: &mut Vec<crate::tray::numbers::Sample>) {
-        std::mem::swap(&mut self.tray_samples, other);
+        // Only replace the status tooltip when it would show ordinary temperatures.
+        if self.mode == Mode::Controlling && self.recovery == Recovery::Clear && self.config_error.is_none() && !self.suspended {
+            std::mem::swap(&mut self.tray_samples, other);
+        } else {
+            other.clear();
+        }
     }
 
     /// The tray icon's tooltip.
@@ -2034,6 +2039,33 @@ mod tests {
         // A second shutdown (the session ended, then the loop ended) has nothing left to do.
         run.daemon.shutdown("again");
         assert_eq!(run.ops(), vec![]);
+    }
+
+    #[test]
+    fn pinned_temperatures_yield_to_status_and_return_after_recovery() {
+        let mut run = Run::new(warm());
+        run.daemon.config.tray_sensors.push(fanctl_core::config::TraySensor {
+            source: fanctl_core::config::SOURCE_CPU_PACKAGE.into(),
+            color: "#ffffff".into(),
+        });
+        let mut icons = Vec::new();
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert_eq!(icons.len(), 1);
+        run.daemon.config_error = Some("invalid reload".into());
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert!(icons.is_empty(), "keep the configuration warning visible");
+        run.daemon.config_error = None;
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert_eq!(icons.len(), 1);
+        run.board().fail_restores = true;
+        run.daemon.request(Request::Pause, run.now());
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert!(icons.is_empty(), "keep failed hand-back visible");
+        assert!(run.daemon.tray_text().contains("hand-back unconfirmed"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Pin temperature sensors to the notification area with independent colors using the themed color picker. Import supported Fan Control tray colors. Numeric icons replace the main icon and keep its menu while the editor is closed.
+- Pin temperature sensors to the notification area with independent colors using the themed color picker. Import supported Fan Control tray colors. Numeric icons yield to engine status warnings and keep its menu while the editor is closed.
 
 ## 0.2.2 - 2026-12-13
 

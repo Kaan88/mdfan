@@ -74,7 +74,7 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 Open **Sensors → Tray icons** to add individual CPU, GPU or custom
 temperature readings. Choose a color for each, then **Apply**. The engine
-updates the icons while the window is closed. See [tray settings](docs/CONFIG.md#temperature-tray-icons).
+updates the icons while the window is closed. Status warnings take priority over pinned temperatures. See [tray settings](docs/CONFIG.md#temperature-tray-icons).
 
 ## Screenshots
 

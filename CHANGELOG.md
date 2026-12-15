@@ -3,6 +3,7 @@
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
 ## Unreleased
+- Add opt-in NVIDIA GPU 0 fan control on direct GPU curves. A zero command returns control to the driver for native Fan Stop on supported cards.
 
 ## 0.2.2 - 2026-12-13
 

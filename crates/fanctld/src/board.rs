@@ -35,6 +35,7 @@ pub struct RealBoard {
     chip: Box<dyn Chip + 'static>,
     cpu: Cpu,
     gpu: Gpu,
+    fans: fanctl_hw::gpu_fan::Fans,
     processes: procs::ProcessList,
 }
 
@@ -92,7 +93,15 @@ impl RealBoard {
         };
         crate::log::write(&chip.details());
         let cpu = Cpu::detect(dll, Instant::now());
-        Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new(), processes: procs::ProcessList::default() })
+        Ok(RealBoard { isa, chip, cpu, gpu: Gpu::new(), fans: Default::default(), processes: procs::ProcessList::default() })
+    }
+}
+
+impl Drop for RealBoard {
+    fn drop(&mut self) {
+        if let Err(error) = self.fans.apply(&self.gpu.nvml, None) {
+            crate::log::write(&format!("NVIDIA automatic control unconfirmed on exit: {error}"));
+        }
     }
 }
 
@@ -105,6 +114,14 @@ impl Board for RealBoard {
 
     fn gpu_temp(&mut self, now: Instant) -> Option<f32> {
         self.gpu.read(now)
+    }
+
+    fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String> {
+        if duty.is_some() && self.processes.is_running(FAN_CONTROL_EXE) != Some(false) {
+            self.fans.apply(&self.gpu.nvml, None)?;
+            return Err("Fan Control is running or the process scan was incomplete".into());
+        }
+        self.fans.apply(&self.gpu.nvml, duty)
     }
 
     fn snapshot(&mut self) -> Option<Snapshot> {

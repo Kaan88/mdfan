@@ -126,6 +126,7 @@ pub enum T {
     SkipDown,
     /// "Skip the temperature band at the curve's ends" (a Standard response only).
     LimitCheck,
+    NvidiaFans,
     // Sensors
     HistorySeries,
     HistoryMetric,
@@ -339,7 +340,7 @@ impl T {
             | T::StepDown
             | T::SkipUp
             | T::SkipDown
-            | T::LimitCheck => Page::Curves,
+            | T::NvidiaFans | T::LimitCheck => Page::Curves,
             T::HistorySeries
             | T::HistoryMetric
             | T::HistoryRange
@@ -430,7 +431,7 @@ impl T {
                 | T::FanRow(_)
                 | T::Profile(_)
                 | T::RemovePoint
-                | T::LimitCheck
+                | T::NvidiaFans | T::LimitCheck
                 | T::SensorRow(_)
                 | T::AddSensor
                 | T::RemoveSensor
@@ -1066,6 +1067,11 @@ impl FanApp {
                 if let Some(profile) = self.edit.profiles.get_mut(self.cur_profile)
                     && !value.is_empty()
                 {
+                    if value != fanctl_core::config::SOURCE_GPU_CORE
+                        && self.edit.nvidia_profile.as_ref() == Some(&profile.name)
+                    {
+                        self.edit.nvidia_profile = None;
+                    }
                     profile.sensor = value;
                 }
             }
@@ -2086,7 +2092,7 @@ impl FanApp {
                 if let Some(hit) = check(T::RemovePoint) {
                     return Some(hit);
                 }
-                if let Some(hit) = check(T::LimitCheck) {
+                if let Some(hit) = check(T::NvidiaFans).or_else(|| check(T::LimitCheck)) {
                     return Some(hit);
                 }
             }
@@ -2196,6 +2202,16 @@ impl FanApp {
                     let pages = self.history.series_count().div_ceil(layout.history_legend_columns).max(1);
                     self.history.legend_page = (self.history.legend_page.min(pages - 1) + 1) % pages;
                     cx.request_redraw(layout.history_card);
+                }
+            }
+            T::NvidiaFans => {
+                if let Some(profile) = self.profile()
+                    && profile.sensor == fanctl_core::config::SOURCE_GPU_CORE
+                {
+                    self.edit.nvidia_profile = (self.edit.nvidia_profile.as_ref() != Some(&profile.name))
+                        .then(|| profile.name.clone());
+                    self.after_edit();
+                    cx.request_redraw_all();
                 }
             }
             T::LimitCheck => {
@@ -2589,6 +2605,7 @@ impl FanApp {
                 }
                 stops.extend([T::ProfilePicker, T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
                 stops.extend(RESPONSE);
+                stops.push(T::NvidiaFans);
                 stops.push(T::LimitCheck);
                 stops.push(T::ResponseKind);
             }
@@ -3555,6 +3572,23 @@ mod tests {
 
     /// At the host's minimum window and at the default size, every page's cards and controls
     /// stay inside the window and clear of the footer band.
+    #[test]
+    fn only_direct_gpu_curves_offer_nvidia_control() {
+        let mut app = FanApp::new(Config::example(), false, None, Box::new(DemoStatus::new(Config::example())), None);
+        app.go_to_page(Page::Curves);
+        let mut bmp = Bitmap::new(logic::MIN_W as u32, logic::MIN_H as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let l = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H);
+        assert!(!app.enabled(T::NvidiaFans, &l));
+        app.edit.profiles[0].sensor = "gpu_core".into();
+        app.sync_all();
+        let l = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H);
+        assert!(app.enabled(T::NvidiaFans, &l));
+        assert!(l.nvidia.right() <= l.right);
+        app.draw_all(&mut p, (logic::MIN_W, logic::MIN_H), false, true, |_, _| {});
+    }
+
     #[test]
     fn the_minimum_window_lays_nothing_over_the_footer() {
         let mut app = FanApp::new(

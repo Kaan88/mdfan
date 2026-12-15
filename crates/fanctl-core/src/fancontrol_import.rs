@@ -75,6 +75,7 @@ pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Impor
         import_controls(&setup.fan_curves, &setup.controls, board, &mut sources, &mut notes);
     let config = Config {
         poll_interval_ms: 1000,
+        nvidia_profile: None,
         sensors,
         profiles,
         channels,

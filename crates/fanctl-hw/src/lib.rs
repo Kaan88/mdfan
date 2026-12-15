@@ -5,6 +5,7 @@
 pub mod chip;
 pub mod cpu_temp;
 pub mod gpu_temp;
+pub mod gpu_fan;
 pub mod isa_mutex;
 pub mod nct6687d;
 pub mod pawnio;

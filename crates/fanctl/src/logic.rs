@@ -384,6 +384,11 @@ pub fn profiles_in_use(config: &Config) -> Vec<usize> {
             used.push(k);
         }
     }
+    if let Some(k) = config.profiles.iter().position(|p| config.nvidia_profile.as_ref() == Some(&p.name))
+        && !used.contains(&k)
+    {
+        used.push(k);
+    }
     used
 }
 
@@ -1139,6 +1144,7 @@ pub fn fans_of(config: &Config, profile: &str) -> Vec<String> {
         .filter_map(|i| channel_of(config, i))
         .filter(|c| c.profile.as_deref() == Some(profile))
         .map(|c| c.name.clone())
+        .chain((config.nvidia_profile.as_deref() == Some(profile)).then(|| "NVIDIA GPU 0".into()))
         .collect()
 }
 
@@ -1353,6 +1359,14 @@ fn sensor_changes(a: &CustomSensor, b: &CustomSensor) -> u32 {
 /// is pending is never shown as nothing.
 pub fn pending(saved: &Config, edit: &Config) -> Pending {
     let mut edits = Vec::new();
+    if saved.nvidia_profile != edit.nvidia_profile {
+        edits.push(PendingEdit {
+            page: Page::Curves,
+            phrase: "to NVIDIA GPU 0 fan control".into(),
+            changes: 1,
+            fans: None,
+        });
+    }
     let common = saved.profiles.len().min(edit.profiles.len());
     for (a, b) in saved.profiles.iter().zip(&edit.profiles).take(common) {
         let count = u32::from(a.sensor != b.sensor)

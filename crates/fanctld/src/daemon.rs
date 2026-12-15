@@ -104,6 +104,8 @@ pub trait Board {
     fn cpu_temp(&mut self) -> Option<f32>;
     /// GPU core °C, `None` when the read failed.
     fn gpu_temp(&mut self, now: Instant) -> Option<f32>;
+    /// None hands back only fans taken by this process.
+    fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String>;
     /// Every header's RPM, PWM and control mode; `None` when the bus was busy.
     fn snapshot(&mut self) -> Option<Snapshot>;
     /// Under one bus lock, save into an empty restore slot (or replace the slot when `resave`,
@@ -212,10 +214,28 @@ pub enum Request {
 /// A loaded configuration with its file time and selected name, or why the selected file was refused.
 pub type ConfigLoad = Result<(Config, u64, Name), String>;
 
+/// Use the same curve and hysteresis implementation without reserving a
+/// motherboard channel or injecting GPU data into the board status layout.
+fn gpu_curve(config: &Config) -> Option<Engine> {
+    let name = config.nvidia_profile.as_ref()?;
+    let profile = config.profiles.iter().find(|p| &p.name == name && p.sensor == fanctl_core::config::SOURCE_GPU_CORE)?;
+    let mut isolated = Config::generic();
+    isolated.poll_interval_ms = config.poll_interval_ms;
+    isolated.sensors.clear();
+    isolated.profiles = vec![profile.clone()];
+    isolated.channels.truncate(1);
+    isolated.channels[0].profile = Some(name.clone());
+    isolated.channels[0].min_duty = 0;
+    Some(Engine::new(&isolated))
+}
+
 pub struct Daemon<B: Board> {
     board: B,
     description: Option<&'static BoardDescription>,
     engine: Engine,
+    gpu_curve: Option<Engine>,
+    gpu_pending: bool,
+    gpu_error: Option<String>,
     config: Config,
     config_mtime: u64,
     config_error: Option<String>,
@@ -335,6 +355,9 @@ impl<B: Board> Daemon<B> {
             board,
             description,
             engine: Engine::with_headers(&config, Some(headers)),
+            gpu_curve: gpu_curve(&config),
+            gpu_pending: false,
+            gpu_error: None,
             config,
             config_mtime,
             config_error,
@@ -404,6 +427,8 @@ impl<B: Board> Daemon<B> {
                 self.history_custom_changed |= self.config.sensors != config.sensors;
                 self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
+                self.set_gpu(None);
+                self.gpu_curve = gpu_curve(&config);
                 self.block.config_revision = named_revision(config.revision(), name.as_str());
                 self.config = config;
                 self.config_mtime = mtime;
@@ -654,7 +679,21 @@ impl<B: Board> Daemon<B> {
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
+        let gpu_duty = match (&mut self.gpu_curve, inputs.gpu_core) {
+            (Some(curve), Some(t)) if self.mode == Mode::Controlling && (1.0..=110.0).contains(&t) => {
+                let cmd = curve.tick(elapsed.as_secs_f64(), &inputs).channels[0];
+                // Never hold a low manual command through a hot reading or sensor loss.
+                if t >= 75.0 { Some(100) } else { cmd.applied_duty.filter(|d| *d != 0) }
+            }
+            _ => None,
+        };
+        self.set_gpu(gpu_duty);
         self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
+        if let Some(error) = &self.gpu_error
+            && self.mode == Mode::Controlling && self.config_error.is_none()
+            && self.failing.iter().all(Option::is_none) {
+            self.block.set_message(error);
+        }
         &self.block
     }
 
@@ -807,7 +846,7 @@ impl<B: Board> Daemon<B> {
             _ => 1,
         });
         loop {
-            let mut remaining = 0;
+            let mut remaining = usize::from(!self.set_gpu(None));
             for &channel in &order {
                 if !self.is_taken(channel) {
                     continue;
@@ -824,10 +863,31 @@ impl<B: Board> Daemon<B> {
         }
     }
 
+    fn set_gpu(&mut self, duty: Option<u8>) -> bool {
+        if !self.gpu_pending && duty.is_none() { return true; }
+        self.gpu_pending = true;
+        match self.board.gpu_fans(duty) {
+            Ok(()) => {
+                self.gpu_pending = duty.is_some();
+                self.gpu_error = None;
+                true
+            }
+            Err(e) => {
+                let error = format!("NVIDIA fan control: {e}");
+                if self.gpu_error.as_ref() != Some(&error) {
+                    (self.log)(&error);
+                    self.gpu_error = Some(error);
+                }
+                false
+            }
+        }
+    }
+
     /// Gives every taken header back; returns how many failed.
     pub fn release_all(&mut self, now: Instant) -> usize {
         self.identify = None;
-        (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
+        usize::from(!self.set_gpu(None))
+            + (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
     }
 
     /// A write or restore failed: shown in the status for a while; logged only when the header
@@ -867,7 +927,11 @@ impl<B: Board> Daemon<B> {
         failures += unresolved.count_ones() as usize;
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
-        if let Recovery::Waiting(deferred) = &self.recovery {
+        if self.gpu_pending {
+            let text = format!("{why}; NVIDIA automatic control unconfirmed. Restart the computer. Total hand-back failures: {failures}");
+            self.block.set_message(&text);
+            (self.log)(&text);
+        } else if let Recovery::Waiting(deferred) = &self.recovery {
             let text = format!("{why}; headers recorded by an earlier process were not checked ({deferred}): run `fanctl-poc release all` with Fan Control closed");
             self.block.set_message(&text);
             (self.log)(&text);
@@ -1084,6 +1148,7 @@ mod tests {
         process_list: Option<crate::procs::ProcessList>,
         cpu: Option<f32>,
         gpu: Option<f32>,
+        gpu_commands: Vec<Option<u8>>,
         fan_control: bool,
         scan_fails_after: Option<u32>,
         busy: bool,
@@ -1133,6 +1198,10 @@ mod tests {
         fn gpu_temp(&mut self, _now: Instant) -> Option<f32> {
             self.calls.gpu += 1;
             self.gpu
+        }
+        fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String> {
+            self.gpu_commands.push(duty);
+            Ok(())
         }
         fn snapshot(&mut self) -> Option<Snapshot> {
             self.calls.snapshots += 1;
@@ -1270,6 +1339,53 @@ mod tests {
         fn board(&mut self) -> &mut Fake {
             &mut self.daemon.board
         }
+    }
+
+    #[test]
+    fn nvidia_is_opt_in_and_yields_on_stop_loss_pause_sleep_and_competing_writer() {
+        let mut cfg = Config::generic();
+        let mut gpu = cfg.profiles[0].clone();
+        gpu.name = "Graphics".into();
+        gpu.sensor = "gpu_core".into();
+        gpu.function = Default::default();
+        gpu.speed_profile = vec![(45.0, 0), (65.0, 60), (80.0, 100)];
+        cfg.profiles.push(gpu);
+        let mut off = Run::with_config(cfg.clone(), warm());
+        off.tick();
+        assert!(off.board().gpu_commands.is_empty());
+        cfg.nvidia_profile = Some("Graphics".into());
+        cfg.validate().unwrap();
+        let mut run = Run::with_config(cfg, warm());
+        run.tick();
+        assert!(run.board().gpu_commands.is_empty());
+        run.board().gpu = Some(65.0);
+        run.tick();
+        assert_eq!(run.board().gpu_commands.last(), Some(&Some(60)));
+        run.board().gpu = Some(45.0);
+        run.tick();
+        assert_eq!(run.board().gpu_commands.last(), Some(&None));
+        run.board().gpu = Some(76.0);
+        run.tick();
+        assert_eq!(run.board().gpu_commands.last(), Some(&Some(100)));
+        run.board().gpu = None;
+        run.tick();
+        assert_eq!(run.board().gpu_commands.last(), Some(&None));
+        run.board().gpu = Some(65.0);
+        for (stop, resume) in [(Request::Pause, Request::Resume), (Request::Suspending, Request::ResumedFromSleep)] {
+            run.ticks(5);
+            assert!(run.board().gpu_commands.last().unwrap().is_some());
+            run.daemon.request(stop, run.now());
+            assert_eq!(run.board().gpu_commands.last(), Some(&None));
+            run.daemon.request(resume, run.now());
+        }
+        run.tick();
+        run.board().fan_control = true;
+        run.tick();
+        assert_eq!(run.board().gpu_commands.last(), Some(&None));
+        run.board().fan_control = false;
+        run.tick();
+        run.daemon.shutdown("test");
+        assert_eq!(run.board().gpu_commands.last(), Some(&None));
     }
 
     fn warm() -> Fake {

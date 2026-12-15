@@ -38,7 +38,7 @@ fn nvml_path() -> std::io::Result<std::path::PathBuf> {
 
 
 pub struct GpuTemp {
-    nvml: Option<Nvml>,
+    pub(crate) nvml: Option<Nvml>,
 }
 
 impl GpuTemp {

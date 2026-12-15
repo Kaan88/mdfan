@@ -31,6 +31,9 @@ pub struct Config {
     /// Engine tick in milliseconds.
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u32,
+    /// Opt-in NVML device 0 control. Unset leaves the driver alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvidia_profile: Option<String>,
     /// Custom sensors, evaluated in order; a sensor may only use built-in sources and sensors
     /// listed before it.
     #[serde(default, rename = "sensor")]
@@ -401,6 +404,15 @@ impl Config {
             }
         }
 
+        if let Some(name) = &self.nvidia_profile {
+            if !self.profiles.iter().any(|p| &p.name == name && p.sensor == SOURCE_GPU_CORE) {
+                errors.push("nvidia_profile must name a profile reading gpu_core directly".into());
+            }
+            if self.poll_interval_ms > 1000 {
+                errors.push("NVIDIA control requires a poll interval of at most 1000 ms".into());
+            }
+        }
+
         let mut seen = [false; CHANNEL_COUNT];
         for channel in &self.channels {
             check_name(&mut errors, "channel", &channel.name);
@@ -454,6 +466,7 @@ impl Config {
         };
         Config {
             poll_interval_ms: 1000,
+            nvidia_profile: None,
             sensors: vec![
                 CustomSensor {
                     name: "CPU Avg".into(),
@@ -505,6 +518,7 @@ impl Config {
         };
         Config {
             poll_interval_ms: 1000,
+            nvidia_profile: None,
             sensors: vec![CustomSensor {
                 name: "CPU Avg".into(),
                 kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 20 },
@@ -690,6 +704,20 @@ mod tests {
         f.step_size_max_decreasing = 1;
         let errors = c.validate().unwrap_err().join(" ");
         assert!(errors.contains("up minimum") && errors.contains("down minimum"));
+    }
+
+    #[test]
+    fn nvml_control_requires_a_direct_gpu_source_and_fast_poll() {
+        let mut cfg = Config::generic();
+        assert!(!cfg.to_toml().contains("nvidia_profile"));
+        cfg.nvidia_profile = Some("Missing".into());
+        assert!(cfg.validate().is_err());
+        cfg.nvidia_profile = Some(cfg.profiles[0].name.clone());
+        assert!(cfg.validate().is_err());
+        cfg.profiles[0].sensor = SOURCE_GPU_CORE.into();
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        cfg.poll_interval_ms = 1001;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

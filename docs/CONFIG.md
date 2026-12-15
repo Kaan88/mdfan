@@ -90,3 +90,9 @@ The supported board’s generated Default lists every header. CPU headers start 
 Window and tray writers lock `configurations.lock` during store operations. Saved TOML and the selector use a newly created temporary file, sync and rename. If replacing a configuration that the window initially failed to load, Apply also attempts a sibling backup named `<name>.toml.bad-<pid>-<id>`. Hand edits to an active file should be saved as a complete replacement. For initialization, rejected reloads and file naming see [Using mdfan](USING-MDFAN.md).
 
 The window reloads an externally changed file while the draft is clean. Apply compares the original bytes under the configuration lock. If the file changed, the draft stays open. Revert loads the external version. The footer distinguishes a disk save from the engine acknowledging the saved settings.
+
+## Optional NVIDIA control
+
+Set the top-level `nvidia_profile` to an existing profile name before the first
+table. Only profiles reading `gpu_core` directly are accepted, with polls at
+500–1000 ms. Omit this key to leave the fans to the driver. See [NVIDIA](NVIDIA.md).

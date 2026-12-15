@@ -551,6 +551,7 @@ fn a_cycle_in_the_config_ends_the_search() {
     };
     let config = Config {
         poll_interval_ms: 1000,
+        nvidia_profile: None,
         sensors: vec![sensor("A", vec!["B"]), sensor("B", vec!["A"]), sensor("C", vec!["gpu_core", "A"])],
         profiles: vec![],
         channels: vec![],
@@ -2043,4 +2044,16 @@ fn the_board_has_eight_headers_and_the_pages_their_names() {
     assert!(!Page::Settings.edits());
     assert!(Page::Curves.edits() && Page::Sensors.edits() && Page::Fans.edits());
     assert!(TEST_BOARD.name.contains("Z790"));
+}
+
+#[test]
+fn gpu_assignment_is_pending_and_lists_the_controlled_device() {
+    let mut config = Config::generic();
+    config.channels.clear();
+    config.profiles[0].sensor = "gpu_core".into();
+    let before = config.clone();
+    config.nvidia_profile = Some(config.profiles[0].name.clone());
+    assert!(!pending(&before, &config).is_empty());
+    assert_eq!(profiles_in_use(&config), [0]);
+    assert_eq!(fans_of(&config, &config.profiles[0].name), ["NVIDIA GPU 0"]);
 }

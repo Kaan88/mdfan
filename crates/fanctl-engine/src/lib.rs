@@ -538,6 +538,7 @@ mod tests {
     fn flat_engine(curve: Vec<(f32, u8)>, function: Function) -> Engine {
         Engine::new(&Config {
             poll_interval_ms: 1000,
+            nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
                 name: "Test Profile".into(),
@@ -1362,6 +1363,7 @@ mod tests {
     fn min_duty_and_pump_floors_hold() {
         let config = Config {
             poll_interval_ms: 1000,
+            nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
                 name: "Flat".into(),
@@ -1392,6 +1394,7 @@ mod tests {
     fn a_raised_min_duty_applies_on_hold_ticks_after_a_reload() {
         let mut config = Config {
             poll_interval_ms: 1000,
+            nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
                 name: "Flat".into(),
@@ -1477,7 +1480,7 @@ mod tests {
     // ---- Ports of the custom-sensors-repo failsafe tests ----
 
     fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
-        Config { poll_interval_ms: 1000, sensors, profiles: vec![], channels: vec![] }
+        Config { poll_interval_ms: 1000, nvidia_profile: None, sensors, profiles: vec![], channels: vec![] }
     }
 
     #[test]

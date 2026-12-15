@@ -75,6 +75,7 @@ pub struct Layout {
     pub segs: Vec<Rect>,
     pub profile_picker: Rect,
     pub drives: Rect,
+    pub nvidia: Rect,
     pub stacked: bool,
     pub plot_card: Rect,
     pub point_label: Rect,
@@ -210,6 +211,7 @@ impl Layout {
             segs: Vec::new(),
             profile_picker: Rect::default(),
             drives: Rect::default(),
+            nvidia: Rect::default(),
             stacked: false,
             plot_card: Rect::default(),
             point_label: Rect::default(),
@@ -364,6 +366,10 @@ impl Layout {
         let sel_y = self.content.y + 50.0;
         let labels: Vec<&str> = app.edit.profiles.iter().map(|profile| profile.name.as_str()).collect();
         if !labels.is_empty() {
+            if app.profile().is_some_and(|p| p.sensor == fanctl_core::config::SOURCE_GPU_CORE) {
+                let w = mdshared_ui::controls::checkbox::width(p, "Control NVIDIA GPU 0 fans");
+                self.nvidia = Rect::new(right - w, self.head.y + 14.0, w, 28.0);
+            }
             let available = width * 0.6;
             let bar_w = segments::bar_width(p, &labels);
             if bar_w <= available {
@@ -686,6 +692,7 @@ impl Layout {
             T::SkipUp => self.resp_fields[6],
             T::SkipDown => self.resp_fields[7],
             T::LimitCheck => self.limit_check,
+            T::NvidiaFans => self.nvidia,
             T::SensorRow(i) => self.sensor_rows.get(i).copied().unwrap_or_default(),
             T::HistorySeries => self.history_series,
             T::HistoryMetric => self.history_metric,

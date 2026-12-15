@@ -22,6 +22,12 @@ mdfan sets motherboard fan speeds from temperature curves. A small elevated engi
 
 The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any other board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
 
+### Experimental NVIDIA fan control
+
+Profiles that read GPU core directly can opt into [NVIDIA fan control](docs/NVIDIA.md).
+By default the driver controls GPU fans. A zero request returns the fans to
+automatic mode, where the card decides whether to stop. Hardware validation is pending.
+
 ## Requirements
 
 - **Windows 10 or 11, x64.** mdfan is developed and tested on Windows 11. On Windows 10 (and Windows 11 before 22H2) the window has no Mica/Acrylic backdrop and draws its chrome in a flat colour instead; Windows 10 itself has not been tested.

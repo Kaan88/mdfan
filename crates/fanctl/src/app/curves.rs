@@ -15,7 +15,14 @@ use crate::logic;
 /// The page.
 pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
     let pal = app.pal;
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Curves", "how fast each profile runs its fans", l.right);
+    let edge = if l.nvidia.w > 0.0 { l.nvidia.x - 8.0 } else { l.right };
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Curves", "how fast each profile runs its fans", edge);
+    if l.nvidia.w > 0.0 {
+        let on = app.profile().is_some_and(|profile| app.edit.nvidia_profile.as_ref() == Some(&profile.name));
+        checkbox::draw(p, &pal, l.nvidia, "Control NVIDIA GPU 0 fans",
+            if on { CheckState::Checked } else { CheckState::Unchecked },
+            app.checkbox_look(T::NvidiaFans, l, window_focused));
+    }
 
     // The profile picker, and beside it every fan the selected profile drives: an edit here
     // changes all of them.

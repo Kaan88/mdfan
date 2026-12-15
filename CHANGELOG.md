@@ -6,6 +6,8 @@ Each release's section below is published as its GitHub release notes. The relea
 - Recover recorded NVIDIA fans by GPU UUID after a same-boot engine restart and log policy transitions (#26).
 - Add opt-in NVIDIA GPU 0 fan control on direct GPU curves. A zero command returns control to the driver for native Fan Stop on supported cards.
 
+- Add, duplicate, name and delete unassigned curves on Curves. Sensors now places Delete next to Add, and blocked deletions name the fans, curves or sensors that still use the selection.
+
 ## 0.2.2 - 2026-12-13
 
 - The window now starts the engine when it opens and finds it stopped, as Overview's **Start the engine** button does. Turn this off in Settings → Engine → **Start the engine when this window opens**. Exiting the engine from the tray while the window is open still stops it.

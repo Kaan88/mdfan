@@ -34,6 +34,14 @@ Each row corresponds to a physical header. Assign a profile to enable control, e
 
 A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. Five seconds of valid positive speed clear an active alert. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
 
+## Managing curves and sensors
+
+On **Curves**, **Add curve** starts a CPU package curve. **Duplicate** copies the selected curve's input, points and response, including pending changes. Both select the new curve and leave it unassigned. Edit **Name** while the curve is unassigned. On **Fans**, choose the curve for the headers you want it to control.
+
+Use **Delete** in the Curves toolbar to remove a whole curve. **Remove** above the graph removes just one point. To delete a derived sensor, select it on **Sensors** and use **Delete** beside **Add sensor** at the bottom of the list (**Add** in narrow windows).
+
+If an item is in use, the footer names its dependents. Reassign fans before deleting their curve. For a GPU assignment, clear **Control NVIDIA GPU 0 fans** on Curves first. Change any curve inputs, averages or mixes that read a sensor before deleting it. You can stage these changes together, then **Apply** to save or **Revert** to discard them.
+
 ## Sensors and history
 
 Use Sensors to add, rename or edit a derived sensor. For an average choose the source and seconds. For a mix choose the function and sources. Point a profile at the resulting name on Curves. Renaming a source updates every profile, mix, time average and EMA that uses it. The number on a live sensor comes from the running configuration. [Examples and missing-input behavior](PROFILES.md)

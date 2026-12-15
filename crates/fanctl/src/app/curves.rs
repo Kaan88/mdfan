@@ -15,13 +15,25 @@ use crate::logic;
 /// The page.
 pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
     let pal = app.pal;
-    let edge = if l.nvidia.w > 0.0 { l.nvidia.x - 8.0 } else { l.right };
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Curves", "how fast each profile runs its fans", edge);
     if l.nvidia.w > 0.0 {
         let on = app.profile().is_some_and(|profile| app.edit.nvidia_profile.as_ref() == Some(&profile.name));
         checkbox::draw(p, &pal, l.nvidia, "Control NVIDIA GPU 0 fans",
             if on { CheckState::Checked } else { CheckState::Unchecked },
             app.checkbox_look(T::NvidiaFans, l, window_focused));
+    }
+    let subtitle = if l.nvidia.w == 0.0 && l.width >= 680.0 { "how fast each profile runs its fans" } else { "" };
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Curves", subtitle, l.add_curve.x - 12.0);
+    for (target, rect, icon, label) in [
+        (T::AddCurve, l.add_curve, glyph::PLUS, "Add curve"),
+        (T::DuplicateCurve, l.duplicate_curve, glyph::COPY, "Duplicate"),
+        (T::DeleteCurve, l.delete_curve, glyph::DELETE, "Delete"),
+    ] {
+        button::draw_with_icon(p, &pal, rect, Some(icon), label, Kind::Secondary, app.button_look(target, l, window_focused));
+    }
+    if app.edit.profiles.is_empty() {
+        p.text_center(Face::Ui, 14.0, Rect::new(l.left, l.head.bottom(), l.width, l.footer_top - l.head.bottom()),
+            "No curves yet. Choose Add curve to get started.", pal.muted);
+        return;
     }
 
     // The profile picker, and beside it every fan the selected profile drives: an edit here
@@ -39,7 +51,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         let look = app.dropdown_look(T::ProfilePicker, l.profile_picker, window_focused, false);
         draw_dropdown(p, &pal, l.profile_picker, &app.dds[PROFILE_PICKER_SLOT], look);
     }
-    if let Some(name) = labels.get(app.cur_profile)
+    if l.curve_name.w > 0.0 {
+        p.text(Face::Ui, 12.0, l.drives.x, l.drives.cy(), "Name", pal.muted, 42.0);
+        app.draw_text(p, T::CurveName, l.curve_name, caret_on, window_focused, false);
+    } else if let Some(name) = labels.get(app.cur_profile)
         && l.drives.w > 60.0
     {
         let fans = logic::fans_of(&app.edit, name);

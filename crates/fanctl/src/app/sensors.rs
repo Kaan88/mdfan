@@ -34,16 +34,6 @@ fn draw_list(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     ui::card(p, &pal, l.list);
     let inner = l.list.inset(10.0);
     ui::caption(p, inner.x + 6.0, inner.y + 12.0, "DERIVED SENSORS", pal.muted);
-    if app.cur_sensor.is_some() && l.remove_sensor.w > 0.0 {
-        button::draw(
-            p,
-            &pal,
-            l.remove_sensor,
-            "Remove",
-            Kind::Subtle,
-            app.button_look(T::RemoveSensor, l, window_focused),
-        );
-    }
 
     let mut rows = Rows::new(layout::SENSOR_ROW_H, l.list_view, app.edit.sensors.len());
     rows.scroll = rows.clamp_scroll(app.list_scroll);
@@ -85,14 +75,19 @@ fn draw_list(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     p.restore(clip);
 
     ui::divider(p, &pal, inner.x, l.add_sensor.y - 12.0, inner.w);
+    let full_label = l.add_sensor.w >= button::width_with_icon(p, "Add sensor", Kind::Secondary);
     button::draw_with_icon(
         p,
         &pal,
         l.add_sensor,
         Some(glyph::PLUS),
-        "Add sensor",
-        Kind::Subtle,
+        if full_label { "Add sensor" } else { "Add" },
+        Kind::Secondary,
         app.button_look(T::AddSensor, l, window_focused),
+    );
+    button::draw_with_icon(
+        p, &pal, l.remove_sensor, Some(glyph::DELETE), "Delete", Kind::Secondary,
+        app.button_look(T::RemoveSensor, l, window_focused),
     );
 }
 

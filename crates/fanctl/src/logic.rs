@@ -1138,6 +1138,47 @@ pub fn mix_function_text(f: MixFunction) -> &'static str {
     }
 }
 
+/// Create a standalone curve. Copies include the entire response, never its assignments.
+pub fn add_curve(config: &mut Config, source: Option<usize>) -> Option<usize> {
+    use fanctl_core::config::{MAX_NAME_LEN, Profile, SOURCE_CPU_PACKAGE};
+    if config.profiles.len() >= 128 { return None; }
+    let mut profile = match source {
+        Some(index) => config.profiles.get(index)?.clone(),
+        None => Profile {
+            name: "Curve".into(),
+            sensor: SOURCE_CPU_PACKAGE.into(),
+            speed_profile: vec![(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)],
+            function: Default::default(),
+        },
+    };
+    for n in 1.. {
+        let suffix = match (source, n) {
+            (Some(_), 1) => " copy".into(),
+            (Some(_), _) => format!(" copy {n}"),
+            _ => format!(" {n}"),
+        };
+        let end = profile.name.floor_char_boundary(MAX_NAME_LEN - suffix.len());
+        let name = format!("{}{suffix}", &profile.name[..end]);
+        if !config.profiles.iter().any(|p| p.name == name)
+            && config.nvidia_profile.as_ref() != Some(&name)
+            && !config.channels.iter().any(|c| c.profile.as_ref() == Some(&name)) {
+            profile.name = name;
+            break;
+        }
+    }
+    config.profiles.push(profile);
+    Some(config.profiles.len() - 1)
+}
+
+pub fn sensor_users(config: &Config, index: usize) -> Vec<String> {
+    let name = config.sensors[index].name.as_str();
+    config.profiles.iter().filter(|p| p.sensor == name).map(|p| format!("curve {}", p.name))
+        .chain(config.sensors.iter().enumerate()
+            .filter(|(i, s)| *i != index && s.kind.sources().contains(&name))
+            .map(|(_, s)| format!("sensor {}", s.name)))
+        .collect()
+}
+
 /// The fans a profile drives, in header order.
 pub fn fans_of(config: &Config, profile: &str) -> Vec<String> {
     (0..CHANNEL_COUNT)
@@ -1172,6 +1213,11 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
             let verb = if profiles.len() == 1 { "runs" } else { "run" };
             text.push_str(&format!(", which {verb} {}.", join_names(&fans)));
         }
+    }
+    let derived: Vec<_> = config.sensors.iter().filter(|s| s.kind.sources().contains(&sensor.name.as_str()))
+        .map(|s| s.name.as_str()).collect();
+    if !derived.is_empty() {
+        text.push_str(&format!(" Input to {}.", join_names(&derived)));
     }
     text.push(' ');
     text.push_str(match &sensor.kind {
@@ -1367,8 +1413,8 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
             fans: None,
         });
     }
-    let common = saved.profiles.len().min(edit.profiles.len());
-    for (a, b) in saved.profiles.iter().zip(&edit.profiles).take(common) {
+    for b in &edit.profiles {
+        let Some(a) = saved.profiles.iter().find(|p| p.name == b.name) else { continue };
         let count = u32::from(a.sensor != b.sensor)
             + u32::from(a.speed_profile != b.speed_profile)
             + function_changes(&a.function, &b.function);
@@ -1381,7 +1427,7 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
             });
         }
     }
-    for added in &edit.profiles[common..] {
+    for added in edit.profiles.iter().filter(|b| !saved.profiles.iter().any(|a| a.name == b.name)) {
         edits.push(PendingEdit {
             page: Page::Curves,
             phrase: format!("(the new profile {})", added.name),
@@ -1389,7 +1435,7 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
             fans: None,
         });
     }
-    for removed in &saved.profiles[common..] {
+    for removed in saved.profiles.iter().filter(|a| !edit.profiles.iter().any(|b| b.name == a.name)) {
         edits.push(PendingEdit {
             page: Page::Curves,
             phrase: format!("(profile {} removed)", removed.name),
@@ -1399,7 +1445,8 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     }
     // The sensors match by name: a removal in the middle must not turn the ones after it into
     // phantom edits. A rename is a removal and an addition of its new name.
-    for (a, b) in saved.sensors.iter().zip(&edit.sensors).filter(|(a, b)| a.name == b.name) {
+    for b in &edit.sensors {
+        let Some(a) = saved.sensors.iter().find(|s| s.name == b.name) else { continue };
         let count = sensor_changes(a, b);
         if count > 0 {
             edits.push(PendingEdit { page: Page::Sensors, phrase: format!("to {}", b.name), changes: count, fans: None });
@@ -1684,6 +1731,12 @@ pub fn set_at_limits(f: &mut Function, on: bool) {
 #[derive(Default)]
 pub struct ResponseMemory {
     kinds: Vec<Option<Function>>,
+}
+
+impl ResponseMemory {
+    pub fn remove(&mut self, index: usize) {
+        if index < self.kinds.len() { self.kinds.remove(index); }
+    }
 }
 
 /// Switches the response of the profile `at` between the two kinds: "Smoothed" (a Standard

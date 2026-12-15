@@ -110,6 +110,10 @@ pub enum T {
     // Curves
     Profile(usize),
     ProfilePicker,
+    CurveName,
+    AddCurve,
+    DuplicateCurve,
+    DeleteCurve,
     Graph,
     PointTemp,
     PointDuty,
@@ -247,23 +251,24 @@ const DROPDOWNS: [T; CONFIG_LIST_SLOT + 1] = {
     targets[CONFIG_LIST_SLOT] = T::ConfigList;
     targets
 };
-/// Every text field: the sensor's name and each header's.
-const TEXTS: [T; 3 + CHANNEL_COUNT] = {
+/// Text fields in slot order.
+const TEXTS: [T; 4 + CHANNEL_COUNT] = {
     let fixed = [
         T::SensorName,
     ];
-    let mut targets = [T::ChanName(0); 3 + CHANNEL_COUNT];
+    let mut targets = [T::ChanName(0); 4 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
         i += 1;
     }
-    while i < targets.len() - 2 {
+    while i < targets.len() - 3 {
         targets[i] = T::ChanName((i - fixed.len()) as u8);
         i += 1;
     }
     targets[i] = T::SetupName;
     targets[i + 1] = T::ConfigName;
+    targets[i + 2] = T::CurveName;
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
@@ -296,7 +301,7 @@ const NUM_TIMERS: [&str; 11 + CHANNEL_COUNT] = [
     "chan-min-14",
     "chan-min-15",
 ];
-const TXT_TIMERS: [&str; 3 + CHANNEL_COUNT] = [
+const TXT_TIMERS: [&str; 4 + CHANNEL_COUNT] = [
     "sensor-name",
     "chan-name-0",
     "chan-name-1",
@@ -316,6 +321,7 @@ const TXT_TIMERS: [&str; 3 + CHANNEL_COUNT] = [
     "chan-name-15",
     "setup-name",
     "configuration-name",
+    "curve-name",
 ];
 
 impl T {
@@ -326,6 +332,10 @@ impl T {
             T::Pause | T::BannerAction | T::FanRow(_) => Page::Overview,
             T::Profile(_)
             | T::ProfilePicker
+            | T::CurveName
+            | T::AddCurve
+            | T::DuplicateCurve
+            | T::DeleteCurve
             | T::Graph
             | T::PointTemp
             | T::PointDuty
@@ -408,6 +418,7 @@ impl T {
             T::ChanName(i) => 1 + usize::from(i),
             T::SetupName => 1 + CHANNEL_COUNT,
             T::ConfigName => 2 + CHANNEL_COUNT,
+            T::CurveName => 3 + CHANNEL_COUNT,
             _ => return None,
         })
     }
@@ -430,6 +441,9 @@ impl T {
                 | T::BannerAction
                 | T::FanRow(_)
                 | T::Profile(_)
+                | T::AddCurve
+                | T::DuplicateCurve
+                | T::DeleteCurve
                 | T::RemovePoint
                 | T::NvidiaFans | T::LimitCheck
                 | T::SensorRow(_)
@@ -475,6 +489,7 @@ pub struct FanApp {
     pub load_error: Option<String>,
     /// Why the last Apply was refused.
     errors: Vec<String>,
+    deletion_block: Option<String>,
     pub pending: Pending,
     wizard: Option<crate::wizard::Wizard>,
     configurations: Option<configurations::Manager>,
@@ -594,6 +609,7 @@ impl FanApp {
             fresh,
             load_error,
             errors: Vec::new(),
+            deletion_block: None,
             pending: Pending::default(),
             wizard: None,
             configurations: None,
@@ -746,6 +762,8 @@ impl FanApp {
         if self.cur_profile >= self.edit.profiles.len() {
             self.cur_profile = 0;
         }
+        let name = self.profile().map(|p| p.name.clone()).unwrap_or_default();
+        self.texts[T::CurveName.text_slot().unwrap()].field.field_mut().set_text(&name);
         self.sel_point = logic::nearest_point(&self.cur_points(), self.live_temp());
         self.drag = None;
         self.hover_point = None;
@@ -756,12 +774,16 @@ impl FanApp {
         let options = self.sensor_options(missing.as_deref());
         let selected = self.sensor_option_index(&sensor).unwrap_or(options.len() - 1);
         self.dds[0] = Dropdown::new(options, selected);
+        self.sync_picker();
+        self.sync_response();
+        self.sync_point_fields();
+    }
+
+    fn sync_picker(&mut self) {
         self.dds[PROFILE_PICKER_SLOT] = Dropdown::new(
             self.edit.profiles.iter().enumerate().map(|(i, profile)| (i, profile.name.clone())),
             self.cur_profile,
         );
-        self.sync_response();
-        self.sync_point_fields();
     }
 
     /// The point editor's two number fields, from the selected point.
@@ -1018,6 +1040,15 @@ impl FanApp {
     /// The text of a text field into the edit config.
     fn store_text(&mut self, t: T) {
         match t {
+            T::CurveName if self.can_name_curve() => {
+                // Only unassigned curves have a name field. Never rewrite fan assignments
+                // while a partially typed name happens to match another curve.
+                if let Some(profile) = self.edit.profiles.get_mut(self.cur_profile) {
+                    profile.name = self.texts[t.text_slot().unwrap()].field.text().to_string();
+                    self.sync_picker();
+                    self.sync_channels();
+                }
+            }
             T::SensorName => {
                 let name = self.texts[0].field.text().to_string();
                 // The rename goes through `rename_sensor`, so the profiles that read the
@@ -1042,6 +1073,7 @@ impl FanApp {
     /// After anything changed in the edit config: what is pending, the rail's counts, and the
     /// Overview (its chips and marks come from the config).
     fn after_edit(&mut self) {
+        self.deletion_block = None;
         self.pending = logic::pending(&self.saved, &self.edit);
         self.sync_rail();
         self.rebuild_overview();
@@ -1201,6 +1233,7 @@ impl FanApp {
             return;
         }
         self.commit_numbers(|t| t.page() == Some(Page::Curves));
+        self.deletion_block = None;
         self.cur_profile = k;
         self.sync_curves();
     }
@@ -1212,6 +1245,7 @@ impl FanApp {
             return;
         }
         self.apply_number_target(T::SensorWindow);
+        self.deletion_block = None;
         self.cur_sensor = Some(i);
         self.sensor_scroll = 0.0;
         // Bring the row into view.
@@ -1222,10 +1256,42 @@ impl FanApp {
         self.sync_sensor_editor();
     }
 
+    fn can_name_curve(&self) -> bool {
+        self.profile().is_some_and(|p| {
+            logic::fans_of(&self.edit, &p.name).is_empty()
+                || self.edit.profiles.iter().filter(|q| q.name == p.name).count() > 1
+        })
+    }
+
+    fn add_curve(&mut self, duplicate: bool) {
+        self.commit_numbers(|t| t.page() == Some(Page::Curves));
+        let source = duplicate.then_some(self.cur_profile);
+        if let Some(index) = logic::add_curve(&mut self.edit, source) {
+            self.cur_profile = index;
+            self.sync_all();
+        }
+    }
+
+    fn delete_curve(&mut self) {
+        let Some(profile) = self.profile() else { return };
+        let users = logic::fans_of(&self.edit, &profile.name);
+        if !users.is_empty() {
+            self.deletion_block = Some(format!("Curve used by: {}. Remove assignments first.", users.join(", ")));
+            return;
+        }
+        self.edit.profiles.remove(self.cur_profile);
+        self.response_memory.remove(self.cur_profile);
+        self.cur_profile = self.cur_profile.min(self.edit.profiles.len().saturating_sub(1));
+        self.sync_all();
+    }
+
     /// A new sensor: a time average of the CPU, selected for editing.
     fn add_sensor(&mut self) {
         self.sensor_scroll = 0.0;
-        let n = self.edit.sensors.len() + 1;
+        let mut n = self.edit.sensors.len() + 1;
+        while self.edit.sensors.iter().any(|s| s.name == format!("Sensor {n}")) {
+            n += 1;
+        }
         self.edit.sensors.push(CustomSensor {
             name: format!("Sensor {n}"),
             kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.to_string(), time_window_seconds: 20 },
@@ -1242,6 +1308,11 @@ impl FanApp {
         if let Some(i) = self.cur_sensor
             && i < self.edit.sensors.len()
         {
+            let users = logic::sensor_users(&self.edit, i);
+            if !users.is_empty() {
+                self.deletion_block = Some(format!("Sensor used by: {}. Change inputs first.", users.join(", ")));
+                return;
+            }
             self.sensor_scroll = 0.0;
             self.edit.sensors.remove(i);
             self.cur_sensor = if self.edit.sensors.is_empty() {
@@ -1259,6 +1330,7 @@ impl FanApp {
         if page == self.page {
             return;
         }
+        self.deletion_block = None;
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1656,6 +1728,10 @@ impl FanApp {
             T::ConfigList => !self.dds[T::ConfigList.dd_slot().unwrap()].options().is_empty(),
             T::BannerAction => !self.starting && self.resume_sent.is_none(),
             T::FanRow(i) => self.overview.rows.get(i).is_some_and(|row| row.clickable),
+            T::AddCurve => self.edit.profiles.len() < 128,
+            T::DuplicateCurve => self.profile().is_some() && self.edit.profiles.len() < 128,
+            T::DeleteCurve => self.profile().is_some(),
+            T::AddSensor => self.edit.sensors.len() < 128,
             T::RemovePoint => self.cur_points().len() > 2,
             T::RemoveSensor => self.cur_sensor.is_some(),
             T::AddSource => !self.dds[5].options().is_empty()
@@ -2089,8 +2165,8 @@ impl FanApp {
                 if let Some(i) = mdshared_ui::segments::selector_at(&layout.segs, x, y) {
                     return Some(T::Profile(i));
                 }
-                if let Some(hit) = check(T::RemovePoint) {
-                    return Some(hit);
+                for t in [T::AddCurve, T::DuplicateCurve, T::DeleteCurve, T::RemovePoint] {
+                    if let Some(hit) = check(t) { return Some(hit); }
                 }
                 if let Some(hit) = check(T::NvidiaFans).or_else(|| check(T::LimitCheck)) {
                     return Some(hit);
@@ -2193,6 +2269,14 @@ impl FanApp {
                 cx.request_redraw_all();
             }
             T::Import => self.begin_import(cx),
+            T::AddCurve | T::DuplicateCurve => {
+                self.add_curve(t == T::DuplicateCurve);
+                cx.request_redraw_all();
+            }
+            T::DeleteCurve => {
+                self.delete_curve();
+                cx.request_redraw_all();
+            }
             T::RemovePoint => {
                 self.remove_point();
                 cx.request_redraw_all();
@@ -2603,6 +2687,7 @@ impl FanApp {
                 for i in 0..layout.segs.len() {
                     stops.push(T::Profile(i));
                 }
+                stops.extend([T::AddCurve, T::DuplicateCurve, T::DeleteCurve, T::CurveName]);
                 stops.extend([T::ProfilePicker, T::PointTemp, T::PointDuty, T::RemovePoint, T::Graph, T::InputDd]);
                 stops.extend(RESPONSE);
                 stops.push(T::NvidiaFans);
@@ -2653,9 +2738,9 @@ impl FanApp {
         let pal = &self.pal;
         let cy = layout.footer_top + logic::FOOTER / 2.0;
         ui::divider(p, pal, layout.left, layout.footer_top, layout.width);
-        let error = self.errors.first().or(self.load_error.as_ref()).or(self.engine_error.as_ref());
+        let error = self.deletion_block.as_ref().or(self.errors.first()).or(self.load_error.as_ref()).or(self.engine_error.as_ref());
         if let Some(error) = error {
-            let more = if self.errors.len() > 1 { format!(" (+{} more)", self.errors.len() - 1) } else { String::new() };
+            let more = if self.deletion_block.is_none() && self.errors.len() > 1 { format!(" (+{} more)", self.errors.len() - 1) } else { String::new() };
             let text = format!("{}{more}", error.trim());
             p.icon(glyph::WARN, 13.0, layout.left + 6.0, cy, pal.danger);
             p.text(Face::Semibold, 12.0, layout.left + 20.0, cy, &text, pal.danger, layout.footer_text.w);
@@ -3396,6 +3481,95 @@ mod tests {
     use crate::demo::DemoStatus;
     use mdshared_text::Bitmap;
 
+    fn editor(cfg: Config) -> FanApp {
+        FanApp::new(cfg.clone(), false, None, Box::new(DemoStatus::new(cfg)), None)
+    }
+
+    #[test]
+    fn curves_copy_the_draft_without_moving_fans_and_revert_cleanly() {
+        let mut app = editor(Config::example());
+        app.go_to_page(Page::Curves);
+        app.edit.profiles[0].speed_profile[0].1 = 41;
+        let original = app.edit.profiles[0].clone();
+        app.delete_curve();
+        assert!(app.deletion_block.as_ref().unwrap().contains("CPU fan"));
+        assert_eq!(app.edit.profiles[0], original);
+        app.add_curve(true);
+        let mut copy = app.profile().unwrap().clone();
+        assert!(app.can_name_curve());
+        assert_ne!(copy.name, original.name);
+        copy.name.clone_from(&original.name);
+        assert_eq!(copy, original);
+        let slot = T::CurveName.text_slot().unwrap();
+        app.texts[slot].field.field_mut().set_text("Spare");
+        app.store_text(T::CurveName);
+        assert_eq!(app.profile().unwrap().name, "Spare");
+        assert_eq!(app.edit.channels, app.saved.channels);
+        app.delete_curve();
+        assert_eq!(app.edit.profiles.len(), app.saved.profiles.len());
+        app.do_revert();
+        assert_eq!(app.edit, app.saved);
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn empty_curve_list_can_be_rebuilt_and_copies_fit_utf8_names() {
+        let mut cfg = Config::example();
+        cfg.channels.clear();
+        cfg.profiles.clear();
+        let mut app = editor(cfg);
+        app.go_to_page(Page::Curves);
+        app.add_curve(false);
+        assert_eq!(app.profile().unwrap().sensor, SOURCE_CPU_PACKAGE);
+        app.delete_curve();
+        assert!(app.profile().is_none());
+        assert!(app.pending.is_empty());
+        app.add_curve(false);
+        app.edit.profiles[0].name = "温".repeat(10);
+        app.add_curve(true);
+        app.select_profile(0);
+        app.add_curve(true);
+        assert_ne!(app.edit.profiles[1].name, app.edit.profiles[2].name);
+        app.edit.validate().unwrap();
+    }
+
+    #[test]
+    fn deleting_a_sensor_requires_reassigning_curves_and_derived_inputs() {
+        let mut app = editor(Config::example());
+        app.go_to_page(Page::Sensors);
+        app.select_sensor(0);
+        app.remove_sensor();
+        let reason = app.deletion_block.as_deref().unwrap();
+        assert!(reason.contains("curve CPU") && reason.contains("sensor Case Temp"), "{reason}");
+        assert_eq!(app.edit, app.saved);
+        app.select_sensor(1);
+        app.remove_sensor();
+        assert!(app.deletion_block.as_deref().unwrap().contains("sensor Case Temp"));
+        app.add_sensor();
+        assert_eq!(app.edit.sensors.len(), app.saved.sensors.len() + 1);
+        app.remove_sensor();
+        assert_eq!(app.edit, app.saved);
+        assert!(app.deletion_block.is_none());
+    }
+
+    #[test]
+    fn deleting_a_middle_curve_preserves_the_next_curves_response_and_pending_label() {
+        let mut cfg = Config::example();
+        cfg.channels.clear();
+        let mut app = editor(cfg);
+        app.go_to_page(Page::Curves);
+        app.select_profile(2);
+        let function = app.profile().unwrap().function.clone();
+        app.choose(T::ResponseKind, 1);
+        app.select_profile(1);
+        app.delete_curve();
+        assert_eq!(app.cur_profile, 1);
+        app.choose(T::ResponseKind, 0);
+        assert_eq!(app.profile().unwrap().function, function);
+        assert_eq!(app.pending.total(), 1);
+        assert!(app.pending.edits[0].phrase.contains("Pump removed"));
+    }
+
     /// A window that may start the engine (a real one), on a stopped engine.
     fn auto_start_app() -> FanApp {
         let mut app = FanApp::new(Config::example(), false, None, Box::new(DemoStatus::new(Config::example())), None)
@@ -3585,7 +3759,15 @@ mod tests {
         app.sync_all();
         let l = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H);
         assert!(app.enabled(T::NvidiaFans, &l));
-        assert!(l.nvidia.right() <= l.right);
+        assert!(l.nvidia.x >= l.left + 78.0 && l.nvidia.right() < l.add_curve.x);
+        assert_eq!(app.plain_target(&l, l.nvidia.cx(), l.nvidia.cy()), Some(T::NvidiaFans));
+        app.add_curve(true);
+        app.edit.nvidia_profile = Some(app.profile().unwrap().name.clone());
+        assert!(!app.can_name_curve());
+        let before = app.edit.clone();
+        app.delete_curve();
+        assert_eq!(app.edit, before);
+        assert!(app.deletion_block.as_deref().unwrap().contains("NVIDIA GPU 0"));
         app.draw_all(&mut p, (logic::MIN_W, logic::MIN_H), false, true, |_, _| {});
     }
 
@@ -3636,11 +3818,20 @@ mod tests {
                     }
                     Page::Curves => {
                         assert!(!app.enabled(T::Import, &l));
+                        for t in [T::AddCurve, T::DuplicateCurve, T::DeleteCurve] {
+                            let r = l.rect_of(t).unwrap();
+                            assert_eq!(app.plain_target(&l, r.cx(), r.cy()), Some(t));
+                            assert!(r.bottom() <= l.selector.y.max(l.profile_picker.y));
+                        }
+                        assert!(l.add_curve.right() < l.duplicate_curve.x && l.duplicate_curve.right() < l.delete_curve.x);
                         assert!(l.plot_card.bottom() <= l.settings.y, "{w}x{h} plot hits settings");
                         assert!(l.settings.bottom() <= l.footer_top, "{w}x{h} settings hit footer");
                         assert!(l.apply.bottom() <= h && l.revert.right() <= l.apply.x);
                     }
                     Page::Sensors => {
+                        assert_eq!(app.plain_target(&l, l.remove_sensor.cx(), l.remove_sensor.cy()), Some(T::RemoveSensor));
+                        assert!(l.add_sensor.right() < l.remove_sensor.x && l.remove_sensor.right() < l.list.right());
+                        assert_eq!(l.add_sensor.y, l.remove_sensor.y);
                         assert!(l.history_card.bottom() < l.list.y && l.history_card.bottom() < l.editor.y);
                         assert!(l.history_series.right() <= l.history_metric.x);
                         assert!(l.history_metric.right() <= l.history_range.x);

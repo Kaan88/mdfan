@@ -74,6 +74,10 @@ pub struct Layout {
     pub selector: Rect,
     pub segs: Vec<Rect>,
     pub profile_picker: Rect,
+    pub curve_name: Rect,
+    pub add_curve: Rect,
+    pub duplicate_curve: Rect,
+    pub delete_curve: Rect,
     pub drives: Rect,
     pub nvidia: Rect,
     pub stacked: bool,
@@ -210,6 +214,10 @@ impl Layout {
             selector: Rect::default(),
             segs: Vec::new(),
             profile_picker: Rect::default(),
+            curve_name: Rect::default(),
+            add_curve: Rect::default(),
+            duplicate_curve: Rect::default(),
+            delete_curve: Rect::default(),
             drives: Rect::default(),
             nvidia: Rect::default(),
             stacked: false,
@@ -363,12 +371,22 @@ impl Layout {
     fn curves(&mut self, p: &mut Painter, app: &FanApp) {
         let (left, right, width) = (self.left, self.right, self.width);
         self.bottom = self.footer_top;
+        let mut x = right;
+        for (rect, label) in [
+            (&mut self.delete_curve, "Delete"),
+            (&mut self.duplicate_curve, "Duplicate"),
+            (&mut self.add_curve, "Add curve"),
+        ] {
+            let w = button::width_with_icon(p, label, Kind::Secondary);
+            *rect = Rect::new(x - w, self.head.cy() - 13.0, w, 30.0);
+            x -= w + 8.0;
+        }
         let sel_y = self.content.y + 50.0;
         let labels: Vec<&str> = app.edit.profiles.iter().map(|profile| profile.name.as_str()).collect();
         if !labels.is_empty() {
             if app.profile().is_some_and(|p| p.sensor == fanctl_core::config::SOURCE_GPU_CORE) {
                 let w = mdshared_ui::controls::checkbox::width(p, "Control NVIDIA GPU 0 fans");
-                self.nvidia = Rect::new(right - w, self.head.y + 14.0, w, 28.0);
+                self.nvidia = Rect::new(x - w, self.head.y + 13.0, w, 28.0);
             }
             let available = width * 0.6;
             let bar_w = segments::bar_width(p, &labels);
@@ -380,8 +398,12 @@ impl Layout {
             }
             let drives_x = self.selector.right().max(self.profile_picker.right()) + 16.0;
             self.drives = Rect::new(drives_x, sel_y, (right - drives_x).max(0.0), 30.0);
+            if app.can_name_curve() {
+                self.curve_name = Rect::new(drives_x + 46.0, sel_y, (self.drives.w - 46.0).min(236.0), 30.0);
+            }
         }
 
+        if labels.is_empty() { return; }
         let stacked = width < STACK_BELOW;
         self.stacked = stacked;
         // Both layouts give the ends switch its own row under the response sentences.
@@ -505,7 +527,7 @@ impl Layout {
         self.editor = Rect::new(editor_x, y, (right - editor_x).max(0.0), card_h);
 
         // The list: a caption row, as many rows as fit (the rest by scrolling), and the way
-        // to add one more. "Remove" sits at the right of the caption row.
+        // to add or delete a sensor together in the fixed footer.
         let inner = self.list.inset(10.0);
         let rows_top = inner.y + 26.0;
         self.list_view = (self.list.bottom() - 58.0 - rows_top).max(0.0);
@@ -514,10 +536,11 @@ impl Layout {
         rows.scroll = rows.clamp_scroll(app.list_scroll);
         self.sensor_rows = rows.visible().map(|i| rows.rect(self.list_rows, i)).collect();
         self.list_scrollbar = rows.thumb(self.list_rows);
-        let add_w = button::width_with_icon(p, "Add sensor", Kind::Subtle);
-        self.add_sensor = Rect::new(inner.x + 4.0, self.list.bottom() - 44.0, add_w, 30.0);
-        let remove_w = button::width(p, "Remove", Kind::Subtle);
-        self.remove_sensor = Rect::new(inner.right() - remove_w, inner.y - 2.0, remove_w, 28.0);
+        let remove_w = button::width_with_icon(p, "Delete", Kind::Secondary);
+        let y = self.list.bottom() - 44.0;
+        self.remove_sensor = Rect::new(inner.right() - remove_w, y, remove_w, 30.0);
+        let add_w = button::width_with_icon(p, "Add sensor", Kind::Secondary);
+        self.add_sensor = Rect::new(inner.x, y, add_w.min(inner.w - remove_w - 6.0), 30.0);
 
         // The editor of the selected sensor: its name and live value over its fields.
         let inner = self.editor.inset(14.0);
@@ -677,6 +700,10 @@ impl Layout {
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
             T::ProfilePicker => self.profile_picker,
+            T::CurveName => self.curve_name,
+            T::AddCurve => self.add_curve,
+            T::DuplicateCurve => self.duplicate_curve,
+            T::DeleteCurve => self.delete_curve,
             T::Graph => self.plot,
             T::PointTemp => self.point_temp,
             T::PointDuty => self.point_duty,

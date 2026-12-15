@@ -2,6 +2,12 @@
 use super::{Cx, Event, FanApp, KeyName, Layout, Message, MouseButton, logic};
 use fanctl_core::config::{CHANNEL_COUNT, Config, FanGroup};
 use mdshared_ui::dropdown::Dropdown;
+use mdshared_ui::gfx::{Face, Painter, Rect, mix};
+use std::time::Duration;
+
+const LIFT: Duration = Duration::from_millis(105);
+const LAND: Duration = Duration::from_millis(155);
+const FRAME: Duration = Duration::from_millis(16);
 
 pub(super) fn order(config: &Config, count: usize) -> [usize; CHANNEL_COUNT] {
     let mut result = std::array::from_fn(|i| i);
@@ -24,6 +30,153 @@ pub(super) fn order(config: &Config, count: usize) -> [usize; CHANNEL_COUNT] {
 }
 
 impl FanApp {
+    pub(super) fn lift_fan(&mut self, cx: &mut Cx<'_, Message>, id: u8, x: f32, y: f32) {
+        self.fan_drag = Some(id);
+        self.fan_motion = None;
+        if cx.anim().animates() {
+            self.fan_motion = Some((id, cx.now(), x, y));
+            cx.timer_at("fan-motion", cx.now() + FRAME);
+        }
+    }
+
+    pub(super) fn animate_fan(&mut self, cx: &mut Cx<'_, Message>) {
+        let Some((_, start, _, _)) = self.fan_motion else {
+            return;
+        };
+        let duration = if self.fan_drag.is_some() { LIFT } else { LAND };
+        if cx.now().saturating_duration_since(start) >= duration || !cx.anim().animates() {
+            self.fan_motion = None;
+        } else {
+            cx.timer_at("fan-motion", cx.now() + FRAME);
+        }
+        cx.request_redraw_all();
+    }
+
+    // Compute the destination from the current layout. During landing the order has
+    // already changed and the new row may be at a different scroll position.
+    pub(super) fn draw_drag(&self, p: &mut Painter, l: &Layout) {
+        let held = self.fan_drag.is_some();
+        let Some(id) = self.fan_drag.or_else(|| self.fan_motion.map(|m| m.0)) else {
+            return;
+        };
+        let group = self.edit.fan_group(id);
+        let members = group
+            .map(|g| g.members.as_slice())
+            .unwrap_or(std::slice::from_ref(&id));
+        let mut visible = l
+            .f_visible
+            .clone()
+            .map(|pos| l.order[pos])
+            .filter(|&i| members.contains(&(i as u8)));
+        let Some(first) = visible.next() else { return };
+        let last = visible.next_back().unwrap_or(first);
+        let home = if l.handle[id as usize].w > 0.0 {
+            l.handle[id as usize]
+        } else {
+            l.handle[first]
+        };
+        let pal = self.pal;
+        let color = if group.is_some() && !self.high_contrast {
+            self.edit.group_color(id)
+        } else {
+            pal.accent
+        };
+        let (x, y, amount) = if let Some((_, started, x, y)) = self.fan_motion {
+            let duration = if held { LIFT } else { LAND };
+            let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+            let remaining = (1.0 - t).powi(3);
+            let (x, y) = if held {
+                self.pointer.unwrap_or((x, y))
+            } else {
+                (x, y)
+            };
+            (x, y, if held { 1.0 - remaining } else { remaining })
+        } else {
+            let (x, y) = self.pointer.unwrap_or((home.cx(), home.cy()));
+            (x, y, 1.0)
+        };
+        if held {
+            let top = l.c_reading[first].y + 2.0;
+            let slot = Rect::new(
+                l.left + 10.0,
+                top,
+                l.width - 20.0,
+                l.c_reading[last].bottom() - top - 2.0,
+            );
+            let fill = if self.high_contrast {
+                pal.page
+            } else {
+                mix(pal.page, color, 0.06)
+            };
+            p.frame(slot, 6.0, fill, mix(pal.line, color, 0.45));
+            for offset in [-7.0, 0.0, 7.0] {
+                p.rbox(
+                    Rect::new(slot.cx() + offset - 2.0, slot.cy() - 2.0, 4.0, 4.0),
+                    2.0,
+                    color,
+                );
+            }
+        }
+        // Keep the drop line clear of the card, even near the window edges.
+        let w = home.w + (home.w.clamp(228.0, 310.0) - home.w) * amount;
+        let h = home.h - 2.0 + (50.0 - home.h) * amount;
+        let left = (x - 30.0).clamp(l.left, (l.right - w).max(l.left));
+        let top = (y - h - 10.0).clamp(l.head.y, (l.bottom - h).max(l.head.y));
+        let card = Rect::new(
+            home.x + (left - home.x) * amount,
+            home.cy() - h / 2.0 + (top - home.cy() + h / 2.0) * amount,
+            w,
+            h,
+        );
+        if !self.high_contrast {
+            p.shadow_with(card, 8.0, pal.dark, amount);
+        }
+        p.frame(
+            card,
+            8.0,
+            pal.popup,
+            if self.high_contrast {
+                pal.text
+            } else {
+                mix(pal.popup_line, color, 0.6)
+            },
+        );
+        super::ui::draw_fan(p, card.x + 22.0, card.cy(), 18.0, color);
+        let header = self.headers()[id as usize].name;
+        let name = logic::channel_of(&self.edit, id as usize).map_or(header, |c| c.name.as_str());
+        let (title, detail) = if let Some(g) = group {
+            let unit = if members.len() == 1 { "fan" } else { "fans" };
+            (
+                g.name.as_deref().unwrap_or(name),
+                format!(
+                    "{} {unit} · {}",
+                    members.len(),
+                    g.profile.as_deref().unwrap_or("BIOS control")
+                ),
+            )
+        } else {
+            (name, header.to_owned())
+        };
+        p.text(
+            Face::Semibold,
+            13.0,
+            card.x + 42.0,
+            card.cy() - 7.0,
+            title,
+            pal.text,
+            w - 54.0,
+        );
+        p.text(
+            Face::Ui,
+            11.0,
+            card.x + 42.0,
+            card.cy() + 8.0,
+            &detail,
+            pal.muted,
+            w - 54.0,
+        );
+    }
+
     pub(super) fn drop_target(&self, l: &Layout, x: f32, y: f32) -> Option<(u8, bool, f32)> {
         let id = self.fan_drag?;
         if !l.f_card.contains(x, y) {
@@ -72,15 +225,26 @@ impl FanApp {
                 {
                     self.move_to(id, target, after);
                 }
-                self.fan_drag = None;
+                self.fan_motion = self
+                    .fan_drag
+                    .take()
+                    .filter(|_| cx.anim().animates())
+                    .map(|id| (id, cx.now(), x, y));
+                if self.fan_motion.is_some() {
+                    cx.timer_at("fan-motion", cx.now() + FRAME);
+                }
                 cx.forget_click();
             }
             Event::Key(ref k) => {
                 if k.name == Some(KeyName::Escape) {
                     self.fan_drag = None;
+                    self.fan_motion = None;
                 }
             }
-            Event::Press { .. } => self.fan_drag = None,
+            Event::Press { .. } => {
+                self.fan_drag = None;
+                self.fan_motion = None;
+            }
             _ => return false,
         }
         cx.request_redraw_all();
@@ -136,7 +300,7 @@ impl FanApp {
                 if group.name.is_none() || group.members.contains(&id) {
                     return;
                 }
-                group.name.clone()
+                group.members.first().copied()
             };
             self.complete_order();
             self.edit.ungroup(id);
@@ -150,11 +314,11 @@ impl FanApp {
                 .unwrap()
                 .profile
                 .take();
-            if let Some(name) = target {
+            if let Some(member) = target {
                 groups.remove(pos);
                 groups
                     .iter_mut()
-                    .find(|g| g.name.as_ref() == Some(&name))
+                    .find(|g| g.members.contains(&member))
                     .unwrap()
                     .members
                     .push(id);
@@ -171,6 +335,7 @@ impl FanApp {
                 groups[pos].profile = profile;
             }
         }
+        self.edit.assign_group_colors();
         self.sync_channels();
     }
 
@@ -290,6 +455,19 @@ mod tests {
             Some(T::MoveFan(0))
         );
         assert!(l.c_profile[0].w > 0.0 && l.c_profile[4].w == 0.0);
+        let fan_name = app.edit.channels[0].name.clone();
+        app.texts[1].field.field_mut().set_text("Radiator");
+        app.store_text(T::ChanName(0));
+        assert_eq!(
+            app.edit.fan_group(4).unwrap().name.as_deref(),
+            Some("Radiator")
+        );
+        assert_eq!(app.edit.channels[0].name, fan_name);
+        assert!(l.swatch[0].w > 0.0 && l.swatch[4].w == 0.0);
+        assert_eq!(
+            app.plain_target(&l, l.swatch[0].cx(), l.swatch[0].cy()),
+            Some(T::GroupColor(0))
+        );
         app.fan_drag = Some(4);
         assert!(app.drop_target(&l, handle.cx(), handle.cy()).is_none());
         assert!(app.drop_target(&l, -1.0, -1.0).is_none());

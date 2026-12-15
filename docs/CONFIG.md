@@ -79,9 +79,16 @@ omit their individual `profile` and retain their own tachometer, minimum
 duty and start/stop settings. Removing a member copies the current group
 assignment to it. Pump headers stay independent.
 
+Group names must be unique ignoring case and surrounding spaces, with
+1–31 bytes of text. The menu reserves `Independent` and `New group`.
+Each group gets an unused palette color on creation or when loading an
+older layout. The optional `color` uses `#RRGGBB` and stays with the group
+when it moves.
+
 ```toml
 [[fan_layout]]
 name = "Case fans"
+color = "#22B8B0"
 members = [2, 3, 4]
 profile = "Case"
 

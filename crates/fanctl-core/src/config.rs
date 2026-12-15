@@ -52,11 +52,26 @@ pub struct FanGroup {
     pub members: Vec<u8>,
     pub name: Option<String>,
     pub profile: Option<String>,
+    pub color: Option<String>,
+}
+
+const GROUP_COLORS: [[u8; 3]; CHANNEL_COUNT] = [
+    [34, 184, 176], [249, 117, 104], [172, 132, 242], [240, 177, 57],
+    [85, 152, 242], [137, 202, 91], [233, 111, 169], [66, 198, 235],
+    [243, 142, 66], [129, 134, 242], [67, 196, 135], [222, 95, 110],
+    [206, 189, 82], [184, 107, 204], [98, 169, 196], [209, 147, 135],
+];
+
+fn parse_group_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
 }
 
 impl FanGroup {
     pub fn single(index: u8) -> Self {
-        Self { members: vec![index], name: None, profile: None }
+        Self { members: vec![index], name: None, profile: None, color: None }
     }
 }
 
@@ -66,7 +81,7 @@ fn read_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FanGroup>, 
     enum Row { Group(FanGroup), Legacy(Vec<u8>) }
     Ok(Vec::<Row>::deserialize(d)?.into_iter().map(|row| match row {
         Row::Group(group) => group,
-        Row::Legacy(members) => FanGroup { members, name: None, profile: None },
+        Row::Legacy(members) => FanGroup { members, name: None, profile: None, color: None },
     }).collect())
 }
 
@@ -335,10 +350,28 @@ impl Config {
         }
     }
 
+    /// Resolve by physical header so moving a group never changes its color.
+    pub fn group_color(&self, id: u8) -> [u8; 3] {
+        self.fan_group(id).and_then(|g| g.color.as_deref())
+            .and_then(parse_group_color).unwrap_or(GROUP_COLORS[0])
+    }
+
+    /// Reserve even later custom colors before assigning any defaults.
+    pub fn assign_group_colors(&mut self) {
+        let mut used: HashSet<_> = self.fan_layout.iter()
+            .filter_map(|g| g.color.as_deref().and_then(parse_group_color)).collect();
+        for group in &mut self.fan_layout {
+            if group.name.is_none() || group.color.is_some() { continue; }
+            if let Some([r, g, b]) = GROUP_COLORS.into_iter().find(|rgb| used.insert(*rgb)) {
+                group.color = Some(format!("#{r:02X}{g:02X}{b:02X}"));
+            }
+        }
+    }
+
     fn migrate_groups(&mut self) -> Result<(), String> {
         for (pos, group) in self.fan_layout.iter_mut().enumerate() {
             if group.name.is_some() || group.members.len() < 2 { continue; }
-            if group.profile.is_some() || group.members.len() > CHANNEL_COUNT {
+            if group.profile.is_some() || group.color.is_some() || group.members.len() > CHANNEL_COUNT {
                 return Err("Invalid unnamed fan group".into());
             }
             let mut shared = None;
@@ -352,6 +385,7 @@ impl Config {
             group.profile = shared.flatten();
             group.name = Some(format!("Group {}", pos + 1));
         }
+        self.assign_group_colors();
         Ok(())
     }
 
@@ -544,9 +578,18 @@ impl Config {
         let mut names = HashSet::new();
         for group in &self.fan_layout {
             if let Some(name) = &group.name {
-                check_name(&mut errors, "fan group", name);
-                if name.len() <= MAX_NAME_LEN && !names.insert(name.to_lowercase()) { errors.push("Duplicate fan group name".into()); }
-            } else if group.members.len() != 1 || group.profile.is_some() {
+                if check_name(&mut errors, "fan group", name) {
+                    let key = name.trim().to_lowercase();
+                    if matches!(key.as_str(), "independent" | "new group") {
+                        errors.push("Reserved fan group name".into());
+                    } else if !names.insert(key) {
+                        errors.push("Duplicate fan group name".into());
+                    }
+                }
+                if group.color.as_deref().is_some_and(|s| parse_group_color(s).is_none()) {
+                    errors.push("Fan group color must use #RRGGBB".into());
+                }
+            } else if group.members.len() != 1 || group.profile.is_some() || group.color.is_some() {
                 errors.push("Unnamed rows must contain one independent fan".into());
             }
             if group.members.is_empty() || group.members.len() > CHANNEL_COUNT {
@@ -824,6 +867,29 @@ mod tests {
             let invalid = valid.replacen(line, "", 1);
             let error = Config::from_toml(&invalid).unwrap_err();
             assert!(error.contains("CPU") && error.contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn fan_group_colors_follow_members_and_respect_custom_choices() {
+        let mut cfg = Config::from_toml(&format!("fan_layout = [[2,3],[5,6]]\n{}", Config::example().to_toml())).unwrap();
+        assert_eq!(cfg.group_color(3), [34, 184, 176]);
+        assert_eq!(cfg.group_color(5), GROUP_COLORS[1]);
+        cfg.fan_layout.swap(0, 1);
+        cfg.fan_layout[0].color = None;
+        cfg.fan_layout[1].color = Some("#f97568".into());
+        cfg.assign_group_colors();
+        assert_eq!(cfg.group_color(5), GROUP_COLORS[0]);
+        assert_eq!(cfg.group_color(2), GROUP_COLORS[1]);
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        for name in [" ", " Independent", "new GROUP", "group 1 "] {
+            cfg.fan_layout[0].name = Some(name.into());
+            assert!(cfg.validate().is_err());
+        }
+        cfg.fan_layout[0].name = Some("Fans".into());
+        for invalid in ["#ff", "#+12345", "123456", "#FFXX00", "#🎯ab"] {
+            cfg.fan_layout[0].color = Some(invalid.into());
+            assert!(Config::from_toml(&cfg.to_toml()).is_err());
         }
     }
 

@@ -15,6 +15,7 @@
 //! Deliberately not here: the engine (it is another process: `engine` names its window and its
 //! task), the rules of what is shown (`logic`), and a tray icon (the engine's own).
 
+mod color_edit;
 mod configurations;
 mod curves;
 mod fans;
@@ -153,6 +154,7 @@ pub enum T {
     OrganizeFans,
     MoveFan(u8),
     FanGroup(u8),
+    GroupColor(u8),
     SetupPrimary,
     SetupNo,
     SetupCancel,
@@ -365,7 +367,7 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::OrganizeFans | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
@@ -448,7 +450,7 @@ impl T {
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
-                | T::OrganizeFans | T::MoveFan(..)
+                | T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..)
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
@@ -509,6 +511,8 @@ pub struct FanApp {
     fan_scroll: usize,
     organizing: bool,
     fan_drag: Option<u8>,
+    fan_motion: Option<(u8, Instant, f32, f32)>,
+    group_color: Option<color_edit::ColorEdit<u8>>,
     overview_scroll: usize,
     view: EngineView,
     watch: [Watch; 2],
@@ -629,6 +633,8 @@ impl FanApp {
             fan_scroll: 0,
             organizing: false,
             fan_drag: None,
+            fan_motion: None,
+            group_color: None,
             overview_scroll: 0,
             view: EngineView::Off,
             watch: [Watch::default(); 2],
@@ -827,7 +833,10 @@ impl FanApp {
                 Some(channel) => (channel.name.clone(), self.edit.profile_for(channel).cloned(), f64::from(channel.min_duty)),
                 None => (logic::spare_name(i), None, 0.0),
             };
-            self.texts[1 + i].field.field_mut().set_text(&name);
+            let label = if self.organizing {
+                self.edit.fan_group(i as u8).and_then(|g| g.name.as_deref()).unwrap_or_default()
+            } else { &name };
+            self.texts[1 + i].field.field_mut().set_text(label);
             let selected = profile
                 .as_deref()
                 .and_then(|name| self.edit.profiles.iter().position(|p| p.name == name))
@@ -1051,6 +1060,15 @@ impl FanApp {
                 // sensor and the mixes that take it follow the new name.
                 if let Some(index) = self.cur_sensor {
                     logic::rename_sensor(&mut self.edit, index, &name);
+                }
+            }
+            T::ChanName(i) if self.organizing => {
+                let name = self.texts[1 + usize::from(i)].field.text().to_string();
+                if let Some(group) = self.edit.fan_layout.iter_mut().find(|g| g.name.is_some() && g.members.contains(&i)) {
+                    group.name = Some(name);
+                    for j in 0..CHANNEL_COUNT {
+                        self.dds[GROUP_SLOT + j] = self.group_picker(j);
+                    }
                 }
             }
             T::ChanName(i) => {
@@ -1281,7 +1299,9 @@ impl FanApp {
         }
         if self.organizing {
             self.organizing = false;
+            self.group_color = None;
             self.fan_drag = None;
+            self.fan_motion = None;
             self.sync_channels();
         }
         let leaving = self.page;
@@ -1645,6 +1665,7 @@ impl FanApp {
     /// Lets go of every press the window holds, without acting (rule 2).
     fn let_go(&mut self) {
         self.fan_drag = None;
+        self.fan_motion = None;
         self.drag = None;
         self.text_press = None;
         self.wheel_rem = 0.0;
@@ -1685,6 +1706,7 @@ impl FanApp {
             T::RemoveSensor => self.cur_sensor.is_some(),
             T::AddSource => !self.dds[5].options().is_empty()
                 && r.y >= layout.s_body.y && r.bottom() <= layout.s_body.bottom(),
+            T::ChanName(i) if self.organizing => self.edit.fan_group(i).is_some(),
             T::ChanName(i) | T::ChanMin(i) => {
                 logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| self.edit.profile_for(c).is_some())
             }
@@ -1713,6 +1735,23 @@ impl FanApp {
     fn route_widgets(&mut self, cx: &mut Cx<'_, Message>, layout: &Layout, e: &Event) -> bool {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
+        }
+        if let Some(picker) = &mut self.group_color {
+            use mdshared_ui::colour_picker::Confirmation;
+            let id = picker.source;
+            let (w,h) = cx.size();
+            let answer = picker.event(layout.swatch[id as usize], Rect::new(0.,0.,w,h), e);
+            if let Confirmation::Applied([r,g,b]) = answer
+                && let Some(group) = self.edit.fan_layout.iter_mut().find(|g| g.name.is_some() && g.members.contains(&id)) {
+                group.color = Some(format!("#{r:02X}{g:02X}{b:02X}"));
+                self.after_edit();
+            }
+            if !matches!(answer, Confirmation::Open) {
+                self.group_color = None;
+                cx.forget_click();
+            }
+            cx.request_redraw_all();
+            return !matches!(e, Event::Focus(_) | Event::Scale(_) | Event::PressLost { .. });
         }
         if self.page == Page::Sensors && self.history.menu.is_some() {
             return history::series_event(self, cx, layout, e);
@@ -2149,7 +2188,7 @@ impl FanApp {
             }
             Page::Fans => {
                 for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
-                    if let Some(hit) = check(T::MoveFan(i as u8)) {
+                    if let Some(hit) = check(T::MoveFan(i as u8)).or_else(|| check(T::GroupColor(i as u8))) {
                         return Some(hit);
                     }
                     if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
@@ -2271,7 +2310,14 @@ impl FanApp {
                     cx.request_redraw_all();
                 }
             }
+            T::GroupColor(id) => {
+                if let Some(color) = self.edit.fan_group(id).and_then(|g| g.color.as_deref()) {
+                    self.group_color = Some(color_edit::ColorEdit::new(id, color));
+                    cx.request_redraw_all();
+                }
+            }
             T::OrganizeFans => {
+                self.fan_motion = None;
                 self.commit_numbers(|_| true);
                 self.organizing = !self.organizing;
                 self.sync_channels();
@@ -2589,6 +2635,9 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(picker) = &mut self.group_color {
+            picker.draw(p, &self.pal, layout.swatch[picker.source as usize], page, self.high_contrast);
+        }
         if let Some(menu) = &mut self.history.menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw_in(p, &self.pal, page);
@@ -2662,7 +2711,7 @@ impl FanApp {
             Page::Fans => {
                 for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
-                    stops.extend([T::MoveFan(index),T::FanGroup(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
+                    stops.extend([T::MoveFan(index),T::FanGroup(index),T::GroupColor(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
             Page::Settings => stops.extend(settings::TARGETS),
@@ -2902,6 +2951,7 @@ impl App for FanApp {
                     self.arm_tick(cx);
                 }
             }
+            "fan-motion" => self.animate_fan(cx),
             "close" => cx.exit(),
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
@@ -3062,7 +3112,7 @@ impl FanApp {
                 {
                     if let T::MoveFan(id) = t {
                         self.set_focus(cx, Some(t));
-                        self.fan_drag = Some(id);
+                        self.lift_fan(cx,id,x,y);
                         self.pointer = Some((x,y));
                         cx.request_redraw_all();
                         return;

@@ -5,7 +5,7 @@
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::controls::checkbox::{self, State as CheckState};
 use mdshared_ui::dropdown::draw_dropdown;
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, mix};
 
 use super::{FanApp, Layout, T, ui};
 use crate::logic;
@@ -33,11 +33,27 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     let cols = l.f_cols;
     ui::card(p, &pal, l.f_card);
     let head_cy = l.f_card.y + 22.0;
+    // A single band spans the visible members, including a partially scrolled group.
+    for pos in l.f_visible.clone() {
+        let i = l.order[pos];
+        let Some(g) = app.edit.fan_group(i as u8) else { continue };
+        if l.c_profile[i].w == 0.0 { continue; }
+        let row_h = (l.f_card.h - 52.0) / l.f_visible.len() as f32;
+        let top = l.f_card.y + 36.0 + (pos-l.f_visible.start) as f32 * row_h;
+        let count = l.f_visible.clone().filter(|&j| g.members.contains(&(l.order[j] as u8))).count();
+        let band = Rect::new(l.left+6.0,top+1.0,l.width-12.0,row_h*count as f32-2.0);
+        let color = if app.high_contrast { pal.accent } else { app.edit.group_color(i as u8) };
+        if !app.high_contrast {
+            p.frame(band, 6.0, mix(pal.page,color,0.10),mix(pal.page,color,0.34));
+        }
+        p.rbox(Rect::new(band.x+1.0,band.y+3.0,3.0,band.h-6.0),1.5,color);
+    }
     if app.organizing {
-        let x = l.left + l.width * 0.40;
-        let profile = l.left + l.width * 0.69;
+        let x = l.left + l.width * 0.29;
+        let profile = l.left + l.width * 0.78;
         ui::caption(p,cols.name_x,head_cy,"FAN / HEADER",pal.muted);
-        ui::caption(p,x,head_cy,"GROUP",pal.muted);
+        ui::caption(p,x,head_cy,"MEMBERSHIP",pal.muted);
+        ui::caption(p,l.left+l.width*0.51,head_cy,"GROUP NAME",pal.muted);
         ui::caption(p,profile,head_cy,"PROFILE",pal.muted);
         for pos in l.f_visible.clone() {
             let i=l.order[pos];
@@ -46,7 +62,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             let moving=app.fan_drag.is_some_and(|id|id==i as u8 || group.is_some_and(|g|g.members.contains(&id)));
             let target=T::MoveFan(i as u8);
             let ink=if moving || app.hover==Some(target) || app.focus.is_focused(target) { pal.accent } else { pal.muted };
-            if pos>l.f_visible.start && l.c_profile[i].w>0.0 {
+            if pos>l.f_visible.start && group.is_none() && app.edit.fan_group(l.order[pos-1] as u8).is_none() {
                 ui::divider(p,&pal,r.x,r.y,r.w);
             }
             for dx in [0.0,5.0] {
@@ -62,18 +78,25 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
                 let look=app.dropdown_look(T::FanGroup(i as u8),l.c_group[i],window_focused,false);
                 draw_dropdown(p,&pal,l.c_group[i],&app.dds[super::GROUP_SLOT+i],look);
             } else { p.text(Face::Ui,12.0,x,r.cy(),"Independent",pal.muted,profile-x); }
+            if l.swatch[i].w > 0.0 {
+                let t = T::GroupColor(i as u8);
+                let edge = if app.hover == Some(t) || app.focus.is_focused(t) {pal.accent} else {pal.popup_line};
+                let swatch = l.swatch[i];
+                p.frame(swatch,5.0,pal.field,edge);
+                p.rbox(Rect::new(swatch.cx()-8.0,swatch.cy()-8.0,16.0,16.0),8.0,app.edit.group_color(i as u8));
+                app.draw_text(p,T::ChanName(i as u8),l.c_name[i],caret_on,window_focused,false);
+            }
             if l.c_profile[i].w>0.0 {
                 let look=app.dropdown_look(T::ChanProfile(i as u8),l.c_profile[i],window_focused,false);
                 draw_dropdown(p,&pal,l.c_profile[i],&app.dds[6+i],look);
-            } else if let Some(name)=group.and_then(|g|g.name.as_deref()){
-                p.text(Face::Ui,12.0,profile+8.0,r.cy(),name,pal.accent,l.right-profile-24.0);
             }
         }
         if let Some((x,y))=app.pointer && let Some((_,_,line))=app.drop_target(l,x,y) {
             p.fill(Rect::new(l.left+12.0,line-1.0,l.width-24.0,2.0),pal.accent);
         }
+        app.draw_drag(p,l);
         p.paragraph(Face::Ui,12.0,l.f_note.x,l.f_note.y,l.f_note.w,
-            "Drag a fan name to move it or its group. Choose New group, then select that group for other fans. Each group has one profile. Choose Independent to leave.",pal.muted);
+            "Drag a fan to move it or its group. Choose New group, edit its name or click the color dot. Select the group on other fans to share its profile.",pal.muted);
         return;
     }
     ui::caption(p, cols.name_x, head_cy, "NAME", pal.muted);
@@ -101,7 +124,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             .map(|status| status.rpm);
         let speed = logic::fan_speed(&headers[i], channel, rpm);
         let row_cy = l.c_name[i].cy();
-        if pos > l.f_visible.start {
+        if pos > l.f_visible.start && app.edit.fan_group(index).is_none() && app.edit.fan_group(l.order[pos-1] as u8).is_none() {
             let row_top = (l.c_name[l.order[pos-1]].cy() + row_cy) / 2.0;
             ui::divider(p, &pal, l.f_card.x + 16.0, row_top, l.f_card.w - 32.0);
         }
@@ -111,10 +134,9 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
 
         // Profile drop-down ("BIOS control" when unused).
         if let Some(group) = app.edit.fan_group(index) {
-            let h = (l.f_card.h - 52.0) / l.f_visible.len() as f32;
-            p.fill(Rect::new(cols.prof_x-5.0,row_cy-h/2.0,2.0,h),pal.accent);
+
             if l.c_profile[i].w == 0.0 {
-                p.text(Face::Ui,12.0,cols.prof_x+8.0,row_cy,group.name.as_deref().unwrap_or_default(),pal.accent,cols.prof_w-8.0);
+                p.text(Face::Ui,12.0,cols.prof_x+8.0,row_cy,group.name.as_deref().unwrap_or_default(),pal.text,cols.prof_w-8.0);
             }
         }
         if l.c_profile[i].w > 0.0 {

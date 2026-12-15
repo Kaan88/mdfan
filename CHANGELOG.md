@@ -3,6 +3,7 @@
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
 ## Unreleased
+- Name fan groups and customize their automatic colors in Organize. Dragging lifts a card and animates it into place.
 
 - Fans → Organize supports drag-and-drop ordering and named groups with a single profile assignment. Each fan keeps its own RPM, minimum duty and start/stop thresholds.
 - Find my fans can mark a dual-purpose fan/pump connector as a case fan. Pump protection stays on by default.

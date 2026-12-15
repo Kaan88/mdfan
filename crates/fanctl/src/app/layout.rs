@@ -64,6 +64,7 @@ pub struct Layout {
     pub organize: Rect,
     pub order: [usize; CHANNEL_COUNT],
     pub handle: [Rect; CHANNEL_COUNT],
+    pub swatch: [Rect; CHANNEL_COUNT],
     pub c_group: [Rect; CHANNEL_COUNT],
     pub(super) setup: super::setup::SetupLayout,
     pub(super) configurations: super::configurations::ConfigLayout,
@@ -204,6 +205,7 @@ impl Layout {
             organize: Rect::default(),
             order: std::array::from_fn(|i|i),
             handle: [Rect::default();CHANNEL_COUNT],
+            swatch: [Rect::default(); CHANNEL_COUNT],
             c_group: [Rect::default();CHANNEL_COUNT],
             setup: super::setup::SetupLayout::default(),
             configurations: super::configurations::ConfigLayout::default(),
@@ -633,14 +635,22 @@ impl Layout {
             let first = pos == self.f_visible.start || app.edit.fan_group(i as u8)
                 .is_none_or(|g| g.members.first() == Some(&(i as u8)));
             if app.organizing {
-                let x = left + width * 0.40;
-                let profile = left + width * 0.69;
+                let x = left + width * 0.29;
+                let group_x = left + width * 0.51;
+                let profile = left + width * 0.78;
                 self.handle[i] = Rect::new(left + 12.0,row_top,x - left - 20.0,row_h);
                 if app.may_group(i) {
-                    self.c_group[i] = Rect::new(x,row_cy-DROPDOWN_H/2.0,profile-x-12.0,DROPDOWN_H);
+                    self.c_group[i] = Rect::new(x,row_cy-DROPDOWN_H/2.0,group_x-x-10.0,DROPDOWN_H);
                 }
                 if first {
-                    self.c_profile[i] = Rect::new(profile,row_cy-DROPDOWN_H/2.0,self.right-profile-16.0,DROPDOWN_H);
+                    let mut cy = row_cy;
+                    if let Some(g) = app.edit.fan_group(i as u8) {
+                        let n = self.f_visible.clone().filter(|&j| g.members.contains(&(self.order[j] as u8))).count();
+                        cy += row_h * (n-1) as f32 * 0.5;
+                        self.swatch[i] = Rect::new(group_x,cy-14.0,26.0,28.0);
+                        self.c_name[i] = Rect::new(group_x+30.0,cy-14.0,profile-group_x-40.0,28.0);
+                    }
+                    self.c_profile[i] = Rect::new(profile,cy-DROPDOWN_H/2.0,self.right-profile-16.0,DROPDOWN_H);
                 }
                 self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
                 continue;
@@ -694,6 +704,7 @@ impl Layout {
             T::FindFans => self.find_fans,
             T::OrganizeFans => self.organize,
             T::MoveFan(i) => self.handle[i as usize],
+            T::GroupColor(i) => self.swatch[i as usize],
             T::FanGroup(i) => self.c_group[i as usize],
             T::SetupPrimary => self.setup.primary,
             T::SetupNo => self.setup.no,

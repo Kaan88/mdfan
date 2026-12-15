@@ -127,7 +127,7 @@ impl Wizard {
         // the role suggestion for an unassigned header ignores case.
         let exact = |name: &str| self.draft.profiles.iter().position(|p| p.name == name);
         let suggested = |name: &str| self.draft.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(name));
-        let existing = logic::channel_of(&self.draft, self.index).and_then(|c| c.profile.as_deref());
+        let existing = logic::channel_of(&self.draft, self.index).and_then(|c| self.draft.profile_for(c).map(String::as_str));
         let default = match existing {
             Some(name) => exact(name),
             None => suggested(role),
@@ -157,13 +157,14 @@ impl Wizard {
         }
         let profile = choice.checked_sub(1).and_then(|i| self.draft.profiles.get(i)).map(|p| p.name.clone());
         let floor = self.assigned_header().min_duty();
-        if floor > 0 || logic::channel_of(&self.draft, self.index).is_some_and(|c| c.profile != profile) {
+        if floor > 0 || logic::channel_of(&self.draft, self.index).is_some_and(|c| self.draft.profile_for(c) != profile.as_ref()) {
             self.draft.ungroup(self.index as u8);
         }
+        let grouped = self.draft.fan_group(self.index as u8).is_some();
         let channel = self.channel_mut();
         if profile.is_some() { channel.min_duty = channel.min_duty.max(floor); }
         channel.name = name.into();
-        channel.profile = profile;
+        if !grouped { channel.profile = profile; }
         channel.tach = tach;
         self.advance();
     }
@@ -182,7 +183,7 @@ impl Wizard {
     pub fn summary(&self) -> impl Iterator<Item = (&str, &str, &str, bool, u8)> {
         self.headers.iter().enumerate().filter_map(|(i, header)| {
             let fan = logic::channel_of(&self.draft, i)?;
-            Some((header.name, fan.name.as_str(), fan.profile.as_deref().unwrap_or("BIOS control"), fan.tach, fan.min_duty))
+            Some((header.name, fan.name.as_str(), self.draft.profile_for(fan).map_or("BIOS control",String::as_str), fan.tach, fan.min_duty))
         })
     }
 }

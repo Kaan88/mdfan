@@ -294,7 +294,7 @@ impl DemoStatus {
             let index = usize::from(channel.index);
             let Some(header) = DEMO_BOARD.headers.get(index) else { continue };
             // BIOS: the engine reports the registers it last saw; keep them quiet.
-            let Some(profile_name) = &channel.profile else {
+            let Some(profile_name) = self.config.profile_for(channel) else {
                 continue;
             };
             let Some(profile) = self.config.profiles.iter().find(|p| &p.name == profile_name) else {

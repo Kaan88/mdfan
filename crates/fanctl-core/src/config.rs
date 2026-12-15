@@ -41,8 +41,33 @@ pub struct Config {
     #[serde(rename = "channel")]
     pub channels: Vec<Channel>,
     /// Display order in groups of physical header IDs. A group shares its profile.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fan_layout: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "read_layout")]
+    pub fan_layout: Vec<FanGroup>,
+}
+
+/// A named group owns one curve. An unnamed row orders a single independent fan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanGroup {
+    pub members: Vec<u8>,
+    pub name: Option<String>,
+    pub profile: Option<String>,
+}
+
+impl FanGroup {
+    pub fn single(index: u8) -> Self {
+        Self { members: vec![index], name: None, profile: None }
+    }
+}
+
+fn read_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FanGroup>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Row { Group(FanGroup), Legacy(Vec<u8>) }
+    Ok(Vec::<Row>::deserialize(d)?.into_iter().map(|row| match row {
+        Row::Group(group) => group,
+        Row::Legacy(members) => FanGroup { members, name: None, profile: None },
+    }).collect())
 }
 
 fn default_poll_interval_ms() -> u32 {
@@ -284,16 +309,50 @@ pub fn named_revision(revision: u32, name: &str) -> u32 {
 }
 
 impl Config {
-    /// A physical header remains independent when absent from the display layout.
-    pub fn fan_group(&self, index: u8) -> Option<&[u8]> {
-        self.fan_layout.iter().find(|g| g.contains(&index)).map(Vec::as_slice)
+    pub fn fan_group(&self, index: u8) -> Option<&FanGroup> {
+        self.fan_layout.iter().find(|g| g.name.is_some() && g.members.contains(&index))
+    }
+
+    pub fn profile_for<'a>(&'a self, channel: &'a Channel) -> Option<&'a String> {
+        match self.fan_group(channel.index) {
+            Some(group) => group.profile.as_ref(),
+            None => channel.profile.as_ref(),
+        }
     }
 
     pub fn ungroup(&mut self, index: u8) {
-        if let Some(pos) = self.fan_layout.iter().position(|g| g.len() > 1 && g.contains(&index)) {
-            self.fan_layout[pos].retain(|&i| i != index);
-            self.fan_layout.insert(pos + 1, vec![index]);
+        if let Some(pos) = self.fan_layout.iter().position(|g| g.name.is_some() && g.members.contains(&index)) {
+            let group = &mut self.fan_layout[pos];
+            if let Some(ch) = self.channels.iter_mut().find(|c| c.index == index) {
+                ch.profile.clone_from(&group.profile);
+            }
+            group.members.retain(|&i| i != index);
+            if group.members.is_empty() {
+                self.fan_layout[pos] = FanGroup::single(index);
+            } else {
+                self.fan_layout.insert(pos + 1, FanGroup::single(index));
+            }
         }
+    }
+
+    fn migrate_groups(&mut self) -> Result<(), String> {
+        for (pos, group) in self.fan_layout.iter_mut().enumerate() {
+            if group.name.is_some() || group.members.len() < 2 { continue; }
+            if group.profile.is_some() || group.members.len() > CHANNEL_COUNT {
+                return Err("Invalid unnamed fan group".into());
+            }
+            let mut shared = None;
+            for id in &group.members {
+                let ch = self.channels.iter_mut().find(|c| c.index == *id).ok_or("Missing grouped header")?;
+                if *shared.get_or_insert_with(|| ch.profile.clone()) != ch.profile {
+                    return Err("Legacy fan group has different profiles".into());
+                }
+                ch.profile = None;
+            }
+            group.profile = shared.flatten();
+            group.name = Some(format!("Group {}", pos + 1));
+        }
+        Ok(())
     }
 
     /// Stable fingerprint of the settings alone. Zero means unknown.
@@ -306,7 +365,8 @@ impl Config {
     }
 
     pub fn from_toml_for_board(text: &str, board: Option<&BoardDescription>) -> Result<Self, String> {
-        let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.migrate_groups()?;
         config.validate_for_board(board).map_err(|errors| errors.join("\n"))?;
         Ok(config)
     }
@@ -469,7 +529,7 @@ impl Config {
             if channel.min_duty > 100 {
                 errors.push(format!("channel \"{}\": min_duty {} is above 100", name, channel.min_duty));
             }
-            if let Some(profile) = &channel.profile {
+            if let Some(profile) = self.profile_for(channel) {
                 if !profiles.contains_key(profile.as_str()) {
                     errors.push(format!("channel \"{}\" uses unknown profile \"{}\"", name, shown(profile)));
                 }
@@ -481,13 +541,19 @@ impl Config {
         }
 
         let mut listed = [false; CHANNEL_COUNT];
+        let mut names = HashSet::new();
         for group in &self.fan_layout {
-            if group.is_empty() || group.len() > CHANNEL_COUNT {
+            if let Some(name) = &group.name {
+                check_name(&mut errors, "fan group", name);
+                if name.len() <= MAX_NAME_LEN && !names.insert(name.to_lowercase()) { errors.push("Duplicate fan group name".into()); }
+            } else if group.members.len() != 1 || group.profile.is_some() {
+                errors.push("Unnamed rows must contain one independent fan".into());
+            }
+            if group.members.is_empty() || group.members.len() > CHANNEL_COUNT {
                 errors.push("fan_layout requires nonempty groups of physical headers".into());
                 break;
             }
-            let mut leader = None;
-            for &index in group {
+            for &index in &group.members {
                 let Some(slot) = listed.get_mut(usize::from(index)) else {
                     errors.push("fan_layout contains an invalid header".into());
                     break;
@@ -496,7 +562,7 @@ impl Config {
                     errors.push("fan_layout contains a duplicate or unavailable header".into());
                     break;
                 }
-                if group.len() > 1 {
+                if group.name.is_some() {
                     let Some(ch) = self.channels.iter().find(|c| c.index == index) else {
                         errors.push("grouped headers must be configured".into());
                         break;
@@ -504,8 +570,8 @@ impl Config {
                     if board.and_then(|b| b.headers.get(usize::from(index))).is_some_and(|h| h.configured(Some(ch)).min_duty() > 0) {
                         errors.push("Keep pump headers independent".into());
                     }
-                    if *leader.get_or_insert(ch.profile.as_deref()) != ch.profile.as_deref() {
-                        errors.push("Grouped fans must use the same profile".into());
+                    if ch.profile.is_some() {
+                        errors.push("Set the profile on the group, not on a member".into());
                     }
                 }
             }
@@ -759,6 +825,27 @@ mod tests {
             let error = Config::from_toml(&invalid).unwrap_err();
             assert!(error.contains("CPU") && error.contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn fan_group_migrates_legacy_layout_without_changing_control() {
+        let example = Config::example();
+        let mut cfg = Config::from_toml(&format!("fan_layout = [[2,3,4],[0]]\n{}", example.to_toml())).unwrap();
+        for ch in &cfg.channels {
+            assert_eq!(cfg.profile_for(ch), example.channels[ch.index as usize].profile.as_ref());
+        }
+        assert!(cfg.channels[2..5].iter().all(|ch| ch.profile.is_none()));
+        assert_eq!(cfg.fan_layout[0].profile.as_deref(), Some("Case"));
+        cfg.fan_layout[0].profile = Some("CPU".into());
+        cfg.ungroup(3);
+        assert_eq!(cfg.channels[3].profile.as_deref(), Some("CPU"));
+        assert_eq!(cfg.fan_layout[0].members, [2, 4]);
+        cfg.fan_layout[0].profile = None;
+        assert_eq!(cfg.profile_for(&cfg.channels[4]), None);
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        cfg.channels[2].profile = Some("CPU".into());
+        assert!(cfg.validate().is_err());
+        assert!(Config::from_toml(&format!("fan_layout = [[0,2]]\n{}", example.to_toml())).is_err());
     }
 
     #[test]

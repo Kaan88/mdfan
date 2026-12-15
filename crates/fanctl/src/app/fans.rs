@@ -5,7 +5,7 @@
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::controls::checkbox::{self, State as CheckState};
 use mdshared_ui::dropdown::draw_dropdown;
-use mdshared_ui::gfx::{Face, Painter};
+use mdshared_ui::gfx::{Face, Painter, Rect};
 
 use super::{FanApp, Layout, T, ui};
 use crate::logic;
@@ -19,7 +19,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &app.board_heading(), l.right);
         return;
     }
-    let used_count = app.edit.channels.iter().filter(|c| usize::from(c.index) < count && c.profile.is_some()).count();
+    let used_count = app.edit.channels.iter().filter(|c| usize::from(c.index) < count && app.edit.profile_for(c).is_some()).count();
     let sub = if l.f_visible.len() < count {
         format!("Headers {}–{} of {count} · {used_count} driven by mdfan", l.f_visible.start + 1, l.f_visible.end)
     } else {
@@ -34,29 +34,46 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     ui::card(p, &pal, l.f_card);
     let head_cy = l.f_card.y + 22.0;
     if app.organizing {
-        let x=l.left+l.width*0.40;
+        let x = l.left + l.width * 0.40;
+        let profile = l.left + l.width * 0.69;
         ui::caption(p,cols.name_x,head_cy,"FAN / HEADER",pal.muted);
-        ui::caption(p,x,head_cy,"SHARED PROFILE",pal.muted);
-        ui::caption(p,l.right-150.0,head_cy,"MOVE GROUP",pal.muted);
+        ui::caption(p,x,head_cy,"GROUP",pal.muted);
+        ui::caption(p,profile,head_cy,"PROFILE",pal.muted);
         for pos in l.f_visible.clone() {
             let i=l.order[pos];
             let r=l.c_reading[i];
+            let group=app.edit.fan_group(i as u8);
+            let moving=app.fan_drag.is_some_and(|id|id==i as u8 || group.is_some_and(|g|g.members.contains(&id)));
+            let target=T::MoveFan(i as u8);
+            let ink=if moving || app.hover==Some(target) || app.focus.is_focused(target) { pal.accent } else { pal.muted };
+            if pos>l.f_visible.start && l.c_profile[i].w>0.0 {
+                ui::divider(p,&pal,r.x,r.y,r.w);
+            }
+            for dx in [0.0,5.0] {
+                for dy in [-5.0,0.0,5.0] {
+                    p.fill(Rect::new(r.x+dx,r.cy()+dy-1.5,3.0,3.0),ink);
+                }
+            }
             let name=logic::channel_of(&app.edit,i).map_or(headers[i].name,|c| c.name.as_str());
-            let w=x-cols.name_x-8.0;
-            p.text(Face::Semibold,12.5,cols.name_x,r.cy()-7.0,name,pal.text,w);
-            p.text(Face::Ui,11.0,cols.name_x,r.cy()+7.0,headers[i].name,pal.muted,w);
+            let w=x-r.x-28.0;
+            p.text(Face::Semibold,12.5,r.x+20.0,r.cy()-7.0,name,if moving {pal.accent} else {pal.text},w);
+            p.text(Face::Ui,11.0,r.x+20.0,r.cy()+7.0,headers[i].name,pal.muted,w);
+            if l.c_group[i].w>0.0 {
+                let look=app.dropdown_look(T::FanGroup(i as u8),l.c_group[i],window_focused,false);
+                draw_dropdown(p,&pal,l.c_group[i],&app.dds[super::GROUP_SLOT+i],look);
+            } else { p.text(Face::Ui,12.0,x,r.cy(),"Independent",pal.muted,profile-x); }
             if l.c_profile[i].w>0.0 {
                 let look=app.dropdown_look(T::ChanProfile(i as u8),l.c_profile[i],window_focused,false);
                 draw_dropdown(p,&pal,l.c_profile[i],&app.dds[6+i],look);
-            } else { p.text(Face::Ui,12.0,x,r.cy(),"Independent",pal.muted,140.0); }
-            for (down,rect,label) in [(false,l.up[i],"Up"),(true,l.down[i],"Down")] {
-                if rect.w>0.0 {
-                    button::draw(p,&pal,rect,label,Kind::Secondary,app.button_look(T::MoveFan(i as u8,down),l,window_focused));
-                }
+            } else if let Some(name)=group.and_then(|g|g.name.as_deref()){
+                p.text(Face::Ui,12.0,profile+8.0,r.cy(),name,pal.accent,l.right-profile-24.0);
             }
         }
+        if let Some((x,y))=app.pointer && let Some((_,_,line))=app.drop_target(l,x,y) {
+            p.fill(Rect::new(l.left+12.0,line-1.0,l.width-24.0,2.0),pal.accent);
+        }
         p.paragraph(Face::Ui,12.0,l.f_note.x,l.f_note.y,l.f_note.w,
-            "Joining a fan adopts its profile. Changing the profile affects the whole group. Minimum speeds and RPM readings stay separate. Choose Independent to unlink. Select Done, then Apply.",pal.muted);
+            "Drag a fan name to move it or its group. Choose New group, then select that group for other fans. Each group has one profile. Choose Independent to leave.",pal.muted);
         return;
     }
     ui::caption(p, cols.name_x, head_cy, "NAME", pal.muted);
@@ -73,7 +90,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         let i = l.order[pos];
         let index = i as u8;
         let channel = logic::channel_of(&app.edit, i);
-        let used = channel.is_some_and(|c| c.profile.is_some());
+        let used = channel.is_some_and(|c| app.edit.profile_for(c).is_some());
         let state = if headers[i].has_speed_signal(channel) {
             CheckState::Unchecked
         } else {
@@ -93,8 +110,17 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         app.draw_text(p, T::ChanName(index), l.c_name[i], caret_on, window_focused, !used);
 
         // Profile drop-down ("BIOS control" when unused).
-        let dd_look = app.dropdown_look(T::ChanProfile(index), l.c_profile[i], window_focused, false);
-        draw_dropdown(p, &pal, l.c_profile[i], &app.dds[6 + i], dd_look);
+        if let Some(group) = app.edit.fan_group(index) {
+            let h = (l.f_card.h - 52.0) / l.f_visible.len() as f32;
+            p.fill(Rect::new(cols.prof_x-5.0,row_cy-h/2.0,2.0,h),pal.accent);
+            if l.c_profile[i].w == 0.0 {
+                p.text(Face::Ui,12.0,cols.prof_x+8.0,row_cy,group.name.as_deref().unwrap_or_default(),pal.accent,cols.prof_w-8.0);
+            }
+        }
+        if l.c_profile[i].w > 0.0 {
+            let dd_look = app.dropdown_look(T::ChanProfile(index), l.c_profile[i], window_focused, false);
+            draw_dropdown(p, &pal, l.c_profile[i], &app.dds[6 + i], dd_look);
+        }
 
         // Minimum speed; the pump keeps its 50 % floor and says so where it fits.
         app.draw_number(p, T::ChanMin(index), l.c_min[i], caret_on, window_focused, !used);

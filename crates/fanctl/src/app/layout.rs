@@ -63,8 +63,8 @@ pub struct Layout {
     pub find_fans: Rect,
     pub organize: Rect,
     pub order: [usize; CHANNEL_COUNT],
-    pub up: [Rect; CHANNEL_COUNT],
-    pub down: [Rect; CHANNEL_COUNT],
+    pub handle: [Rect; CHANNEL_COUNT],
+    pub c_group: [Rect; CHANNEL_COUNT],
     pub(super) setup: super::setup::SetupLayout,
     pub(super) configurations: super::configurations::ConfigLayout,
     pub plan: logic::TilePlan,
@@ -203,8 +203,8 @@ impl Layout {
             find_fans: Rect::default(),
             organize: Rect::default(),
             order: std::array::from_fn(|i|i),
-            up: [Rect::default();CHANNEL_COUNT],
-            down: [Rect::default();CHANNEL_COUNT],
+            handle: [Rect::default();CHANNEL_COUNT],
+            c_group: [Rect::default();CHANNEL_COUNT],
             setup: super::setup::SetupLayout::default(),
             configurations: super::configurations::ConfigLayout::default(),
             plan: logic::tile_plan(0.0, 0.0, 0, 0),
@@ -630,20 +630,25 @@ impl Layout {
             let i = self.order[pos];
             let row_top = rows_y + row_h * row as f32;
             let row_cy = row_top + row_h / 2.0;
+            let first = pos == self.f_visible.start || app.edit.fan_group(i as u8)
+                .is_none_or(|g| g.members.first() == Some(&(i as u8)));
             if app.organizing {
                 let x = left + width * 0.40;
+                let profile = left + width * 0.69;
+                self.handle[i] = Rect::new(left + 12.0,row_top,x - left - 20.0,row_h);
                 if app.may_group(i) {
-                    self.c_profile[i] = Rect::new(x,row_cy-DROPDOWN_H/2.0,self.right-x-170.0,DROPDOWN_H);
+                    self.c_group[i] = Rect::new(x,row_cy-DROPDOWN_H/2.0,profile-x-12.0,DROPDOWN_H);
                 }
-                let group=app.edit.fan_group(i as u8);
-                let first=group.and_then(|g|g.first()).is_none_or(|&id|usize::from(id)==i);
-                if first && pos>0 { self.up[i]=Rect::new(self.right-152.0,row_cy-13.0,60.0,26.0); }
-                if first && pos+group.map_or(1, |g|g.len())<headers.len(){self.down[i]=Rect::new(self.right-86.0,row_cy-13.0,68.0,26.0);}
+                if first {
+                    self.c_profile[i] = Rect::new(profile,row_cy-DROPDOWN_H/2.0,self.right-profile-16.0,DROPDOWN_H);
+                }
                 self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
                 continue;
             }
             self.c_name[i] = Rect::new(cols.name_x, row_cy - 15.0, cols.name_w, 30.0);
-            self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
+            if first {
+                self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
+            }
             self.c_min[i] = Rect::new(cols.min_x, row_cy - 15.0, cols.min_w, 30.0);
             self.c_tach[i] = Rect::new(cols.tach_x + (cols.tach_w - check_w) / 2.0, row_cy - 14.0, check_w, 28.0);
             self.c_reading[i] = logic::reading_rect(&cols, Rect::new(left, row_top, width, row_h));
@@ -688,7 +693,8 @@ impl Layout {
             T::BannerAction => self.banner_action.unwrap_or_default(),
             T::FindFans => self.find_fans,
             T::OrganizeFans => self.organize,
-            T::MoveFan(i,down) => if down {self.down[i as usize]} else {self.up[i as usize]},
+            T::MoveFan(i) => self.handle[i as usize],
+            T::FanGroup(i) => self.c_group[i as usize],
             T::SetupPrimary => self.setup.primary,
             T::SetupNo => self.setup.no,
             T::SetupCancel => self.setup.cancel,

@@ -246,9 +246,7 @@ impl Engine {
             if index >= headers.map_or(CHANNEL_COUNT, |headers| headers.len().min(CHANNEL_COUNT)) {
                 continue; // validation forbids; leave the header to the BIOS
             }
-            let Some(profile_index) = channel
-                .profile
-                .as_ref()
+            let Some(profile_index) = config.profile_for(channel)
                 .and_then(|name| profiles.iter().position(|p| p.config.name == *name))
             else {
                 continue; // no (or unknown) profile: the BIOS controls this header
@@ -676,6 +674,18 @@ mod tests {
     }
 
     // ---- Ports of CoolerControl engine/tests.rs scenarios ----
+
+    #[test]
+    fn fan_group_drives_all_members_from_one_profile_or_releases_all() {
+        let mut cfg = Config::from_toml(&format!("fan_layout = [[2,3,4]]\n{}", Config::example().to_toml())).unwrap();
+        cfg.fan_layout[0].profile = Some("CPU".into());
+        let engine = Engine::new(&cfg);
+        for ch in &engine.channels[2..5] {
+            assert_eq!(ch.as_ref().unwrap().profile_index, 0);
+        }
+        cfg.fan_layout[0].profile = None;
+        assert!(Engine::new(&cfg).channels[2..5].iter().all(Option::is_none));
+    }
 
     #[test]
     fn test_simple_profile_speeds() {

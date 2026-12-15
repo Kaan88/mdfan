@@ -377,7 +377,7 @@ pub fn profiles_in_use(config: &Config) -> Vec<usize> {
     let mut used: Vec<usize> = Vec::new();
     for index in 0..CHANNEL_COUNT {
         let profile = channel_of(config, index)
-            .and_then(|channel| channel.profile.as_deref())
+            .and_then(|channel| config.profile_for(channel).map(String::as_str))
             .and_then(|name| config.profiles.iter().position(|p| p.name == name));
         if let Some(k) = profile
             && !used.contains(&k)
@@ -665,7 +665,7 @@ pub fn fan_rows(
     headers.iter().take(count).enumerate()
         .map(|(i, header)| {
             let channel = channel_of(config, i);
-            let profile = channel.and_then(|c| c.profile.as_deref());
+            let profile = channel.and_then(|c| config.profile_for(c).map(String::as_str));
             let live = || status.map(|s| &s.channels[i]);
             let taken = driven && live().is_some_and(|c| c.controlled == 1 && c.applied_duty.is_finite());
             let lost = profile
@@ -1139,7 +1139,7 @@ pub fn mix_function_text(f: MixFunction) -> &'static str {
 pub fn fans_of(config: &Config, profile: &str) -> Vec<String> {
     (0..CHANNEL_COUNT)
         .filter_map(|i| channel_of(config, i))
-        .filter(|c| c.profile.as_deref() == Some(profile))
+        .filter(|c| config.profile_for(c).map(String::as_str) == Some(profile))
         .map(|c| c.name.clone())
         .collect()
 }
@@ -1422,7 +1422,7 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
         let cell = |config: &Config| {
             channel_of(config, index).map_or(
                 (spare_name(index), None, 0, true, false),
-                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach, c.case_fan),
+                |c| (c.name.clone(), config.profile_for(c).cloned(), c.min_duty, c.tach, c.case_fan),
             )
         };
         let (saved_name, saved_profile, saved_min, saved_tach, saved_case) = cell(saved);

@@ -4,7 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Fans → Organize reorders physical headers and links profile selection without combining RPM, minimum duty or start/stop thresholds.
+- Fans → Organize supports drag-and-drop ordering and named groups with a single profile assignment. Each fan keeps its own RPM, minimum duty and start/stop thresholds.
 - Find my fans can mark a dual-purpose fan/pump connector as a case fan. Pump protection stays on by default.
 
 - Add optional IT8689E motherboard temperature inputs T1, T2 and T5 to Sensors, history and curve selection.

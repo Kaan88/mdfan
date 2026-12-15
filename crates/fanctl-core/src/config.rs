@@ -62,6 +62,8 @@ pub struct CustomSensor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SensorKind {
+    /// One-based IT8689E temperature input. Never a fan header index.
+    BoardTemperature { input: u8 },
     TimeAverage {
         source: String,
         time_window_seconds: u16,
@@ -76,10 +78,14 @@ pub enum SensorKind {
     },
 }
 
+/// Inputs in the same order as the three channels in the driver snapshot.
+pub const BOARD_INPUTS: [u8; 3] = [1, 2, 5];
+
 impl SensorKind {
     /// The sources this sensor reads.
     pub fn sources(&self) -> Vec<&str> {
         match self {
+            SensorKind::BoardTemperature { .. } => Vec::new(),
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
                 vec![source.as_str()]
             }
@@ -334,6 +340,11 @@ impl Config {
             }
             if known.contains(sensor.name.as_str()) {
                 errors.push(format!("sensor name \"{}\" is used twice or is a built-in source", sensor.name));
+            }
+            if let SensorKind::BoardTemperature { input } = sensor.kind
+                && (!BOARD_INPUTS.contains(&input) || board.is_some_and(|b| b.chip != "IT8689E"))
+            {
+                errors.push(format!("Unsupported board temperature input T{input}"));
             }
             let sources = sensor.kind.sources();
             if sources.len() > 128 {

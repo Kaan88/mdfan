@@ -77,6 +77,14 @@ impl It8689e<'_> {
     }
 }
 
+// IT87XX.cs Update reads signed bytes starting at 0x29. Reject
+// disconnected, negative, zero and saturated inputs independently of fan reads.
+fn temperatures(mut read: impl FnMut(u8) -> Option<u8>) -> [Option<u8>; 3] {
+    fanctl_core::config::BOARD_INPUTS.map(|input| {
+        read(0x29 + input - 1).filter(|value| (1..=126).contains(value))
+    })
+}
+
 fn sample(
     i: usize,
     mut read: impl FnMut(u8) -> Result<u8, DetectError>,
@@ -147,6 +155,7 @@ impl Chip for It8689e<'_> {
             s.error = Some(e.to_string());
             return s;
         }
+        s.board_temps = temperatures(|reg| self.reg(reg).ok());
         for i in 0..self.channel_count() {
             match sample(i, |r| self.reg(r)) {
                 Ok(c) => s.channels[i] = c,
@@ -193,6 +202,17 @@ impl Chip for It8689e<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motherboard_temperature_registers_are_read_only_and_independent() {
+        assert_eq!(temperatures(|r| match r {
+            0x29 => Some(34), 0x2a => Some(48), 0x2d => Some(43), _ => panic!(),
+        }), [Some(34), Some(48), Some(43)]);
+        for invalid in [None, Some(0), Some(127), Some(128), Some(255)] {
+            assert_eq!(temperatures(|r| if r == 0x2a { invalid } else { Some(40) }),
+                [Some(40), None, Some(40)]);
+        }
+    }
+
     #[test]
     fn rpm_duty_and_mode() {
         let mut r = [0u8; 256];

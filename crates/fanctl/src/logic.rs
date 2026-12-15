@@ -346,6 +346,7 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
     }
     for sensor in &mut config.sensors {
         let sources: &mut [String] = match &mut sensor.kind {
+            SensorKind::BoardTemperature { .. } => continue,
             SensorKind::Mix { sources, .. } => sources,
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => std::slice::from_mut(source),
         };
@@ -1110,6 +1111,7 @@ fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
 /// How a derived sensor's kind is written: "Time average \u{b7} 20 s", "Mix \u{b7} maximum".
 pub fn sensor_kind_text(kind: &SensorKind) -> String {
     match kind {
+        SensorKind::BoardTemperature { input } => format!("IT8689E · T{input}"),
         SensorKind::TimeAverage { time_window_seconds, .. } => {
             format!("Time average \u{b7} {time_window_seconds} s")
         }
@@ -1169,6 +1171,7 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
     }
     text.push(' ');
     text.push_str(match &sensor.kind {
+        SensorKind::BoardTemperature { .. } => "Direct motherboard reading in °C. The input number identifies the chip channel.",
         SensorKind::TimeAverage { .. } => {
             "A time average trails its input, so the fans stay quiet through short spikes."
         }
@@ -1330,6 +1333,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
 fn sensor_changes(a: &CustomSensor, b: &CustomSensor) -> u32 {
     let mut count = u32::from(a.name != b.name);
     count += match (&a.kind, &b.kind) {
+        (SensorKind::BoardTemperature { input: a }, SensorKind::BoardTemperature { input: b }) => u32::from(a != b),
         (
             SensorKind::TimeAverage { source: a_source, time_window_seconds: a_window },
             SensorKind::TimeAverage { source: b_source, time_window_seconds: b_window },

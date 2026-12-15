@@ -336,6 +336,10 @@ impl Engine {
     ///
     /// Returns the reused output: copy what you need before the next tick.
     pub fn tick(&mut self, now_secs: f64, inputs: &Inputs) -> &TickOutput {
+        self.tick_with_board(now_secs, inputs, &[None; 3])
+    }
+
+    pub fn tick_with_board(&mut self, now_secs: f64, inputs: &Inputs, board: &[Option<u8>; 3]) -> &TickOutput {
         debug_assert!(now_secs.is_finite(), "the daemon passes a monotonic clock");
         // A non-finite reading counts as missing, so it fails safe to 100 °C instead of
         // poisoning averages (CoolerControl's `reported_value` does the same for its sensors).
@@ -370,9 +374,13 @@ impl Engine {
                 &mut self.sensors[index],
                 &self.values,
                 &mut self.mix_scratch,
+                board,
             );
             self.values[2 + index] = value.filter(|v| v.is_finite());
-            self.output.sensors[index].1 = Some(self.values[2 + index].unwrap_or(sensors::TEMP_FAILSAFE) as f32);
+            self.output.sensors[index].1 = match self.sensors[index].kind {
+                fanctl_core::config::SensorKind::BoardTemperature { .. } => self.values[2 + index].map(|v| v as f32),
+                _ => Some(self.values[2 + index].unwrap_or(sensors::TEMP_FAILSAFE) as f32),
+            };
             self.output.sensor_valid[index] = self.values[2 + index].is_some();
         }
         for index in 0..CHANNEL_COUNT {

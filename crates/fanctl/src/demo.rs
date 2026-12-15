@@ -81,7 +81,7 @@ impl DemoStatus {
                     samples: VecDeque::with_capacity(usize::from(*time_window_seconds).max(1)),
                     len: usize::from(*time_window_seconds).max(1),
                 },
-                SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
+                SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
             })
             .collect();
         DemoStatus {
@@ -199,6 +199,7 @@ impl DemoStatus {
                     };
                     computed.unwrap_or(FAILSAFE)
                 }
+                SensorKind::BoardTemperature { .. } => f32::NAN,
                 SensorKind::Mix { mix_function, sources } => {
                     scratch.clear();
                     let mut lost = false;

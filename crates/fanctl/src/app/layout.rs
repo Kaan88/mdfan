@@ -555,7 +555,7 @@ impl Layout {
             }
             self.s_add_source = Rect::new(inner.x, y + 24.0, field_x - inner.x - 8.0, DROPDOWN_H);
             y = (row_y + CHIP_H).max(self.s_add_source.bottom()) + 6.0;
-        } else {
+        } else if !app.sensor_is_board() {
             self.s_source = Rect::new(field_x, y, field_w, DROPDOWN_H);
             y += dd_step;
             self.s_window = Rect::new(field_x, y, 104.0, 30.0);

@@ -22,6 +22,8 @@ pub struct Snapshot {
     pub channels: [ChannelReading; CHANNEL_COUNT],
     /// First read error of the batch, if any.
     pub error: Option<String>,
+    /// Optional integer temperatures in °C, ordered by config::BOARD_INPUTS.
+    pub board_temps: [Option<u8>; 3],
 }
 
 /// The driver's saved state for a header. Retain it until restore succeeds.

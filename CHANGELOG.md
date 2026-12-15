@@ -7,6 +7,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Fans → Organize reorders physical headers and links profile selection without combining RPM, minimum duty or start/stop thresholds.
 - Find my fans can mark a dual-purpose fan/pump connector as a case fan. Pump protection stays on by default.
 
+- Add optional IT8689E motherboard temperature inputs T1, T2 and T5 to Sensors, history and curve selection.
 - Add experimental Gigabyte B650 GAMING X AX V2 fan control on IT8689E revision 2 and AMD Raphael Tctl/Tdie readings. Interrupted recovery remains unverified on hardware.
 - Recognize Fan Control AMD Tctl/Tdie and NVAPI device 0 core sensor IDs. Import per-header Start and Stop percentages and apply them with the existing minimum and pump floors.
 

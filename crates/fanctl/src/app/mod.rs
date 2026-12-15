@@ -587,7 +587,11 @@ impl FanApp {
         let mut dds: Vec<Dropdown<usize>> =
             (0..DROPDOWNS.len()).map(|_| Dropdown::new(Vec::<(usize, String)>::new(), 0)).collect();
         dds[1] = Dropdown::new(vec![(0, "Smoothed"), (1, "Direct")], 0);
-        dds[2] = Dropdown::new(vec![(0, "Time average"), (1, "Exponential average"), (2, "Mix of sensors")], 0);
+        let mut kinds = vec![(0, "Time average"), (1, "Exponential average"), (2, "Mix of sensors")];
+        if board.description.is_some_and(|b| b.chip == "IT8689E") {
+            kinds.extend([(3,"Board T1"), (4,"Board T2"), (5,"Board T5")]);
+        }
+        dds[2] = Dropdown::new(kinds, 0);
         dds[4] = Dropdown::new(vec![(0, "Minimum"), (1, "Maximum"), (2, "Delta"), (3, "Average"), (4, "Sum")], 3);
         dds[T::HistoryMetric.dd_slot().unwrap()] = Dropdown::new([(0, "Duty %"), (1, "RPM")], 0);
         dds[T::HistoryRange.dd_slot().unwrap()] = Dropdown::new(history::RANGES, 0);
@@ -844,6 +848,7 @@ impl FanApp {
         let mut mixfn = 3usize;
         let mut source_index: Option<usize> = None;
         let kind = match &sensor.kind {
+            SensorKind::BoardTemperature { input } => 3 + fanctl_core::config::BOARD_INPUTS.iter().position(|i| i == input).unwrap_or(0),
             SensorKind::TimeAverage { source, time_window_seconds } => {
                 window = f64::from(*time_window_seconds);
                 source_index = self.sensor_option_index(source);
@@ -871,7 +876,7 @@ impl FanApp {
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
                 self.missing_source(source)
             }
-            SensorKind::Mix { .. } => None,
+            SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => None,
         };
         let options = self.sensor_options(missing.as_deref());
         let selected = source_index.or(missing.map(|_| options.len() - 1)).unwrap_or(0);
@@ -962,6 +967,11 @@ impl FanApp {
     }
 
     /// Whether the selected sensor is a mix (its editor shows the function and the chips).
+    pub fn sensor_is_board(&self) -> bool {
+        self.cur_sensor.and_then(|i| self.edit.sensors.get(i))
+            .is_some_and(|s| matches!(s.kind, SensorKind::BoardTemperature { .. }))
+    }
+
     pub fn sensor_is_mix(&self) -> bool {
         self.dds[2].selected() == Some(2)
     }
@@ -1129,11 +1139,13 @@ impl FanApp {
                     | SensorKind::ExponentialMovingAvg { source, time_window_seconds } => {
                         (source.clone(), *time_window_seconds)
                     }
+                    SensorKind::BoardTemperature { .. } => (SOURCE_CPU_PACKAGE.to_string(),20),
                     SensorKind::Mix { sources, .. } => {
                         (sources.first().cloned().unwrap_or_else(|| SOURCE_CPU_PACKAGE.to_string()), 20)
                     }
                 };
                 sensor.kind = match choice {
+                    3..=5 => SensorKind::BoardTemperature { input: fanctl_core::config::BOARD_INPUTS[choice-3] },
                     0 => SensorKind::TimeAverage { source, time_window_seconds: window },
                     1 => SensorKind::ExponentialMovingAvg { source, time_window_seconds: window },
                     _ => SensorKind::Mix { mix_function: MixFunction::Avg, sources: vec![source] },
@@ -1157,7 +1169,7 @@ impl FanApp {
                         *source = source_value;
                     }
                 }
-                SensorKind::Mix { .. } => {}
+                SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => {}
             },
             T::AddSource => {
                 if let Some(value) = add_value

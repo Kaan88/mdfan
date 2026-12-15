@@ -80,3 +80,12 @@ Restart the computer to recover a manual channel without a usable record.
   A zero command is not confirmation of zero RPM or a particular electrical mode.
 - Interrupted recovery remains unverified on hardware. See the
   [board port checklist](../ADDING-A-BOARD.md) for the owner verification sequence.
+
+## Optional motherboard temperatures
+
+On Sensors, select Add sensor and choose Board T1, Board T2 or Board T5 under Kind.
+These are one-based IT8689E inputs from registers 29h, 2Ah and 2Dh, read under
+the same ISA lock as the fan snapshot. The driver rejects zero, 127 and negative
+signed-byte readings. Each input can be used independently. Board sensor
+placement has not been confirmed on V2, so these labels identify chip inputs.
+Adding a reading does not assign it to any fan.

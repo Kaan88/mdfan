@@ -620,11 +620,12 @@ impl<B: Board> Daemon<B> {
             (self.log)("controlling");
         }
         let elapsed = now.duration_since(self.started);
-        let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
+        let snapshot = self.board.snapshot();
+        let board_temps = snapshot.as_ref().map_or([None; 3], |s| s.board_temps);
+        let output = self.engine.tick_with_board(elapsed.as_secs_f64(), &inputs, &board_temps);
         fill_status(output, &inputs, &mut self.block);
         self.commands = output.channels;
 
-        let snapshot = self.board.snapshot();
         observe_modes(&mut self.unverified, snapshot.as_ref());
         // Round to the nearest second to absorb ordinary WM_TIMER jitter. Faster polls share
         // a bucket, and slower polls leave gaps. Neither path needs extra hardware reads.
@@ -1143,6 +1144,7 @@ mod tests {
                     pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
                 }),
                 error: None,
+                board_temps: [Some(37), Some(43), Some(39)],
             })
         }
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), WriteFailure> {
@@ -1405,6 +1407,28 @@ mod tests {
         assert_eq!(run.tick().channels[0].stalled, 1);
         run.daemon.request(Request::Pause, run.now());
         assert_eq!(run.tick().channels[0].stalled, 0);
+    }
+
+    #[test]
+    fn motherboard_temperature_inputs_are_independent_of_cpu_and_missing_on_busy_bus() {
+        use fanctl_core::config::{CustomSensor, SensorKind};
+        let board = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(board.description.unwrap());
+        for input in fanctl_core::config::BOARD_INPUTS {
+            cfg.sensors.push(CustomSensor { name: format!("Board T{input}"), kind: SensorKind::BoardTemperature { input } });
+        }
+        cfg.validate_for_board(board.description).unwrap();
+        assert!(cfg.validate_for_board(Some(TEST_BOARD)).is_err());
+        let mut run = Run::with_identity(cfg, warm(), board);
+        let block = run.tick();
+        assert_eq!(block.sensors[0].value, 50.0);
+        assert_eq!(block.sensors[1].value, 37.0);
+        assert_eq!(block.sensors[2].value, 43.0);
+        assert_eq!(block.sensors[3].value, 39.0);
+        run.board().busy = true;
+        let block = run.tick();
+        assert!(block.sensors[2].value.is_nan());
+        assert_eq!(block.sensors[0].value, 50.0);
     }
 
     #[test]

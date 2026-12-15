@@ -501,6 +501,7 @@ pub struct FanApp {
     watch: [Watch; 2],
     hist: Histories,
     history: history::Chart,
+    tray_picker: tray_settings::Picker,
     pub overview: Overview,
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
@@ -615,6 +616,7 @@ impl FanApp {
             watch: [Watch::default(); 2],
             hist: Histories::new(),
             history: history::Chart::default(),
+            tray_picker: Default::default(),
             overview: Overview::default(),
             starting: false,
             start_error: None,
@@ -1262,6 +1264,7 @@ impl FanApp {
         self.dds[T::SetupProfile.dd_slot().unwrap()].close();
         self.page = page;
         if leaving == Page::Sensors {
+            self.tray_picker = Default::default();
             self.history.cancel_press();
             self.source.poll_history(None, &mut self.history.data);
             self.history.invalidate();
@@ -1685,6 +1688,9 @@ impl FanApp {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
         }
+        if self.page == Page::Sensors && self.tray_picker.menu.is_some() {
+            return tray_settings::event(self, cx, layout, e);
+        }
         if self.page == Page::Sensors && self.history.menu.is_some() {
             return history::series_event(self, cx, layout, e);
         }
@@ -1719,6 +1725,9 @@ impl FanApp {
                 }
                 _ => return true,
             }
+        }
+        if self.page == Page::Sensors && tray_settings::event(self, cx, layout, e) {
+            return true;
         }
         if self.page == Page::Sensors && history::series_event(self, cx, layout, e) {
             return true;
@@ -2211,13 +2220,6 @@ impl FanApp {
                 self.select_sensor(i);
                 cx.request_redraw_all();
             }
-            T::TraySettings => {
-                self.let_go();
-                if tray_settings::edit(&mut self.edit) {
-                    self.after_edit();
-                }
-                cx.request_redraw_all();
-            }
             T::AddSensor => {
                 self.add_sensor();
                 cx.request_redraw_all();
@@ -2550,6 +2552,10 @@ impl FanApp {
         }
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
+        }
+        if let Some(menu) = &mut self.tray_picker.menu {
+            menu.set_high_contrast(self.high_contrast);
+            menu.draw_in(p, &self.pal, page);
         }
         if let Some(menu) = &mut self.history.menu {
             menu.set_high_contrast(self.high_contrast);
@@ -2945,7 +2951,7 @@ impl FanApp {
                 self.pointer = Some((x, y));
                 let Some(layout) = layout.as_ref() else { return };
                 if self.page == Page::Sensors {
-                    let hovering = self.history.menu.is_none()
+                    let hovering = self.tray_picker.menu.is_none() && self.history.menu.is_none()
                         && !self.dds.iter().any(Dropdown::is_open)
                         && layout.history_plot.contains(x, y)
                         && !self.history.data.is_empty();

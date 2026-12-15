@@ -63,9 +63,8 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 ### The tray and stopping the engine
 
-Select **Sensors → Tray icons** to pin a temperature. Choose its color in the
-Windows color dialog. To edit a pinned sensor, select its entry and choose
-**Change color** or **Remove from tray**. Click **Apply** to save the current
+Select **Sensors → Tray icons** to pin a temperature. Check a sensor to show it or uncheck it to remove it.
+For a pinned sensor, choose its **Change color** row to open the Windows color picker. Click **Apply** to save the current
 configuration. The [TOML file](CONFIG.md#temperature-tray-icons) accepts exact
 hex colors. Each icon shows rounded degrees Celsius. Hover for the sensor name.
 Windows may initially put new icons in the notification overflow. The engine

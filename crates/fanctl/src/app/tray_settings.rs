@@ -1,38 +1,14 @@
 //! Choose numeric tray icons from the unelevated editor. All changes remain
 //! pending until Apply. The engine only receives validated sources and colors.
+use super::{FanApp, Layout, Message, T};
 use fanctl_core::config::{Config, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE, TraySensor};
-use windows_sys::Win32::Foundation::POINT;
+use mdshared_ui::controls::{button::Kind, menu_button::MenuButton};
+use mdshared_ui::dropdown::InputOutcome;
+use mdshared_ui::host::{Cx, Event};
+use mdshared_ui::menu::{Item, Menu};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_POPUP, MF_STRING,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-};
-
-struct Menu(HMENU);
-impl Menu {
-    fn new() -> Option<Self> {
-        let handle = unsafe { CreatePopupMenu() };
-        (!handle.is_null()).then_some(Self(handle))
-    }
-
-    fn append(&self, flags: u32, id: usize, label: &str) -> bool {
-        let wide: Vec<_> = label.replace('&', "&&").encode_utf16().chain([0]).collect();
-        // SAFETY: the string is terminated; the menu copies it during this call.
-        unsafe { AppendMenuW(self.0, flags, id, wide.as_ptr()) != 0 }
-    }
-}
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        // Attached submenus are owned and destroyed by the root menu.
-        unsafe {
-            DestroyMenu(self.0);
-        }
-    }
-}
-
 fn colorref(value: u32) -> u32 {
     ((value & 255) << 16) | (value & 0xff00) | ((value >> 16) & 255)
 }
@@ -54,69 +30,92 @@ fn set(pins: &mut Vec<TraySensor>, source: &str, rgb: Option<u32>) {
     }
 }
 
-pub(super) fn edit(config: &mut Config) -> bool {
-    let hwnd = super::icon::owner();
-    if hwnd.is_null() {
-        return false;
+#[derive(Clone)]
+pub(super) enum Action {
+    Toggle(String),
+    Color(String),
+}
+
+pub(super) struct Picker {
+    pub menu: Option<Menu<Action>>,
+    button: MenuButton,
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            button: MenuButton::new("Tray icons", Kind::Secondary),
+        }
     }
-    let Some(menu) = Menu::new() else {
-        return false;
-    };
-    let names: Vec<&str> = [SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE]
+}
+
+fn items(config: &Config) -> Vec<Item<Action>> {
+    let mut items = Vec::new();
+    for source in [SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE]
         .into_iter()
         .chain(config.sensors.iter().map(|s| s.name.as_str()))
-        .collect();
-    for (i, &source) in names.iter().enumerate() {
-        let label = match source {
+    {
+        let name = match source {
             SOURCE_CPU_PACKAGE => "CPU package",
             SOURCE_GPU_CORE => "GPU core",
             s => s,
         };
-        let choose = 2 * i + 1;
-        if let Some(pin) = config.tray_sensors.iter().find(|p| p.source == source) {
-            let Some(sub) = Menu::new() else { return false };
-            if !sub.append(MF_STRING, choose, "Change color…")
-                || !sub.append(MF_STRING, choose + 1, "Remove from tray")
-                || !menu.append(
-                    MF_POPUP,
-                    sub.0 as usize,
-                    &format!("{label}   {}", pin.color),
+        let pin = config.tray_sensors.iter().find(|p| p.source == source);
+        items.push(Item::new(Action::Toggle(source.into()), name).checked(pin.is_some()));
+        if let Some(pin) = pin {
+            items.push(
+                Item::new(
+                    Action::Color(source.into()),
+                    format!("Change {name} color…"),
                 )
-            {
-                return false;
-            }
-            std::mem::forget(sub);
-        } else if !menu.append(MF_STRING, choose, &format!("Show {label}…")) {
-            return false;
+                .hint(&pin.color),
+            );
         }
     }
-    let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) } == 0 {
-        return false;
+    items
+}
+
+fn toggle(pins: &mut Vec<TraySensor>, source: &str) {
+    let rgb = (!pins.iter().any(|p| p.source == source)).then_some(0xffffff);
+    set(pins, source, rgb);
+}
+
+pub(super) fn event(app: &mut FanApp, cx: &mut Cx<'_, Message>, l: &Layout, e: &Event) -> bool {
+    let focused = app.focus.is_focused(T::TraySettings);
+    let picker = &mut app.tray_picker;
+    let open = picker.menu.is_some();
+    let result = picker.button.input_event(
+        cx,
+        l.tray_settings,
+        &mut picker.menu,
+        || Menu::new(items(&app.edit), 0.0, 0.0, true).min_width(255.0),
+        focused,
+        e,
+    );
+    if open && picker.menu.is_none() && result.taken() {
+        cx.forget_click();
     }
-    // SAFETY: the owner is the current process window, the root menu stays alive.
-    let choice = unsafe {
-        TrackPopupMenu(
-            menu.0,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            hwnd,
-            std::ptr::null(),
-        )
-    };
-    if choice <= 0 {
-        return false;
+    let taken = result.taken();
+    match result {
+        InputOutcome::Focus => app.set_focus(cx, Some(T::TraySettings)),
+        InputOutcome::Chosen(action) => {
+            match action {
+                Action::Toggle(source) => toggle(&mut app.edit.tray_sensors, &source),
+                Action::Color(source) => {
+                    choose_color(&mut app.edit.tray_sensors, &source);
+                }
+            }
+            app.after_edit();
+            cx.request_redraw_all();
+        }
+        _ => {}
     }
-    let Some(&source) = names.get((choice as usize - 1) / 2) else {
-        return false;
-    };
-    let pins = &mut config.tray_sensors;
-    if choice % 2 == 0 {
-        set(pins, source, None);
-        return true;
-    }
+    taken
+}
+
+fn choose_color(pins: &mut Vec<TraySensor>, source: &str) -> bool {
+    let hwnd = super::icon::owner();
     let current = pins
         .iter()
         .find(|p| p.source == source)
@@ -145,6 +144,19 @@ pub(super) fn edit(config: &mut Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_lists_all_sensors_and_keeps_color_separate_from_toggle() {
+        let mut cfg = Config::example();
+        let count = cfg.sensors.len() + 2;
+        assert_eq!(items(&cfg).len(), count);
+        toggle(&mut cfg.tray_sensors, SOURCE_CPU_PACKAGE);
+        let list = items(&cfg);
+        assert!(list[0].checked);
+        assert!(matches!(list[1].id, Action::Color(_)));
+        toggle(&mut cfg.tray_sensors, SOURCE_CPU_PACKAGE);
+        assert_eq!(items(&cfg).len(), count);
+        assert!(cfg.tray_sensors.is_empty());
+    }
     #[test]
     fn colors_are_independent_and_removal_preserves_other_sources() {
         let mut cfg = Config::example();

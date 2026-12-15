@@ -22,8 +22,9 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     let sub = format!("{count} derived \u{b7} from CPU package and GPU core");
     ui::heading(p, &pal, l.left, l.head.y + 28.0, "Sensors", &sub, l.tray_settings.x - 10.0);
     let label = format!("Tray icons ({})", app.edit.tray_sensors.len());
-    button::draw(p, &pal, l.tray_settings, &label, Kind::Secondary,
-        app.button_look(T::TraySettings, l, window_focused));
+    let mut look = app.button_look(T::TraySettings, l, window_focused);
+    look.open = app.tray_picker.menu.is_some();
+    mdshared_ui::controls::menu_button::draw(p, &pal, l.tray_settings, &label, Kind::Secondary, look);
 
     super::history::draw(app, p, l, window_focused);
     draw_list(app, p, l, window_focused);

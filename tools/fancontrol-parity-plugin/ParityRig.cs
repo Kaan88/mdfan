@@ -29,6 +29,22 @@ public sealed class ParityPlugin : IPlugin2
         ("file", "Parity File sensor"),
         ("timeavg", "Parity TimeAvg sensor"),
         ("mixsensor", "Parity Mix sensor"),
+        ("mixcurve1", "Parity Curve mix 1"),
+        ("mixsensor1", "Parity Sensor mix 1"),
+        ("mixcurve2", "Parity Curve mix 2"),
+        ("mixsensor2", "Parity Sensor mix 2"),
+        ("mixcurve3", "Parity Curve mix 3"),
+        ("mixsensor3", "Parity Sensor mix 3"),
+        ("mixcurve4", "Parity Curve mix 4"),
+        ("mixsensor4", "Parity Sensor mix 4"),
+        ("nested", "Parity Nested maximum"),
+        ("syncminus", "Parity Sync minus 8"),
+        ("syncrel", "Parity Sync plus 20 pct"),
+        ("trigdual", "Parity Trigger 2 up 6 down"),
+        ("floor", "Parity Floor and rates"),
+        ("direct", "Parity Direct graph"),
+        ("offsetrel", "Parity Offset minus 15 pct"),
+        ("nestedavg", "Parity Nested average"),
     ];
 
     readonly IPluginLogger? _logger;

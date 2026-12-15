@@ -16,11 +16,22 @@ concurrency:
 jobs:
   test:
     name: Test and lint (Windows)
-    runs-on: windows-latest
+    runs-on: >-
+      ${{ fromJSON(
+        vars.KWEB_VM_ENABLED == 'true' && github.repository == 'Kaan88/mdfan' &&
+        github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+         github.event_name == 'schedule' ||
+         (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login == 'Kaan88')) &&
+        '["self-hosted","kweb-vm","windows"]' || '["windows-latest"]') }}
     env:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable

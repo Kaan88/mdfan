@@ -351,7 +351,7 @@ impl Config {
                 errors.push(format!("sensor \"{}\": at most 128 inputs are supported", sensor.name));
                 continue;
             }
-            if sources.is_empty() {
+            if sources.is_empty() && !matches!(sensor.kind, SensorKind::BoardTemperature { .. }) {
                 errors.push(format!("sensor \"{}\" has no sources", sensor.name));
             }
             for source in sources {

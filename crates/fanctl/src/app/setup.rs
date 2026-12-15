@@ -20,6 +20,7 @@ pub(super) struct SetupLayout {
     pub name: Rect,
     pub profile: Rect,
     pub tach: Rect,
+    pub case_fan: Rect,
 }
 
 impl SetupLayout {
@@ -46,6 +47,9 @@ impl SetupLayout {
             setup.name = Rect::new(x, y + 128.0, width, 30.0);
             setup.profile = Rect::new(x, y + 193.0, width, 30.0);
             setup.tach = Rect::new(x, y + 265.0, 208.0, 28.0);
+            if wizard.dual_purpose() {
+                setup.case_fan = Rect::new(x + 210.0, y + 265.0, 268.0, 28.0);
+            }
         }
         setup
     }
@@ -90,6 +94,12 @@ impl FanApp {
             }
             T::SetupNo => wizard.no(),
             T::SetupTach => wizard.toggle_tach(),
+            T::SetupCaseFan => {
+                wizard.toggle_case_fan();
+                let (options, _) = wizard.profiles();
+                // A changed device needs an explicit new profile selection.
+                self.dds[profile_slot] = Dropdown::new(options, 0);
+            }
             T::SetupPrimary => match wizard.step {
                 Step::Ready => {
                     let index = wizard.index as u8;
@@ -191,6 +201,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
                 "Watch or listen for the fan connected to this header.",
             ),
             Step::Answer { .. } => ("Can you identify the connected fan?".into(), "A fan already at full speed can stay steady. Choose No to leave this header on BIOS control."),
+            Step::Assign { .. } if wizard.dual_purpose() => (
+                "Pump protection defaults to a 50% minimum".into(),
+                "",
+            ),
             Step::Assign { .. } => ("Set up the fan".into(), ""),
             Step::Summary => unreachable!(),
         };
@@ -209,6 +223,11 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             }
             checkbox::draw(p, &pal, s.tach, "Reports speed", if tach { State::Checked } else { State::Unchecked },
                 app.checkbox_look(T::SetupTach, l, focused));
+            if wizard.dual_purpose() {
+                let fan = crate::logic::channel_of(&wizard.draft, wizard.index).is_some_and(|c| c.case_fan);
+                checkbox::draw(p, &pal, s.case_fan, "Case fan only (allows fan stop)",
+                    if fan { State::Checked } else { State::Unchecked }, app.checkbox_look(T::SetupCaseFan, l, focused));
+            }
         }
         if let Some(error) = &wizard.error {
             p.paragraph(Face::Ui, 12.0, x, s.cancel.y - 38.0, width, error, pal.danger);

@@ -76,6 +76,7 @@ pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Impor
     let config = Config {
         poll_interval_ms: 1000,
         sensors,
+        fan_layout: Vec::new(),
         profiles,
         channels,
     };
@@ -128,6 +129,11 @@ impl Sources {
 
 fn builtin_source(id: &str, label: &str) -> Option<&'static str> {
     match id {
+        // Amd17Cpu's combined Tctl/Tdie (not a CCD) and NVAPI's first GPU core.
+        "/amdcpu/0/temperature/2" => Some(SOURCE_CPU_PACKAGE),
+        _ if id.strip_prefix("NVApiWrapper/0-")
+            .and_then(|s| s.strip_suffix("/sensor/0"))
+            .is_some_and(|gpu| !gpu.is_empty() && !gpu.contains('/')) => Some(SOURCE_GPU_CORE),
         "/intelcpu/0/temperature/22" => Some(SOURCE_CPU_PACKAGE),
         "/gpu-nvidia/0/temperature/0" => Some(SOURCE_GPU_CORE),
         _ if id.starts_with("/intelcpu/0/temperature/") && label.eq_ignore_ascii_case("CPU Package") => {
@@ -351,10 +357,17 @@ fn import_controls(
             name: header_name.into(),
             min_duty: minimum_percent(control.minimum_percent.unwrap_or(0.0)).unwrap_or(0),
             profile: None,
+            start_duty: 0,
+            stop_duty: 0, case_fan: false,
             tach: true,
         };
         let assignment = (|| {
             let (curve, leader, follows, inherited) = resolve_curve(control, curves, &curve_ids, follow_target)?;
+            let threshold = |value: Option<f64>| {
+                minimum_percent(value.unwrap_or_default()).ok_or("Start or Stop is outside 0-100%.")
+            };
+            channel.start_duty = threshold(control.selected_start)?;
+            channel.stop_duty = threshold(control.selected_stop)?;
             let minimum = control_minimum(control, header)?.max(inherited);
             let rates = rates(leader, notes)?;
             let profile = profiles.assign(curve, rates, curves, notes)?;
@@ -388,6 +401,9 @@ fn import_controls(
                     name,
                     format!("{header_name} uses ‘{profile}’ with a {minimum}% minimum."),
                 );
+                if channel.start_duty != 0 || channel.stop_duty != 0 {
+                    notes.carried(name, format!("Start {}%, Stop {}%.", channel.start_duty, channel.stop_duty));
+                }
                 channel.profile = Some(profile);
                 channel.min_duty = minimum;
             }
@@ -414,14 +430,8 @@ fn import_controls(
 
 fn report_control_settings(control: &Control, notes: &mut Notes) {
     let name = control.name();
-    for (field, value) in [
-        ("Start", control.selected_start),
-        ("Stop", control.selected_stop),
-        ("Offset", control.selected_offset),
-    ] {
-        if let Some(value) = value.filter(|&value| value != 0.0) {
-            notes.omitted(name, format!("{field} {value}% has no mdfan equivalent."));
-        }
+    if let Some(value) = control.selected_offset.filter(|&value| value != 0.0) {
+        notes.omitted(name, format!("Offset {value}% has no mdfan equivalent."));
     }
     if let Some(maximum) = control.maximum_percent.filter(|&value| value != 100.0) {
         notes.omitted(name, format!("Maximum {maximum}% has no per-channel equivalent."));

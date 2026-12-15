@@ -1,5 +1,6 @@
 //! CPU package temperature sources, selected by CPUID vendor.
 
+mod amd;
 mod intel;
 #[cfg(feature = "perf-fixture")]
 pub use intel::package_temperature_executor_calls;
@@ -13,6 +14,7 @@ pub trait CpuTemperature {
 pub fn detect(dll: &PawnDll) -> Result<Box<dyn CpuTemperature + '_>, String> {
     let vendor = vendor();
     match vendor.as_str() {
+        "AuthenticAMD" => Ok(Box::new(amd::Raphael::open(dll)?)),
         "GenuineIntel" => Ok(Box::new(intel::IntelMsr::open(dll)?)),
         _ => Err(format!(
             "unsupported CPU: {vendor} (CPU package temperature unavailable)"
@@ -23,7 +25,7 @@ pub fn detect(dll: &PawnDll) -> Result<Box<dyn CpuTemperature + '_>, String> {
 /// Whether this CPU's vendor has a temperature source at all. When it does not, [`detect`] can
 /// never succeed and is not worth retrying.
 pub fn vendor_supported() -> bool {
-    vendor() == "GenuineIntel"
+    matches!(vendor().as_str(), "GenuineIntel" | "AuthenticAMD")
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

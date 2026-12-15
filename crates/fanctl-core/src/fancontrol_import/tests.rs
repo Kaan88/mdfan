@@ -90,6 +90,7 @@ fn imports_curves_channels_and_shared_followers() {
     );
     assert_eq!(channels[0].name, TEST_BOARD.headers[0].name);
     assert_eq!(channels[0].min_duty, 28);
+    assert_eq!((channels[0].start_duty, channels[0].stop_duty), (43, 16));
     assert!(channels[1].profile.is_none());
     assert!(channels.iter().all(|channel| channel.tach));
     assert_eq!(channels[2].profile.as_deref(), Some("Slope"));
@@ -130,8 +131,6 @@ fn imports_curves_channels_and_shared_followers() {
     assert!(!noted(&notes.not_carried, "CPU Duty", "Ignore hysteresis at limits"));
     for (name, detail) in [
         ("Front", "Different step limits"),
-        ("CPU fan", "Start"),
-        ("CPU fan", "Stop"),
         ("Pump", "pump floor"),
         ("Spare", "disabled"),
         ("Bottom", "disabled"),
@@ -350,4 +349,28 @@ fn reports_each_control_when_the_export_and_board_chips_do_not_match() {
     assert!(config.channels.is_empty());
     assert!(noted(&notes.not_carried, "CPU", "No supported board description"));
     assert!(noted(&notes.not_carried, "Rear", "No supported board description"));
+}
+
+#[test]
+fn gigabyte_amd_and_nvapi_mix_with_unwired_header() {
+    let board = crate::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+    let json = br#"{"FanControl":{
+        "CustomSensors":[{"Identifier":"Mix/Test","NickName":"Test","SelectedMixFunction":1,
+          "SelectedSensors":[{"Identifier":"/amdcpu/0/temperature/2"},{"Identifier":"NVApiWrapper/0-Test/sensor/0"}]}],
+        "FanCurves":[{"Name":"Slope","MinimumTemperature":35,"MaximumTemperature":75,
+          "MinimumFanSpeed":0,"MaximumFanSpeed":95,"SelectedTempSource":{"Identifier":"Mix/Test"}}],
+        "Controls":[{"Identifier":"/lpc/it8689e/control/2","Enable":true,"SelectedStart":36,"SelectedStop":18,
+                     "SelectedFanCurve":{"Name":"Slope"}},
+                    {"Identifier":"/lpc/it8689e/control/3","Enable":true,"MinimumPercent":49,"SelectedFanCurve":{"Name":"Slope"}},
+                    {"Identifier":"/lpc/it8689e/control/5","Enable":true,"SelectedFanCurve":{"Name":"Slope"}}]}}"#;
+    let Import { config, .. } = from_json(json, Some(board)).unwrap();
+    assert_eq!(config.channels.len(), 2);
+    assert_eq!(config.channels[0].profile.as_deref(), Some("Slope"));
+    assert_eq!(config.channels[0].start_duty, 36);
+    assert_eq!(config.channels[0].stop_duty, 18);
+    assert!(config.channels[1].profile.is_none());
+    assert_eq!(config.sensors[0].kind.sources(), [SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE]);
+    assert!(builtin_source("NVApiWrapper/1-Test/sensor/0", "").is_none());
+    assert!(builtin_source("NVApiWrapper/0-Test/sensor/1", "").is_none());
+    assert!(builtin_source("/amdcpu/0/temperature/3", "").is_none());
 }

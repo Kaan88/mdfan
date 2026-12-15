@@ -71,6 +71,35 @@ ignore_hysteresis_at_limits = true
 
 **Supply all three of `deviance`, `response_delay` and `only_downward` for Standard.** Validation names the profile and each missing setting. A rejected reload preserves the running configuration. With Identity, omit the Standard fields. Top-level, profile, function and channel tables reject unknown keys. The sensor and function-kind variant fields lack that strict unknown-key check.
 
+## Fan order and group profiles
+
+**Fans → Organize** saves the order in `fan_layout`. Each named group owns
+one profile assignment. Omit the group profile for BIOS control. Members
+omit their individual `profile` and retain their own tachometer, minimum
+duty and start/stop settings. Removing a member copies the current group
+assignment to it. Pump headers stay independent.
+
+Group names must be unique ignoring case and surrounding spaces, with
+1–31 bytes of text. The menu reserves `Independent` and `New group`.
+Each group gets an unused palette color on creation or when loading an
+older layout. The optional `color` uses `#RRGGBB` and stays with the group
+when it moves.
+
+```toml
+[[fan_layout]]
+name = "Case fans"
+color = "#22B8B0"
+members = [2, 3, 4]
+profile = "Case"
+
+[[fan_layout]]
+members = [0]
+```
+
+An unnamed row orders one independent fan. Each physical index may occur
+once. Omitted channels follow in hardware order. Older arrays such as
+`fan_layout = [[2, 3, 4], [0]]` load with the members' common assignment.
+
 ## Channels
 
 | Key in `[[channel]]` | Default or requirement | Meaning |
@@ -78,6 +107,9 @@ ignore_hysteresis_at_limits = true
 | `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). Board-aware validation rejects indices beyond the physical headers |
 | `name` | Required | Display name |
 | `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
+| `case_fan` | false | Only for dual-purpose fan/pump headers. Set true only after verifying a case fan is connected. This permits duty below 50% including stop. Dedicated pump headers reject this setting |
+| `start_duty` | 0 | Minimum duty for the first poll when starting from zero, integer 0–100. Returns to the curve on the next poll |
+| `stop_duty` | 0 | Commands below this percentage request zero before enforcing minimum and pump floors, integer 0–100 |
 | `min_duty` | 0 | Minimum commanded duty in percent, integer 0–100. A pump with an assigned profile requires at least 50 |
 | `tach` | true | The connected fan supplies a speed signal. Use false for **No tach**. Speed display and stall monitoring also depend on the physical header’s tach capability |
 

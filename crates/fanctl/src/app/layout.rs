@@ -61,6 +61,11 @@ pub struct Layout {
     pub banner_action: Option<Rect>,
     pub setup_banner: Rect,
     pub find_fans: Rect,
+    pub organize: Rect,
+    pub order: [usize; CHANNEL_COUNT],
+    pub handle: [Rect; CHANNEL_COUNT],
+    pub swatch: [Rect; CHANNEL_COUNT],
+    pub c_group: [Rect; CHANNEL_COUNT],
     pub(super) setup: super::setup::SetupLayout,
     pub(super) configurations: super::configurations::ConfigLayout,
     pub plan: logic::TilePlan,
@@ -197,6 +202,11 @@ impl Layout {
             banner_action: None,
             setup_banner: Rect::default(),
             find_fans: Rect::default(),
+            organize: Rect::default(),
+            order: std::array::from_fn(|i|i),
+            handle: [Rect::default();CHANNEL_COUNT],
+            swatch: [Rect::default(); CHANNEL_COUNT],
+            c_group: [Rect::default();CHANNEL_COUNT],
             setup: super::setup::SetupLayout::default(),
             configurations: super::configurations::ConfigLayout::default(),
             plan: logic::tile_plan(0.0, 0.0, 0, 0),
@@ -351,7 +361,9 @@ impl Layout {
         let first = app.overview_scroll.min(ov.rows.len() - visible);
         self.overview_visible = first..first + visible;
         self.fan_rows.resize(ov.rows.len(), Rect::default());
-        for (row, i) in self.overview_visible.clone().enumerate() {
+        self.order = super::fan_order::order(&app.edit,ov.rows.len());
+        for (row, pos) in self.overview_visible.clone().enumerate() {
+            let i = self.order[pos];
             self.fan_rows[i] = Rect::new(left + 16.0, grid.rows_y + grid.row_h * row as f32, width - 32.0, grid.row_h);
         }
     }
@@ -545,7 +557,7 @@ impl Layout {
             }
             self.s_add_source = Rect::new(inner.x, y + 24.0, field_x - inner.x - 8.0, DROPDOWN_H);
             y = (row_y + CHIP_H).max(self.s_add_source.bottom()) + 6.0;
-        } else {
+        } else if !app.sensor_is_board() {
             self.s_source = Rect::new(field_x, y, field_w, DROPDOWN_H);
             y += dd_step;
             self.s_window = Rect::new(field_x, y, 104.0, 30.0);
@@ -597,7 +609,10 @@ impl Layout {
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
         let headers = app.headers();
         if !headers.is_empty() {
-            self.find_fans = Rect::new(self.right - 122.0, self.head.y + 14.0, 122.0, 28.0);
+            if !app.organizing {
+                self.find_fans = Rect::new(self.right - 122.0, self.head.y + 14.0, 122.0, 28.0);
+            }
+            self.organize = Rect::new(self.right - if app.organizing {104.0} else {234.0}, self.head.y + 14.0, 104.0, 28.0);
         }
         let row_space = (max_h - 52.0 - note_h).max(0.0);
         let row_h = (row_space / headers.len().max(1) as f32).floor().clamp(34.0, 52.0);
@@ -612,17 +627,47 @@ impl Layout {
         let check_w = mdshared_ui::controls::checkbox::width(p, "");
         let note_x = cols.min_x + cols.min_w + 34.0;
         let note_w = super::ui::chip_w(p, &logic::pump_note());
-        for (row, i) in self.f_visible.clone().enumerate() {
+        self.order = super::fan_order::order(&app.edit,headers.len());
+        for (row, pos) in self.f_visible.clone().enumerate() {
+            let i = self.order[pos];
             let row_top = rows_y + row_h * row as f32;
             let row_cy = row_top + row_h / 2.0;
+            let first = pos == self.f_visible.start || app.edit.fan_group(i as u8)
+                .is_none_or(|g| g.members.first() == Some(&(i as u8)));
+            if app.organizing {
+                let x = left + width * 0.29;
+                let group_x = left + width * 0.51;
+                let profile = left + width * 0.78;
+                self.handle[i] = Rect::new(left + 12.0,row_top,x - left - 20.0,row_h);
+                if app.may_group(i) {
+                    self.c_group[i] = Rect::new(x,row_cy-DROPDOWN_H/2.0,group_x-x-10.0,DROPDOWN_H);
+                }
+                if first {
+                    let mut cy = row_cy;
+                    if let Some(g) = app.edit.fan_group(i as u8) {
+                        let n = self.f_visible.clone().filter(|&j| g.members.contains(&(self.order[j] as u8))).count();
+                        cy += row_h * (n-1) as f32 * 0.5;
+                        self.swatch[i] = Rect::new(group_x,cy-14.0,26.0,28.0);
+                        self.c_name[i] = Rect::new(group_x+30.0,cy-14.0,profile-group_x-40.0,28.0);
+                    }
+                    self.c_profile[i] = Rect::new(profile,cy-DROPDOWN_H/2.0,self.right-profile-16.0,DROPDOWN_H);
+                }
+                self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
+                continue;
+            }
             self.c_name[i] = Rect::new(cols.name_x, row_cy - 15.0, cols.name_w, 30.0);
-            self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
+            if first {
+                let n = app.edit.fan_group(i as u8).map_or(1, |g|
+                    self.f_visible.clone().filter(|&j| g.members.contains(&(self.order[j] as u8))).count());
+                let cy = row_cy + (n-1) as f32 * row_h * 0.5 + if n > 1 { 9.0 } else { 0.0 };
+                self.c_profile[i] = Rect::new(cols.prof_x, cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
+            }
             self.c_min[i] = Rect::new(cols.min_x, row_cy - 15.0, cols.min_w, 30.0);
             self.c_tach[i] = Rect::new(cols.tach_x + (cols.tach_w - check_w) / 2.0, row_cy - 14.0, check_w, 28.0);
             self.c_reading[i] = logic::reading_rect(&cols, Rect::new(left, row_top, width, row_h));
             self.c_identify[i] =
                 driven[i].then(|| logic::identify_rect(&cols, row_cy, button_w)).flatten();
-            if headers[i].min_duty() > 0 {
+            if headers[i].configured(logic::channel_of(&app.edit, i)).min_duty() > 0 {
                 let free = self.c_identify[i].map_or(cols.tach_x, |r| r.x);
                 if note_x + note_w < free - 8.0 {
                     self.c_pump_chip[i] = Some(Rect::new(note_x, row_cy - 10.0, note_w, 20.0));
@@ -660,12 +705,17 @@ impl Layout {
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),
             T::FindFans => self.find_fans,
+            T::OrganizeFans => self.organize,
+            T::MoveFan(i) => self.handle[i as usize],
+            T::GroupColor(i) => self.swatch[i as usize],
+            T::FanGroup(i) => self.c_group[i as usize],
             T::SetupPrimary => self.setup.primary,
             T::SetupNo => self.setup.no,
             T::SetupCancel => self.setup.cancel,
             T::SetupName => self.setup.name,
             T::SetupProfile => self.setup.profile,
             T::SetupTach => self.setup.tach,
+            T::SetupCaseFan => self.setup.case_fan,
             T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),

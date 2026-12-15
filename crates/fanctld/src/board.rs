@@ -57,7 +57,7 @@ pub fn detect_retryable(error: &DetectError) -> bool {
     match error {
         DetectError::Io(error) => pawn_retryable(error),
         DetectError::NoChip | DetectError::AddressVerification { .. } | DetectError::InvalidBase { .. } => true,
-        DetectError::UnknownChips(_) | DetectError::MultipleChips(_) => false,
+        DetectError::InvalidMonitor(_) | DetectError::UnknownChips(_) | DetectError::MultipleChips(_) => false,
     }
 }
 
@@ -82,7 +82,7 @@ impl RealBoard {
         let isa = IsaBusMutex::open().map_err(|error| OpenError::retry(format!("the ISA bus mutex could not be opened: {error}")))?;
         let chip = {
             let _guard = isa.lock(DETECT_MUTEX_MS).map_err(|error| OpenError::retry(format!("the ISA bus is busy: {error}")))?;
-            let chip = chip::detect(dll).map_err(|error| if detect_retryable(&error) {
+            let chip = chip::probe_for_board(dll, description).map_err(|error| if detect_retryable(&error) {
                 OpenError::retry(error.to_string())
             } else {
                 OpenError::permanent(description.unsupported(&error.to_string()))
@@ -116,12 +116,14 @@ impl Board for RealBoard {
 
     fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        if saved.is_none() || resave {
+        if saved.is_none() || resave || self.chip.name() == "IT8689E" {
             // Fan Control may have started while this waited for the bus.
             let running = self.processes.is_running(FAN_CONTROL_EXE);
             if running != Some(false) {
                 return Err(WriteFailure::FanControl(running));
             }
+        }
+        if saved.is_none() || resave {
             let original = self.chip.save(channel)?;
             fanctl_core::ownership::mark_header(channel, true).map_err(|e| format!("arming recovery: {e}"))?;
             *saved = Some(original);

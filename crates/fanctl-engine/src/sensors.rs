@@ -161,6 +161,7 @@ pub(crate) fn resolve_sensor_slot(name: &str, sensors: &[SensorState]) -> Option
 }
 
 enum SensorExec {
+    Board(Option<usize>),
     Windowed {
         source_slot: Option<usize>,
         sample_count: usize,
@@ -191,6 +192,9 @@ impl SensorState {
         earlier: &[SensorState],
     ) -> Self {
         let exec = match &kind {
+            SensorKind::BoardTemperature { input } => SensorExec::Board(
+                fanctl_core::config::BOARD_INPUTS.iter().position(|v| v == input)
+            ),
             SensorKind::TimeAverage {
                 source,
                 time_window_seconds,
@@ -234,8 +238,9 @@ impl SensorState {
 
     /// Preserve missing inputs through the graph. Only the display layer substitutes 100 °C.
     /// Each mix reuses the same scratch buffer.
-    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>) -> Option<f64> {
+    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>, board: &[Option<u8>; 3]) -> Option<f64> {
         match &mut self.exec {
+            SensorExec::Board(slot) => slot.and_then(|i| board[i]).map(f64::from),
             SensorExec::Windowed {
                 source_slot,
                 sample_count: _,

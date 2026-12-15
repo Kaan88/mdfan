@@ -620,11 +620,12 @@ impl<B: Board> Daemon<B> {
             (self.log)("controlling");
         }
         let elapsed = now.duration_since(self.started);
-        let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
+        let snapshot = self.board.snapshot();
+        let board_temps = snapshot.as_ref().map_or([None; 3], |s| s.board_temps);
+        let output = self.engine.tick_with_board(elapsed.as_secs_f64(), &inputs, &board_temps);
         fill_status(output, &inputs, &mut self.block);
         self.commands = output.channels;
 
-        let snapshot = self.board.snapshot();
         observe_modes(&mut self.unverified, snapshot.as_ref());
         // Round to the nearest second to absorb ordinary WM_TIMER jitter. Faster polls share
         // a bucket, and slower polls leave gaps. Neither path needs extra hardware reads.
@@ -676,7 +677,8 @@ impl<B: Board> Daemon<B> {
             }
             let duty = if identifying { Some(100) } else { command.applied_duty };
             let Some(duty) = duty else { continue };
-            let raw = duty_to_raw(header, duty);
+            let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
+            let raw = duty_to_raw(header.configured(configured), duty);
             let manual = snapshot.and_then(|s| s.channels[channel].manual);
             let taken = self.is_taken(channel);
             if !taken || manual == Some(false) {
@@ -733,7 +735,7 @@ impl<B: Board> Daemon<B> {
             watch.taken_at.get_or_insert(now);
             if watch.observe(now, rpm, duty, identifying == Some(channel)) {
                 let alert = StallAlert {
-                    pump: header.role == HeaderRole::Pump,
+                    pump: header.configured(configured).role == HeaderRole::Pump,
                     fan: configured.unwrap().name.clone(),
                 };
                 (self.log)(&format!("{}: {} ({})", alert.title(), alert.fan, header.name));
@@ -803,7 +805,7 @@ impl<B: Board> Daemon<B> {
         let headers = self.description.map_or(&[][..], |board| board.headers);
         let mut order: Vec<usize> = (0..CHANNEL_COUNT).collect();
         order.sort_by_key(|&channel| match headers.get(channel).map(|header| header.role) {
-            Some(HeaderRole::Cpu | HeaderRole::Pump) => 0,
+            Some(HeaderRole::Cpu | HeaderRole::Pump | HeaderRole::FanOrPump) => 0,
             _ => 1,
         });
         loop {
@@ -1142,6 +1144,7 @@ mod tests {
                     pwm_out: Some(80), manual: Some((self.manual >> index) & 1 != 0),
                 }),
                 error: None,
+                board_temps: [Some(37), Some(43), Some(39)],
             })
         }
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), WriteFailure> {
@@ -1407,6 +1410,28 @@ mod tests {
     }
 
     #[test]
+    fn motherboard_temperature_inputs_are_independent_of_cpu_and_missing_on_busy_bus() {
+        use fanctl_core::config::{CustomSensor, SensorKind};
+        let board = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(board.description.unwrap());
+        for input in fanctl_core::config::BOARD_INPUTS {
+            cfg.sensors.push(CustomSensor { name: format!("Board T{input}"), kind: SensorKind::BoardTemperature { input } });
+        }
+        cfg.validate_for_board(board.description).unwrap();
+        assert!(cfg.validate_for_board(Some(TEST_BOARD)).is_err());
+        let mut run = Run::with_identity(cfg, warm(), board);
+        let block = run.tick();
+        assert_eq!(block.sensors[0].value, 50.0);
+        assert_eq!(block.sensors[1].value, 37.0);
+        assert_eq!(block.sensors[2].value, 43.0);
+        assert_eq!(block.sensors[3].value, 39.0);
+        run.board().busy = true;
+        let block = run.tick();
+        assert!(block.sensors[2].value.is_nan());
+        assert_eq!(block.sensors[0].value, 50.0);
+    }
+
+    #[test]
     fn history_uses_all_engine_sensors_and_fresh_fake_board_readings() {
         let mut run = Run::new(warm());
         let mut config = Config::example();
@@ -1509,6 +1534,43 @@ mod tests {
     }
 
     #[test]
+    fn gigabyte_v2_only_takes_the_requested_pump_and_restores_it() {
+        let id = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(id.description.unwrap());
+        cfg.channels.retain(|ch| ch.index == 3);
+        cfg.channels[0].profile = Some("CPU".into());
+        cfg.channels[0].min_duty = 0;
+        cfg.channels[0].stop_duty = 60;
+        let now = Instant::now();
+        let mut daemon = Daemon::new(warm(), &id, cfg, 0, None, now, quiet);
+        let status = daemon.tick(now, 0, None);
+        assert_eq!(status.channel_count(), 5);
+        assert_eq!(status.channels[3].applied_duty, 50.0);
+        assert_eq!(daemon.board.ops, [Op::Take(3), Op::Write(3, 128)]);
+        daemon.shutdown("test exit");
+        assert!(matches!(daemon.board.ops.last(), Some(Op::Restore(3, _))));
+    }
+
+    #[test]
+    fn confirmed_case_fan_on_a_dual_header_can_stop() {
+        let id = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(id.description.unwrap());
+        cfg.channels.retain(|ch| ch.index == 3);
+        cfg.channels[0].case_fan = true;
+        cfg.channels[0].profile = Some("Case".into());
+        cfg.channels[0].min_duty = 0;
+        cfg.channels[0].stop_duty = 60;
+        cfg.validate_for_board(id.description).unwrap();
+        let now = Instant::now();
+        let mut daemon = Daemon::new(warm(), &id, cfg, 0, None, now, quiet);
+        let status = daemon.tick(now, 0, None);
+        assert_eq!(status.channels[3].applied_duty, 0.0);
+        assert_eq!(daemon.board.ops, [Op::Take(3), Op::Write(3, 0)]);
+        daemon.shutdown("test exit");
+        assert!(matches!(daemon.board.ops.last(), Some(Op::Restore(3, _))));
+    }
+
+    #[test]
     fn the_last_channel_can_be_a_pump() {
         use fanctl_core::board::HeaderRole;
         use fanctl_core::config::Channel;
@@ -1526,7 +1588,7 @@ mod tests {
         let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
         let mut config = Config::example();
         config.channels = vec![Channel {
-            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, tach: true,
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true,
         }];
         let now = Instant::now();
         let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);

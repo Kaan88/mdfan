@@ -1,6 +1,6 @@
 # Gigabyte B650 GAMING X AX V2
 
-Experimental. Only reads have been exercised on hardware. Manual control
+Experimental. Normal operation and installer hand-back have been exercised on hardware. Manual control
 requires IT8689E revision 2 and a header initially in BIOS automatic mode.
 
 | Item | Expected value |
@@ -72,5 +72,11 @@ Restart the computer to recover a manual channel without a usable record.
   all five channels returned data. All five reported manual mode. A separate
   Fan Control IPC reading confirmed the five active indices, CPU Tctl/Tdie
   and GPU sources. Simultaneous comparison and physical header tracing are pending.
-- Manual control and recovery are built and unit-tested, not run on hardware. See the
+- A combined Windows build reported manual control on all five wired indices.
+  During an installer update the previous engine logged automatic readback
+  for all five. The restarted engine resumed control. This does not exercise
+  interrupted recovery, suspend or an abrupt process exit.
+- A zero command and zero register readback did not stop every attached fan.
+  A zero command is not confirmation of zero RPM or a particular electrical mode.
+- Interrupted recovery remains unverified on hardware. See the
   [board port checklist](../ADDING-A-BOARD.md) for the owner verification sequence.

@@ -25,9 +25,9 @@ The engine checks the motherboard's firmware identity and the detected chip befo
 ### Experimental Gigabyte support
 
 [Gigabyte B650 GAMING X AX V2](docs/boards/gigabyte-b650-gaming-x-ax-v2.md)
-supports IT8689E revision 2 and AMD Raphael Tctl/Tdie. Only a read-only snapshot
-has been checked on hardware. Manual writes and BIOS hand-back still need owner
-verification. Read the [verification steps](docs/ADDING-A-BOARD.md) before using control.
+supports IT8689E revision 2 and AMD Raphael Tctl/Tdie. The combined Windows build has
+reported manual control and confirmed automatic hand-back during an update.
+Interrupted recovery and sleep transitions still need verification. Read the [verification steps](docs/ADDING-A-BOARD.md) before using control.
 
 ## Requirements
 

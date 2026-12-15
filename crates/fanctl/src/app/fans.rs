@@ -50,9 +50,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         } else {
             CheckState::Checked
         };
-        let rpm = app.status.as_ref().filter(|_| controlling)
-            .map(|block| &block.channels[i]).filter(|status| status.controlled == 1)
-            .map(|status| status.rpm);
+        let live = app.status.as_ref().filter(|_| app.view.reading())
+            .filter(|block| i < block.channel_count()).map(|block| &block.channels[i]);
+        let rpm = live.filter(|status| status.rpm_valid == 1).map(|status| status.rpm);
+        let drive = logic::drive_text(&app.edit, headers[i].name, live.map_or(0, |s| s.drive_mode));
         let speed = logic::fan_speed(&headers[i], channel, rpm);
         let row_cy = l.c_name[i].cy();
         if i > l.f_visible.start {
@@ -107,7 +108,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             logic::Speed::NoTach => ("no tach".into(), pal.faint),
             logic::Speed::None => ("—".into(), pal.faint),
         };
-        p.text_right(Face::Ui, 12.5, cols.rpm_r, row_cy, &text, ink);
+        p.text_right(Face::Ui, 12.5, cols.rpm_r, row_cy - 7.0, &text, ink);
+        p.text_right(Face::Ui, 11.0, cols.rpm_r, row_cy + 7.0, drive, pal.muted);
     }
 
     // The notes the page needs, under the card.

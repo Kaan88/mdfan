@@ -85,6 +85,20 @@ Include at least one `[[channel]]` table or specify `channel = []` at the top le
 
 The supported board’s generated Default lists every header. CPU headers start on CPU with a 30% floor, pump headers on Pump with a 60% floor and system headers on BIOS with a zero floor. CPU, Pump and Case all use the 20-second CPU average, asymmetric Smoothed settings shown above, and 4-point rises / 2-point falls per tick with a one-point minimum in both directions.
 
+## Optional electrical drive labels
+
+Use the exact physical header name and either `pwm` or `dc`. Add this table
+at the end of the configuration. For example, after checking the BIOS settings,
+
+```toml
+[drive_labels]
+CPU_FAN = "pwm"
+SYS_FAN1 = "dc"
+```
+
+These are display notes only. An asterisk marks a saved label. A live reading
+takes precedence. Update the note if you change the wiring or BIOS.
+
 ## Saving and migration
 
 Window and tray writers lock `configurations.lock` during store operations. Saved TOML and the selector use a newly created temporary file, sync and rename. If replacing a configuration that the window initially failed to load, Apply also attempts a sibling backup named `<name>.toml.bad-<pid>-<id>`. Hand edits to an active file should be saved as a complete replacement. For initialization, rejected reloads and file naming see [Using mdfan](USING-MDFAN.md).

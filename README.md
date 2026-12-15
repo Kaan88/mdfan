@@ -22,6 +22,12 @@ mdfan sets motherboard fan speeds from temperature curves. A small elevated engi
 
 The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any other board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
 
+### Fan drive readings
+
+The Fans page distinguishes drive type from control ownership. Unknown drive
+types stay unknown. [Optional labels](docs/CONFIG.md#optional-electrical-drive-labels)
+can record firmware settings. Update both binaries together for status v4.
+
 ## Requirements
 
 - **Windows 10 or 11, x64.** mdfan is developed and tested on Windows 11. On Windows 10 (and Windows 11 before 22H2) the window has no Mica/Acrylic backdrop and draws its chrome in a flat colour instead; Windows 10 itself has not been tested.

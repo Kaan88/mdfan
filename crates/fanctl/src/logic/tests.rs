@@ -22,7 +22,7 @@ const NO_WATCH: [Watch; 2] = [Watch { last: None }, Watch { last: None }];
 fn chan(rpm: u16, pwm: u8, manual: u8, controlled: u8, target: f32, applied: f32) -> ChannelStatus {
     ChannelStatus {
         rpm,
-        pwm_raw: pwm,
+        pwm_raw: pwm, drive_mode: 0, duty_valid: 1, reserved: [0; 2],
         manual,
         controlled,
         identify: 0,
@@ -127,6 +127,24 @@ fn standard(deviance_down: Option<f32>, delay_down: Option<u8>) -> Function {
 }
 
 // ---- text -------------------------------------------------------------------------------------
+
+#[test]
+fn electrical_drive_is_independent_of_duty_and_control_ownership() {
+    use fanctl_core::config::DriveMode;
+    let mut config = Config::generic();
+    let mut block = example_block(200);
+    block.channels[5].pwm_raw = 240;
+    block.channels[5].duty_valid = 0;
+    let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(rows[5].duty, Duty::None);
+    assert_eq!(drive_text(&config, "CPU_FAN", 255), "Unknown");
+    config.drive_labels.insert("CPU_FAN".into(), DriveMode::Dc);
+    assert_eq!(drive_text(&config, "CPU_FAN", 0), "DC*");
+    assert_eq!(drive_text(&config, "CPU_FAN", 1), "PWM");
+    assert_eq!(drive_text(&config, "CPU_FAN", 2), "DC");
+    assert_eq!(drive_text(&config, "SYS_FAN1", 0), "Unknown");
+    assert_eq!(Config::from_toml(&config.to_toml()).unwrap(), config);
+}
 
 #[test]
 fn missing_values_show_a_dash() {
@@ -553,6 +571,7 @@ fn a_cycle_in_the_config_ends_the_search() {
         poll_interval_ms: 1000,
         sensors: vec![sensor("A", vec!["B"]), sensor("B", vec!["A"]), sensor("C", vec!["gpu_core", "A"])],
         profiles: vec![],
+        drive_labels: Default::default(),
         channels: vec![],
     };
     assert_eq!(sensors_reading(&config, "A"), vec![0, 1, 2]);

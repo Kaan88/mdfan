@@ -537,6 +537,7 @@ mod tests {
     /// `engine/tests.rs` scenarios.
     fn flat_engine(curve: Vec<(f32, u8)>, function: Function) -> Engine {
         Engine::new(&Config {
+            drive_labels: Default::default(),
             poll_interval_ms: 1000,
             sensors: vec![],
             profiles: vec![Profile {
@@ -1361,6 +1362,7 @@ mod tests {
     #[test]
     fn min_duty_and_pump_floors_hold() {
         let config = Config {
+            drive_labels: Default::default(),
             poll_interval_ms: 1000,
             sensors: vec![],
             profiles: vec![Profile {
@@ -1391,6 +1393,7 @@ mod tests {
     #[test]
     fn a_raised_min_duty_applies_on_hold_ticks_after_a_reload() {
         let mut config = Config {
+            drive_labels: Default::default(),
             poll_interval_ms: 1000,
             sensors: vec![],
             profiles: vec![Profile {
@@ -1477,7 +1480,7 @@ mod tests {
     // ---- Ports of the custom-sensors-repo failsafe tests ----
 
     fn sensor_only_config(sensors: Vec<CustomSensor>) -> Config {
-        Config { poll_interval_ms: 1000, sensors, profiles: vec![], channels: vec![] }
+        Config { sensors, profiles: vec![], channels: vec![], ..Config::generic() }
     }
 
     #[test]

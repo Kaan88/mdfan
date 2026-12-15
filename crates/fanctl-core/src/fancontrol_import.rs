@@ -77,6 +77,7 @@ pub fn from_json(bytes: &[u8], board: Option<&BoardDescription>) -> Result<Impor
         poll_interval_ms: 1000,
         sensors,
         profiles,
+        drive_labels: Default::default(),
         channels,
     };
     config

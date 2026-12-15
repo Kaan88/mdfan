@@ -18,11 +18,15 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 
 ## Fans and Find my fans
 
-Select **Organize** to change the order on Fans and Overview. Choose **Join**
-beside a fan to adopt another fan's profile. Use **Up** and **Down** to move
-a group. Choose **Independent** to unlink a member and keep its profile.
-Select **Done**, then **Apply**. Changing a grouped fan's profile assigns it
-to all members. Each fan keeps its minimum, start/stop values, RPM and alerts.
+Select **Organize** on Fans. Drag a fan name or its grip to reorder the
+rows on Fans and Overview. A group moves together. With a grip focused,
+the Up and Down arrow keys also move the row.
+
+Choose **New group** for one fan, then choose that group for each additional
+member. Use the group's single profile selector to set the curve for every
+member. Choose **Independent** to leave with the current profile.
+Select **Done**, then **Apply**. Each fan keeps its own minimum, start/stop
+values, RPM and alerts.
 An individual assignment in Find my fans unlinks a member if its profile changes.
 
 Each row corresponds to a physical header. Assign a profile to enable control, enter a descriptive name and choose a minimum duty the connected fan can sustain. Choose **BIOS control** and Apply to release a previously assigned header. A controlled pump always has at least a 50% floor. Check **No tach** for a connected fan without an RPM signal. It can still follow PWM changes. A missing reading, a measured zero and a header configured with no tach have different meanings. Overview reports unconfirmed ownership when manual or BIOS ownership cannot be verified.

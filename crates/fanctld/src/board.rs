@@ -116,12 +116,26 @@ impl Board for RealBoard {
         self.gpu.read(now)
     }
 
+    fn recover_gpu(&mut self) -> Result<Option<u32>, String> {
+        fanctl_hw::gpu_fan::Fans::recover(&self.gpu.nvml, || self.processes.is_running(FAN_CONTROL_EXE) == Some(false))
+    }
+
     fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String> {
         if duty.is_some() && self.processes.is_running(FAN_CONTROL_EXE) != Some(false) {
             self.fans.apply(&self.gpu.nvml, None)?;
             return Err("Fan Control is running or the process scan was incomplete".into());
         }
-        self.fans.apply(&self.gpu.nvml, duty)
+        let before = self.fans.owned_mask();
+        let result = self.fans.apply(&self.gpu.nvml, duty);
+        let after = self.fans.owned_mask();
+        if result.is_ok() && before != after {
+            if let Some(request) = duty {
+                crate::log::write(&format!("NVIDIA manual policy confirmed for fan mask {after:#x}; requested {request}%"));
+            } else {
+                crate::log::write(&format!("NVIDIA automatic policy confirmed for fan mask {before:#x}"));
+            }
+        }
+        result
     }
 
     fn snapshot(&mut self) -> Option<Snapshot> {

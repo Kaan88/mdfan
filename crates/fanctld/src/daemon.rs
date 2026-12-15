@@ -104,6 +104,7 @@ pub trait Board {
     fn cpu_temp(&mut self) -> Option<f32>;
     /// GPU core °C, `None` when the read failed.
     fn gpu_temp(&mut self, now: Instant) -> Option<f32>;
+    fn recover_gpu(&mut self) -> Result<Option<u32>, String>;
     /// None hands back only fans taken by this process.
     fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String>;
     /// Every header's RPM, PWM and control mode; `None` when the bus was busy.
@@ -234,6 +235,7 @@ pub struct Daemon<B: Board> {
     description: Option<&'static BoardDescription>,
     engine: Engine,
     gpu_curve: Option<Engine>,
+    gpu_checked: bool,
     gpu_pending: bool,
     gpu_error: Option<String>,
     config: Config,
@@ -356,6 +358,7 @@ impl<B: Board> Daemon<B> {
             description,
             engine: Engine::with_headers(&config, Some(headers)),
             gpu_curve: gpu_curve(&config),
+            gpu_checked: false,
             gpu_pending: false,
             gpu_error: None,
             config,
@@ -864,7 +867,32 @@ impl<B: Board> Daemon<B> {
     }
 
     fn set_gpu(&mut self, duty: Option<u8>) -> bool {
+        if self.description.is_none() { return true; }
+        if !self.gpu_checked {
+            match self.board.recover_gpu() {
+                Ok(recovered) => {
+                    self.gpu_checked = true;
+                    self.gpu_pending = false;
+                    self.gpu_error = None;
+                    if let Some(mask) = recovered {
+                        (self.log)(&format!("NVIDIA startup recovery: automatic policy confirmed for fan mask {mask:#x}"));
+                        return true;
+                    }
+                }
+                Err(e) => {
+                    self.gpu_pending = true;
+                    let error = format!("NVIDIA recovery pending: {e}");
+                    if self.gpu_error.as_ref() != Some(&error) {
+                        (self.log)(&error);
+                        self.gpu_error = Some(error);
+                    }
+                    return false;
+                }
+            }
+        }
         if !self.gpu_pending && duty.is_none() { return true; }
+        // Never resume manual writes while a previous restore is unconfirmed.
+        let duty = duty.filter(|_| self.gpu_error.is_none());
         self.gpu_pending = true;
         match self.board.gpu_fans(duty) {
             Ok(()) => {
@@ -1148,6 +1176,7 @@ mod tests {
         process_list: Option<crate::procs::ProcessList>,
         cpu: Option<f32>,
         gpu: Option<f32>,
+        gpu_recovery: Option<Result<Option<u32>, String>>,
         gpu_commands: Vec<Option<u8>>,
         fan_control: bool,
         scan_fails_after: Option<u32>,
@@ -1198,6 +1227,9 @@ mod tests {
         fn gpu_temp(&mut self, _now: Instant) -> Option<f32> {
             self.calls.gpu += 1;
             self.gpu
+        }
+        fn recover_gpu(&mut self) -> Result<Option<u32>, String> {
+            self.gpu_recovery.take().unwrap_or(Ok(None))
         }
         fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String> {
             self.gpu_commands.push(duty);
@@ -1339,6 +1371,20 @@ mod tests {
         fn board(&mut self) -> &mut Fake {
             &mut self.daemon.board
         }
+    }
+
+    #[test]
+    fn gpu_recovery_precedes_manual_commands_even_with_no_profile() {
+        let mut run = Run::new(warm());
+        run.board().gpu_recovery = Some(Err("card absent".into()));
+        run.tick();
+        assert!(run.daemon.gpu_pending);
+        run.board().gpu_recovery = Some(Ok(Some(3)));
+        assert!(run.daemon.set_gpu(Some(60)));
+        assert!(run.board().gpu_commands.is_empty());
+        assert!(!run.daemon.gpu_pending);
+        assert!(run.daemon.set_gpu(Some(60)));
+        assert_eq!(run.board().gpu_commands, [Some(60)]);
     }
 
     #[test]

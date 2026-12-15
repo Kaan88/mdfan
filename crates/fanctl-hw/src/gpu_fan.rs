@@ -4,7 +4,10 @@
 use crate::gpu_temp::GpuTemp;
 use nvml_wrapper::{Device, enums::device::FanControlPolicy};
 
+mod journal;
+
 trait DeviceFans {
+    fn record(&mut self, mask: u32) -> Result<(), String>;
     fn limits(&self) -> Result<(u32, u32, u32), String>;
     fn manual(&self, i: u32) -> Result<bool, String>;
     fn speed(&mut self, i: u32, value: u32) -> Result<(), String>;
@@ -12,6 +15,9 @@ trait DeviceFans {
 }
 
 impl DeviceFans for Device<'_> {
+    fn record(&mut self, mask: u32) -> Result<(), String> {
+        journal::store(&self.uuid().map_err(|e| e.to_string())?, mask)
+    }
     fn limits(&self) -> Result<(u32, u32, u32), String> {
         let count = self.num_fans().map_err(|e| e.to_string())?;
         let (min, max) = self.min_max_fan_speed().map_err(|e| e.to_string())?;
@@ -38,6 +44,49 @@ pub struct Fans {
 }
 
 impl Fans {
+    /// Recover only the recorded physical card, even if the profile is now disabled.
+    pub fn recover(
+        gpu: &GpuTemp,
+        clear_to_restore: impl FnOnce() -> bool,
+    ) -> Result<Option<u32>, String> {
+        let Some((id, mask)) = journal::load()? else {
+            return Ok(None);
+        };
+        if !clear_to_restore() {
+            return Err("NVIDIA recovery deferred: cannot exclude Fan Control".into());
+        }
+        let lib = gpu
+            .nvml
+            .as_ref()
+            .ok_or("NVIDIA recovery waiting for NVML")?;
+        let mut dev = lib.device_by_uuid(id.as_str()).map_err(|e| e.to_string())?;
+        let actual = dev.uuid().map_err(|e| e.to_string())?;
+        let count = dev.num_fans().map_err(|e| e.to_string())?;
+        Self::recover_device(&mut dev, &id, &actual, count, mask)?;
+        Ok(Some(mask))
+    }
+
+    fn recover_device(
+        dev: &mut impl DeviceFans,
+        id: &str,
+        actual: &str,
+        count: u32,
+        mask: u32,
+    ) -> Result<(), String> {
+        if id != actual || !(1..=16).contains(&count) || mask == 0 || mask >> count != 0 {
+            return Err("NVIDIA recovery device or fan set mismatch".into());
+        }
+        let mut previous = Self {
+            owned: mask,
+            ..Self::default()
+        };
+        previous.restore(dev)
+    }
+
+    pub fn owned_mask(&self) -> u32 {
+        self.owned
+    }
+
     pub fn apply(&mut self, gpu: &GpuTemp, duty: Option<u8>) -> Result<(), String> {
         if self.owned == 0 && duty.is_none() {
             return Ok(());
@@ -96,7 +145,11 @@ impl Fans {
                 return Ok(());
             }
             for i in 0..count {
-                self.owned |= 1 << i;
+                let next = self.owned | (1 << i);
+                if next != self.owned {
+                    dev.record(next)?;
+                    self.owned = next;
+                }
                 dev.speed(i, value)?;
                 if !dev.manual(i)? {
                     return Err("manual NVIDIA policy unconfirmed".into());
@@ -122,7 +175,13 @@ impl Fans {
             let i = pending.trailing_zeros();
             pending &= !(1 << i);
             match dev.automatic(i).and_then(|()| dev.manual(i)) {
-                Ok(false) => self.owned &= !(1 << i),
+                Ok(false) => {
+                    let next = self.owned & !(1 << i);
+                    match dev.record(next) {
+                        Ok(()) => self.owned = next,
+                        Err(e) => failed = Some(e),
+                    }
+                }
                 Ok(true) => failed = Some(format!("fan {i} still manual")),
                 Err(e) => failed = Some(e),
             }
@@ -140,8 +199,17 @@ mod tests {
         fail: bool,
         stuck: bool,
         writes: usize,
+        pending: u32,
+        fail_record: bool,
     }
     impl DeviceFans for Fake {
+        fn record(&mut self, mask: u32) -> Result<(), String> {
+            if self.fail_record {
+                return Err("record unavailable".into());
+            }
+            self.pending = mask;
+            Ok(())
+        }
         fn limits(&self) -> Result<(u32, u32, u32), String> {
             Ok((2, 30, 95))
         }
@@ -149,6 +217,11 @@ mod tests {
             Ok(self.speeds[i as usize].is_some())
         }
         fn speed(&mut self, i: u32, v: u32) -> Result<(), String> {
+            assert_ne!(
+                self.pending & (1 << i),
+                0,
+                "record before every manual write"
+            );
             self.writes += 1;
             self.speeds[i as usize] = Some(v);
             if i == 1 && self.fail {
@@ -163,6 +236,45 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn restart_restores_only_recorded_fans_on_the_right_card() {
+        let mut d = Fake {
+            speeds: [Some(60), Some(70)],
+            pending: 1,
+            ..Fake::default()
+        };
+        assert!(Fans::recover_device(&mut d, "a", "b", 2, 1).is_err());
+        assert!(Fans::recover_device(&mut d, "a", "a", 1, 2).is_err());
+        assert_eq!(d.speeds, [Some(60), Some(70)]);
+        d.stuck = true;
+        assert!(Fans::recover_device(&mut d, "a", "a", 2, 1).is_err());
+        assert_eq!(d.pending, 1);
+        d.stuck = false;
+        Fans::recover_device(&mut d, "a", "a", 2, 1).unwrap();
+        assert_eq!(d.speeds, [None, Some(70)]);
+        assert_eq!(d.pending, 0);
+    }
+
+    #[test]
+    fn record_failure_prevents_takeover_and_keeps_restore_pending() {
+        let mut d = Fake {
+            fail_record: true,
+            ..Fake::default()
+        };
+        let mut f = Fans::default();
+        assert!(f.update(&mut d, Some(50)).is_err());
+        assert_eq!(d.writes, 0);
+        d.fail_record = false;
+        f.update(&mut d, Some(50)).unwrap();
+        assert_eq!(d.pending, 3);
+        d.fail_record = true;
+        assert!(f.update(&mut d, None).is_err());
+        assert_eq!((d.pending, f.owned), (3, 3));
+        d.fail_record = false;
+        f.update(&mut d, None).unwrap();
+        assert_eq!((d.pending, f.owned), (0, 0));
+    }
+
     #[test]
     fn respects_range_and_existing_policy() {
         let mut f = Fans::default();

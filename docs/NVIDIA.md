@@ -24,6 +24,28 @@ cooling responsibility to the application. Keep other GPU fan utilities closed.
 An abrupt process kill or driver failure can prevent restoration. If control is
 unconfirmed, end the load and restart the system before relying on automatic cooling.
 
+## Interrupted control
+
+Before the first manual command to each fan, the engine records the GPU UUID and
+fan bit in a volatile machine registry key, `HKLM\SOFTWARE\mdfan\NvidiaRecovery`
+(value `PendingV1`). A confirmed automatic policy clears that fan's bit. A process
+exit does not clear the record. A full Windows restart discards it.
+
+On a supported board, startup checks the record even without a selected GPU
+profile. Recovery waits for NVML and for Fan Control to be absent. It looks up
+the recorded UUID, not the current GPU 0. An unreadable record, device mismatch
+or unconfirmed policy blocks new GPU commands until recovery succeeds. This
+requires the engine to open the motherboard successfully; it is not a separate
+watchdog. Other GPU utilities must remain closed. A crash can leave the last
+speed active until recovery. Stop workloads and restart Windows if in doubt.
+
+For owner verification, capture timestamped temperature, requested duty, policy
+and RPM per fan before and after enabling a positive curve at idle, pausing,
+resuming, disabling the profile and exiting. Compare with the engine's log:
+fan mask 0x3 means fans 0 and 1. Verify normal hand-back first. For a later
+interrupted run, look for **NVIDIA startup recovery: automatic policy confirmed**
+before any fresh manual takeover. Do not publish the GPU UUID.
+
 ## Verification
 
 Synthetic devices cover multiple fans, range clamping, external ownership,

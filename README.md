@@ -25,6 +25,7 @@ The engine checks the motherboard's firmware identity and the detected chip befo
 ### Experimental NVIDIA fan control
 
 Profiles that read GPU core directly can opt into [NVIDIA fan control](docs/NVIDIA.md).
+After an interruption, restart the same engine build on the same boot to recover recorded fans; check the log for automatic policy confirmation.
 By default the driver controls GPU fans. A zero request returns the fans to
 automatic mode, where the card decides whether to stop. Hardware validation is pending.
 

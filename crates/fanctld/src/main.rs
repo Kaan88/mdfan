@@ -16,6 +16,7 @@ mod config_file;
 mod config_worker;
 mod user_io;
 mod daemon;
+mod file_inputs;
 mod log;
 mod opening;
 mod procs;

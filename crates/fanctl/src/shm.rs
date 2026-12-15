@@ -22,6 +22,9 @@ pub const OPEN_RETRY: Duration = Duration::from_secs(2);
 
 /// Where a status comes from: the shared memory, or a fake block in `--demo`.
 pub trait StatusSource {
+    /// Let the in-memory demo follow Apply without opening a configuration store.
+    fn preview(&mut self, _config: &fanctl_core::config::Config) {}
+
     fn board_identity(&self) -> BoardIdentity;
 
     fn error(&self) -> Option<&str> { None }

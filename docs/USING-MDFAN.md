@@ -36,11 +36,17 @@ A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM samp
 
 ## Managing curves and sensors
 
-On **Curves**, **Add curve** starts a CPU package curve. **Duplicate** copies the selected curve's input, points and response, including pending changes. Both select the new curve and leave it unassigned. Edit **Name** while the curve is unassigned. On **Fans**, choose the curve for the headers you want it to control.
+Open **Curves → Add curve** and pick Graph, Flat, Linear, Trigger or Auto. They start on CPU package. Choose Sync to follow an earlier curve with a duty offset, or Mix to combine two earlier curves. Sync appears after your first curve and Mix after your second. For example, create a CPU curve and a GPU curve, then choose Mix → Maximum and assign that mix to your case fans. See [curve types](PROFILES.md#curve-types). **Duplicate** copies the selected curve's input, points and response, including pending changes. Adding and duplicating select the new curve and leave it unassigned. Edit **Name** while the curve is unassigned. On **Fans**, choose the curve for the headers you want it to control.
 
 Use **Delete** in the Curves toolbar to remove a whole curve. **Remove** above the graph removes just one point. To delete a derived sensor, select it on **Sensors** and use **Delete** beside **Add sensor** at the bottom of the list (**Add** in narrow windows).
 
-If an item is in use, the footer names its dependents. Reassign fans before deleting their curve. For a GPU assignment, clear **Control NVIDIA GPU 0 fans** on Curves first. Change any curve inputs, averages or mixes that read a sensor before deleting it. You can stage these changes together, then **Apply** to save or **Revert** to discard them.
+If an item is in use, the footer names its dependents. Reassign fans and change any Sync or Mix references before deleting their curve. For a GPU assignment, clear **Control NVIDIA GPU 0 fans** on Curves first. Change any curve inputs, averages or mixes that read a sensor before deleting it. You can stage these changes together, then **Apply** to save or **Revert** to discard them.
+
+On **Sensors → Add sensor**, select a time average, exponential average, mix, offset or file. Offset adds a signed number of degrees to an input. A negative correction cannot lower an input already at 100 °C or above.
+
+### File sensors
+
+Choose a slot from 1 to 16. Have the producer update `%APPDATA%\mdfan\sensors\1.txt` for slot 1, and so on. Create the sensors folder first. Write one Celsius value such as `42.5` (0–150, UTF-8 without BOM, at most 64 bytes) and replace the file atomically every second. No unit suffix. A missing, unreadable, future-dated, invalid or more than five-second-old sample is unavailable at the next check. Affected curves request full duty. The demo does not read files. In demo mode, Apply runs your edits on simulated inputs in memory.
 
 ## Sensors and history
 

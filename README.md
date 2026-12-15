@@ -77,7 +77,7 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 ![Overview when a header's hand-back could not be confirmed (demo data)](crates/fanctl/screenshots/overview-recovery.png)
 
-On **Curves**, add a curve or duplicate an existing one, then assign it on **Fans**. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
+On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
 
 ## Screenshots
 

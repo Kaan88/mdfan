@@ -292,6 +292,14 @@ mod render {
                 curves.show_profile(2);
                 make_case_edits(&mut curves, now);
                 render(&mut curves, Page::Curves, &format!("curves{tag}"), dark, &dir, size);
+                if tag == "-min-dark" {
+                    for (kind, name) in [(2, "linear"), (3, "trigger"), (6, "mix")] {
+                        let mut typed = fresh_app();
+                        typed.go_to_page(Page::Curves);
+                        typed.add_for_test(T::AddCurve, kind);
+                        render(&mut typed, Page::Curves, &format!("curves-{name}{tag}"), dark, &dir, size);
+                    }
+                }
                 render(&mut import_review(), Page::Settings, &format!("import-summary{tag}"), dark, &dir, size);
 
                 // 6. Sensors (history with duty and RPM, each with a different editor).

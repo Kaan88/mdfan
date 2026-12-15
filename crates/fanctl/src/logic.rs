@@ -340,12 +340,14 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
     }
     config.sensors[index].name = to.to_string();
     for profile in &mut config.profiles {
-        if profile.sensor == old {
+        if !profile.curve.composed() && profile.sensor == old {
             profile.sensor = to.to_string();
         }
     }
     for sensor in &mut config.sensors {
         let sources: &mut [String] = match &mut sensor.kind {
+            SensorKind::File { .. } => continue,
+            SensorKind::Offset { source, .. } => std::slice::from_mut(source),
             SensorKind::Mix { sources, .. } => sources,
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => std::slice::from_mut(source),
         };
@@ -359,14 +361,19 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
 /// through a derived sensor: the engine counts that reading as 100 °C, so the profile's fans
 /// are on the failsafe.
 pub fn profile_lost(config: &Config, index: usize, missing: &[BuiltIn]) -> Option<BuiltIn> {
-    let profile = config.profiles.get(index)?;
+    config.profiles.get(index)?;
     missing.iter().copied().find(|&lost| {
-        profile.sensor == lost.source()
-            || config
-                .sensors
-                .iter()
-                .position(|sensor| sensor.name == profile.sensor)
-                .is_some_and(|i| sensors_reading(config, lost.source()).contains(&i))
+        let sensors = sensors_reading(config, lost.source());
+        let mut affected = Vec::new();
+        for p in &config.profiles[..=index] {
+            if p.sensor == lost.source()
+                || sensors.iter().any(|&i| config.sensors[i].name == p.sensor)
+                || p.curve.inputs().any(|n| affected.contains(&n))
+            {
+                affected.push(p.name.as_str());
+            }
+        }
+        affected.contains(&config.profiles[index].name.as_str())
     })
 }
 
@@ -1115,6 +1122,8 @@ fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
 /// How a derived sensor's kind is written: "Time average \u{b7} 20 s", "Mix \u{b7} maximum".
 pub fn sensor_kind_text(kind: &SensorKind) -> String {
     match kind {
+        SensorKind::Offset { degrees, .. } => format!("Offset · {degrees:+} °C"),
+        SensorKind::File { slot } => format!("File · {slot}.txt"),
         SensorKind::TimeAverage { time_window_seconds, .. } => {
             format!("Time average \u{b7} {time_window_seconds} s")
         }
@@ -1145,6 +1154,7 @@ pub fn add_curve(config: &mut Config, source: Option<usize>) -> Option<usize> {
     let mut profile = match source {
         Some(index) => config.profiles.get(index)?.clone(),
         None => Profile {
+            curve: Default::default(),
             name: "Curve".into(),
             sensor: SOURCE_CPU_PACKAGE.into(),
             speed_profile: vec![(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)],
@@ -1177,6 +1187,13 @@ pub fn sensor_users(config: &Config, index: usize) -> Vec<String> {
             .filter(|(i, s)| *i != index && s.kind.sources().contains(&name))
             .map(|(_, s)| format!("sensor {}", s.name)))
         .collect()
+}
+
+pub fn curve_users(config: &Config, name: &str) -> Vec<String> {
+    let mut users = fans_of(config, name);
+    users.extend(config.profiles.iter().filter(|p| p.curve.inputs().any(|n| n == name))
+        .map(|p| format!("curve {}", p.name)));
+    users
 }
 
 /// The fans a profile drives, in header order.
@@ -1220,7 +1237,13 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
         text.push_str(&format!(" Input to {}.", join_names(&derived)));
     }
     text.push(' ');
+    if let SensorKind::File { slot } = sensor.kind {
+        text.push_str(&format!(r"Read °C from %APPDATA%\mdfan\sensors\{slot}.txt. Refresh within 5 seconds; a missing or invalid reading triggers full duty."));
+        return Some(text);
+    }
     text.push_str(match &sensor.kind {
+        SensorKind::File { .. } => unreachable!(),
+        SensorKind::Offset { .. } => "Adds a signed temperature correction. Missing and critical inputs stay protected.",
         SensorKind::TimeAverage { .. } => {
             "A time average trails its input, so the fans stay quiet through short spikes."
         }
@@ -1394,7 +1417,7 @@ fn sensor_changes(a: &CustomSensor, b: &CustomSensor) -> u32 {
             SensorKind::Mix { mix_function: a_function, sources: a_sources },
             SensorKind::Mix { mix_function: b_function, sources: b_sources },
         ) => u32::from(a_function != b_function) + u32::from(a_sources != b_sources),
-        _ => 1,
+        _ => u32::from(a.kind != b.kind),
     };
     count
 }
@@ -1415,7 +1438,7 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     }
     for b in &edit.profiles {
         let Some(a) = saved.profiles.iter().find(|p| p.name == b.name) else { continue };
-        let count = u32::from(a.sensor != b.sensor)
+        let count = u32::from(a.curve != b.curve) + u32::from(a.sensor != b.sensor)
             + u32::from(a.speed_profile != b.speed_profile)
             + function_changes(&a.function, &b.function);
         if count > 0 {

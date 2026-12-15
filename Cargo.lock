@@ -728,6 +728,7 @@ version = "0.2.2"
 dependencies = [
  "embed-resource",
  "fanctl-core",
+ "fanctl-engine",
  "mdshared-app",
  "mdshared-fetch",
  "mdshared-text",

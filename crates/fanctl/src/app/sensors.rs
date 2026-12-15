@@ -75,16 +75,8 @@ fn draw_list(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     p.restore(clip);
 
     ui::divider(p, &pal, inner.x, l.add_sensor.y - 12.0, inner.w);
-    let full_label = l.add_sensor.w >= button::width_with_icon(p, "Add sensor", Kind::Secondary);
-    button::draw_with_icon(
-        p,
-        &pal,
-        l.add_sensor,
-        Some(glyph::PLUS),
-        if full_label { "Add sensor" } else { "Add" },
-        Kind::Secondary,
-        app.button_look(T::AddSensor, l, window_focused),
-    );
+    let look = app.dropdown_look(T::AddSensor, l.add_sensor, window_focused, !app.enabled(T::AddSensor, l));
+    draw_dropdown(p, &pal, l.add_sensor, &app.dds[T::AddSensor.dd_slot().unwrap()], look);
     button::draw_with_icon(
         p, &pal, l.remove_sensor, Some(glyph::DELETE), "Delete", Kind::Secondary,
         app.button_look(T::RemoveSensor, l, window_focused),
@@ -169,15 +161,18 @@ fn draw_editor(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, wi
             draw_dropdown(p, &pal, l.s_add_source, &app.dds[5], look);
         }
     } else {
-        // Input.
+        if l.s_source.w > 0.0 {
         p.text(Face::Ui, 13.0, inner.x, l.s_source.cy(), "Input", pal.muted, 120.0);
         let look = app.dropdown_look(T::SensorSource, l.s_source, window_focused, false);
         draw_dropdown(p, &pal, l.s_source, &app.dds[3], look);
 
-        // Window.
-        p.text(Face::Ui, 13.0, inner.x, l.s_window.cy(), "Window", pal.muted, 120.0);
+        }
+        let (label, unit) = match app.dds[2].selected() {
+            Some(3) => ("Offset", "°C"), Some(4) => ("File slot", ""), _ => ("Window", "s"),
+        };
+        p.text(Face::Ui, 13.0, inner.x, l.s_window.cy(), label, pal.muted, 120.0);
         app.draw_number(p, T::SensorWindow, l.s_window, caret_on, window_focused, false);
-        ui::unit(p, &pal, l.s_window, "s");
+        ui::unit(p, &pal, l.s_window, unit);
         if l.s_window_hint.w > 0.0 {
             p.text(
                 Face::Ui,

@@ -10,6 +10,7 @@ name = "mdfan"
 path = "src/main.rs"
 
 [dependencies]
+fanctl-engine = { path = "../fanctl-engine" }
 fanctl-core = { path = "../fanctl-core" }
 mdshared-app = { workspace = true }
 mdshared-fetch = { workspace = true }

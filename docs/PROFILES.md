@@ -42,3 +42,15 @@ The engine remembers the last finite CPU and GPU readings separately. A missing 
 On the first poll beyond three seconds, every controlled profile depending on the failed source commands **100% immediately**. A source with no good sample enters this state on its first control tick, including at logon while a GPU driver is starting. The failure propagates through averages, EMA and every mix. A healthy 45 °C input in a minimum mix cannot mask a failed input. Unaffected profiles keep their normal response. Leaving full duty needs fresh readings without a gap for three seconds (at least two polls): a source that reports only now and then keeps its profiles at 100%. After that, normal filtering and downward step limits resume from full duty, and averages restart from the fresh readings.
 
 The [config reference](CONFIG.md) gives field names and defaults. The [Z790 Carbon example](config.example.toml) contains the CPU, Pump and Case profiles supplied on first start.
+
+## Curve types
+
+- **Graph** uses the existing interpolation and response rules above.
+- **Linear** interpolates between two points, holding each end duty beyond its temperature. Direct and Smoothed responses are available.
+- **Flat** requests one duty while watching a temperature input.
+- **Trigger** switches to high duty at or above the upper temperature and low duty at or below the lower temperature. Between thresholds it holds its previous state, starting high if there is no previous state.
+- **Auto** is temperature feedback. The first reading seeds duty by linear interpolation between target/minimum and upper/maximum. Each poll adds the temperature error in degrees times the poll interval in seconds, limited to a rise of 8 or a fall of 2 percentage points per second. Duty stays within the configured bounds. At the upper temperature it requests the maximum immediately. It does not measure fan RPM to calibrate the limits.
+- **Mix** combines two earlier curve outputs by maximum, minimum or average (half points round up). Chain mixes for more inputs.
+- **Sync** adds a signed percentage-point offset to one earlier curve output, clamped to 0–100%.
+
+Mix and Sync read curve demands after response processing and before header floors. Each destination enforces its own floor. Missing inputs after any applicable grace period and readings at or above 100 °C override the new curve types to full duty, including through negative offsets and minimum mixes. NVIDIA control requires a direct GPU temperature input and retains its own temperature override.

@@ -23,8 +23,9 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     }
     let subtitle = if l.nvidia.w == 0.0 && l.width >= 680.0 { "how fast each profile runs its fans" } else { "" };
     ui::heading(p, &pal, l.left, l.head.y + 28.0, "Curves", subtitle, l.add_curve.x - 12.0);
+    let add = app.dropdown_look(T::AddCurve, l.add_curve, window_focused, !app.enabled(T::AddCurve, l));
+    draw_dropdown(p, &pal, l.add_curve, &app.dds[T::AddCurve.dd_slot().unwrap()], add);
     for (target, rect, icon, label) in [
-        (T::AddCurve, l.add_curve, glyph::PLUS, "Add curve"),
         (T::DuplicateCurve, l.duplicate_curve, glyph::COPY, "Duplicate"),
         (T::DeleteCurve, l.delete_curve, glyph::DELETE, "Delete"),
     ] {
@@ -57,8 +58,9 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     } else if let Some(name) = labels.get(app.cur_profile)
         && l.drives.w > 60.0
     {
-        let fans = logic::fans_of(&app.edit, name);
+        let fans = logic::curve_users(&app.edit, name);
         let lead = match fans.len() {
+            _ if fans.len() != logic::fans_of(&app.edit, name).len() => "Used by:".to_string(),
             0 => "Drives no fan".to_string(),
             1 => "Drives 1 fan:".to_string(),
             n => format!("Drives {n} fans:"),
@@ -83,6 +85,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         }
     }
 
+    if app.profile().is_some_and(|p| !p.curve.is_graph()) {
+        super::curve_types::draw(app, p, l, caret_on, window_focused);
+        return;
+    }
     draw_plot_card(app, p, l, caret_on, window_focused);
     draw_settings_card(app, p, l, caret_on, window_focused);
 }
@@ -228,7 +234,7 @@ fn draw_plot_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool,
 }
 
 /// The settings under the plot: the input sensor, and the response as two sentences.
-fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
+pub(super) fn draw_settings_card(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
     let pal = app.pal;
     ui::card(p, &pal, l.settings);
     let inner = l.settings.inset(16.0);

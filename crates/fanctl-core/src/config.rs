@@ -62,6 +62,8 @@ pub struct CustomSensor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SensorKind {
+    Offset { source: String, degrees: i16 },
+    File { slot: u8 },
     TimeAverage {
         source: String,
         time_window_seconds: u16,
@@ -83,6 +85,8 @@ impl SensorKind {
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
                 vec![source.as_str()]
             }
+            SensorKind::Offset { source, .. } => vec![source],
+            SensorKind::File { .. } => vec![],
             SensorKind::Mix { sources, .. } => sources.iter().map(String::as_str).collect(),
         }
     }
@@ -99,12 +103,47 @@ pub enum MixFunction {
     Sum,
 }
 
-/// A graph profile: a temperature-to-duty curve on one sensor, with its function.
+/// A Mix or Sync references earlier curves only. This makes evaluation order explicit.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Curve {
+    #[default]
+    Graph,
+    Flat,
+    Linear,
+    Trigger,
+    Auto,
+    Sync { source: String, offset: i16 },
+    Mix { first: String, second: String, operation: Operation },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation { Max, Min, Average }
+
+impl Curve {
+    pub fn is_graph(&self) -> bool { matches!(self, Self::Graph) }
+
+    pub fn inputs(&self) -> impl Iterator<Item = &str> {
+        let refs = match self {
+            Self::Sync { source, .. } => [Some(source.as_str()), None],
+            Self::Mix { first, second, .. } => [Some(first.as_str()), Some(second.as_str())],
+            _ => [None, None],
+        };
+        refs.into_iter().flatten()
+    }
+
+    pub fn composed(&self) -> bool { matches!(self, Self::Sync { .. } | Self::Mix { .. }) }
+}
+
+/// A named temperature curve or a composition of earlier curve outputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "Curve::is_graph")]
+    pub curve: Curve,
     pub name: String,
-    /// A built-in source or a custom sensor's name.
+    /// Temperature source, empty for a composition.
     pub sensor: String,
     /// `(temperature °C, duty %)` points, ascending by temperature (CoolerControl's
     /// `speed_profile`; normalised by the engine as `normalize_profile` does).
@@ -311,7 +350,14 @@ impl Config {
                 errors.push(format!("sensor \"{}\": at most 128 inputs are supported", sensor.name));
                 continue;
             }
-            if sources.is_empty() {
+            match sensor.kind {
+                SensorKind::Offset { degrees, .. } if !(-50..=50).contains(&degrees) =>
+                    errors.push(format!("{}: offset must be -50..50 °C", sensor.name)),
+                SensorKind::File { slot } if !(1..=16).contains(&slot) =>
+                    errors.push(format!("{}: file slot must be 1..16", sensor.name)),
+                _ => {}
+            }
+            if sources.is_empty() && !matches!(sensor.kind, SensorKind::File { .. }) {
                 errors.push(format!("sensor \"{}\" has no sources", sensor.name));
             }
             for source in sources {
@@ -339,17 +385,41 @@ impl Config {
             if !check_name(&mut errors, "profile", &profile.name) {
                 continue;
             }
+            for input in profile.curve.inputs() {
+                if !profiles.contains_key(input) {
+                    errors.push(format!("{}: {} must be an earlier curve", profile.name, shown(input)));
+                }
+            }
+            let points = &profile.speed_profile;
+            match &profile.curve {
+                Curve::Sync { offset, .. } if !(-100..=100).contains(offset) =>
+                    errors.push(format!("{}: sync offset must be -100..100", profile.name)),
+                Curve::Mix { first, second, .. } if first == second =>
+                    errors.push(format!("{}: choose two distinct curves", profile.name)),
+                Curve::Flat if points.len() != 1 =>
+                    errors.push(format!("{}: Flat needs one duty point", profile.name)),
+                Curve::Linear | Curve::Trigger | Curve::Auto if points.len() != 2
+                    || points[0].1 > points[1].1 || points[1].0 >= 100.0 =>
+                    errors.push(format!("{}: use two increasing temperatures below 100 °C and nondecreasing duties", profile.name)),
+                _ => {}
+            }
+            if profile.curve.composed() && (!profile.sensor.is_empty() || !points.is_empty()) {
+                errors.push(format!("{}: composed curves use curve inputs only", profile.name));
+            }
+            if !matches!(profile.curve, Curve::Graph | Curve::Linear) && profile.function != Function::default() {
+                errors.push(format!("{}: this curve type requires the default response", profile.name));
+            }
             if profiles.insert(profile.name.as_str(), profile).is_some() {
                 errors.push(format!("profile name \"{}\" is used twice", profile.name));
             }
-            if !known.contains(profile.sensor.as_str()) {
+            if !profile.curve.composed() && !known.contains(profile.sensor.as_str()) {
                 errors.push(format!("profile \"{}\" reads unknown sensor \"{}\"", profile.name, shown(&profile.sensor)));
             }
             if profile.speed_profile.len() > 512 {
                 errors.push(format!("profile \"{}\": at most 512 curve points are supported", profile.name));
                 continue;
             }
-            if profile.speed_profile.is_empty() {
+            if !profile.curve.composed() && profile.speed_profile.is_empty() {
                 errors.push(format!("profile \"{}\" has no points", profile.name));
             }
             for window in profile.speed_profile.windows(2) {
@@ -459,6 +529,7 @@ impl Config {
             tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
+            curve: Default::default(),
             name: name.to_string(),
             sensor: sensor.into(),
             speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),
@@ -511,6 +582,7 @@ impl Config {
     /// System headers stay on BIOS control until assigned a profile.
     pub fn generic_for(board: &BoardDescription) -> Self {
         let profile = |name: &str, points: &[(f64, u8)]| Profile {
+            curve: Default::default(),
             name: name.to_string(),
             sensor: "CPU Avg".into(),
             speed_profile: points.iter().map(|&(t, d)| (t as f32, d)).collect(),

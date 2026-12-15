@@ -420,6 +420,10 @@ impl<B: Board> Daemon<B> {
         self.saved.get(channel).is_some_and(Option::is_some)
     }
 
+    pub fn set_files(&mut self, files: [Option<f32>; 16]) {
+        self.engine.set_files(files);
+    }
+
     /// A changed config file: applied at once (fan state survives where the profile did not
     /// change), or kept out with the error shown while the last good config stays in use.
     pub fn apply_config(&mut self, load: ConfigLoad) {
@@ -649,7 +653,14 @@ impl<B: Board> Daemon<B> {
         }
         let elapsed = now.duration_since(self.started);
         let output = self.engine.tick(elapsed.as_secs_f64(), &inputs);
+        let missing_file = self.config.sensors.iter().zip(&output.sensor_valid)
+            .any(|(sensor, valid)| !valid && matches!(sensor.kind, fanctl_core::config::SensorKind::File { .. }));
         fill_status(output, &inputs, &mut self.block);
+        for (i, sensor) in self.config.sensors.iter().take(self.block.sensors.len()).enumerate() {
+            if !output.sensor_valid[i] && matches!(sensor.kind, fanctl_core::config::SensorKind::File { .. }) {
+                self.block.sensors[i].value = f32::NAN;
+            }
+        }
         self.commands = output.channels;
 
         let snapshot = self.board.snapshot();
@@ -692,6 +703,9 @@ impl<B: Board> Daemon<B> {
         };
         self.set_gpu(gpu_duty);
         self.fill_daemon_status(now, unix_ms, snapshot.as_ref());
+        if missing_file && self.mode == Mode::Controlling && self.block.message().is_empty() {
+            self.block.set_message("File sensor unavailable or stale. Dependent curves request full duty.");
+        }
         if let Some(error) = &self.gpu_error
             && self.mode == Mode::Controlling && self.config_error.is_none()
             && self.failing.iter().all(Option::is_none) {

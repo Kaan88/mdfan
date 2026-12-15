@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use fanctl_core::board::Header;
-use fanctl_core::config::{Config, FunctionKind, Profile, CHANNEL_COUNT};
+use fanctl_core::config::{Config, Curve, Operation, FunctionKind, Profile, CHANNEL_COUNT};
 use fanctl_core::status::{write_padded, StatusBlock, MAX_SENSORS, NAME_LEN};
 
 mod curve;
@@ -107,7 +107,10 @@ struct ProcessedProfile {
 
 impl ProcessedProfile {
     fn new(profile: &Profile, poll_rate: f64, sensors: &[SensorState]) -> Self {
-        let curve = normalize_profile(&profile.speed_profile, CRITICAL_TEMP, MAX_DUTY_VALUE);
+        let mut curve = normalize_profile(&profile.speed_profile, CRITICAL_TEMP, MAX_DUTY_VALUE);
+        if matches!(profile.curve, Curve::Linear) && curve.last().is_some_and(|p| p.0 == CRITICAL_TEMP) {
+            curve.pop(); // hold the high endpoint; Demand handles critical temperature
+        }
         let ends = |points: &[(f64, u8)]| {
             points.first().zip(points.last()).filter(|(first, last)| first.0 < last.0).map(|(first, last)| (first.0, last.0))
         };
@@ -130,6 +133,7 @@ impl ProcessedProfile {
     fn for_tests(function: fanctl_core::config::Function, curve: Vec<(f64, u8)>) -> Self {
         Self {
             config: Profile {
+                curve: Default::default(),
                 name: "test-profile".into(),
                 sensor: fanctl_core::config::SOURCE_CPU_PACKAGE.into(),
                 speed_profile: vec![],
@@ -145,6 +149,7 @@ impl ProcessedProfile {
 
 /// One controlled fan header and its cross-tick state: CoolerControl keeps this per scheduled
 /// channel (NOTE(port): keyed by ProfileUID there, per channel here — see `functions.rs`).
+#[derive(Clone)]
 struct ChannelState {
     profile_index: usize,
     min_duty: u8,
@@ -181,6 +186,63 @@ impl ChannelState {
     }
 }
 
+struct Demand {
+    sources: [Option<usize>; 2],
+    state: ChannelState,
+    duty: Option<u8>,
+    adaptive: Option<f64>,
+    referenced: bool,
+}
+
+impl Demand {
+    // None propagates through every composition, including a minimum or negative offset.
+    fn evaluate(&mut self, p: &ProcessedProfile, values: &[Option<f64>], earlier: &[Demand]) -> Option<u8> {
+        let input = |n: usize| earlier.get(self.sources[n]?)?.duty;
+        let points = &p.config.speed_profile;
+        match p.config.curve {
+            Curve::Sync { offset, .. } => return Some((i16::from(input(0)?) + offset).clamp(0, 100) as u8),
+            Curve::Mix { operation, .. } => {
+                let (a, b) = (input(0)?, input(1)?);
+                return Some(match operation {
+                    Operation::Max => a.max(b),
+                    Operation::Min => a.min(b),
+                    Operation::Average => (a + b).div_ceil(2),
+                });
+            }
+            _ => {}
+        }
+        let temp = values[p.sensor_slot?];
+        if temp.is_none_or(|t| t >= CRITICAL_TEMP) {
+            self.adaptive = Some(100.0);
+            if matches!(p.config.curve, Curve::Graph | Curve::Linear) {
+                Engine::fail_safe(&mut self.state);
+            }
+            return None;
+        }
+        let temp = temp?;
+        match p.config.curve {
+            Curve::Graph | Curve::Linear => Engine::run_channel(&mut self.state, p, values).applied_duty,
+            Curve::Flat => Some(points.first()?.1),
+            Curve::Trigger | Curve::Auto => {
+                let &[(low, min), (high, max)] = points.as_slice() else { return None };
+                let (low, high) = (f64::from(low), f64::from(high));
+                let (min, max) = (f64::from(min), f64::from(max));
+                let duty = if matches!(p.config.curve, Curve::Trigger) {
+                    if temp >= high { max } else if temp <= low { min } else { self.adaptive.unwrap_or(max) }
+                } else {
+                    // Feedback around the lower target. Ramp down more slowly than up;
+                    // the upper temperature always requests the configured maximum.
+                    let prior = self.adaptive.unwrap_or_else(|| min + (max - min) * ((temp - low) / (high - low)).clamp(0.0, 1.0));
+                    if temp >= high { max } else { prior + (temp - low).clamp(-2.0, 8.0) * p.poll_rate }
+                }.clamp(min, max);
+                self.adaptive = Some(duty);
+                Some(duty.round() as u8)
+            }
+            Curve::Sync { .. } | Curve::Mix { .. } => unreachable!(),
+        }
+    }
+}
+
 /// How long a source that went missing must deliver fresh samples without a gap before its
 /// profiles leave full duty.
 pub const RECOVERY_SECONDS: f64 = 3.0;
@@ -205,6 +267,9 @@ pub struct Engine {
     mix_scratch: Vec<f64>,
     sensors: Vec<SensorState>,
     profiles: Vec<ProcessedProfile>,
+    // Virtual channels evaluate shared demands once, before physical header floors.
+    demands: Vec<Demand>,
+    files: [Option<f32>; 16],
     channels: [Option<ChannelState>; CHANNEL_COUNT],
     output: TickOutput,
 }
@@ -232,6 +297,17 @@ impl Engine {
             .iter()
             .map(|profile| ProcessedProfile::new(profile, poll_rate, &sensors))
             .collect();
+        let demands = profiles.iter().enumerate().map(|(i, profile)| {
+            let mut inputs = profile.config.curve.inputs().map(|name|
+                profiles[..i].iter().position(|other| other.config.name == name));
+            Demand {
+                sources: [inputs.next().flatten(), inputs.next().flatten()],
+                state: ChannelState::new(i, 0, profile, poll_rate),
+                duty: None,
+                adaptive: None,
+                referenced: profiles[i+1..].iter().any(|p| p.config.curve.inputs().any(|n| n == profile.config.name)),
+            }
+        }).collect();
         let mut channels: [Option<ChannelState>; CHANNEL_COUNT] = std::array::from_fn(|_| None);
         for channel in &config.channels {
             let index = usize::from(channel.index);
@@ -271,6 +347,8 @@ impl Engine {
             mix_scratch: Vec::new(),
             sensors,
             profiles,
+            demands,
+            files: [None; 16],
             channels,
             output,
         }
@@ -301,6 +379,16 @@ impl Engine {
                 unchanged.insert(sensor.name.clone());
             }
         }
+        for (i, profile) in next.profiles.iter().enumerate() {
+            if unchanged.contains(&profile.config.sensor) && self.poll_rate == next.poll_rate
+                && let Some(old) = self.profiles.iter().position(|p| p.config == profile.config)
+            {
+                let demand = &mut next.demands[i];
+                demand.state = self.demands[old].state.clone();
+                demand.state.profile_index = i;
+                demand.adaptive = self.demands[old].adaptive;
+            }
+        }
         for (index, channel) in next.channels.iter_mut().enumerate() {
             let Some(new_channel) = channel else { continue };
             let Some(old_channel) = self.channels[index].as_ref() else { continue };
@@ -316,6 +404,11 @@ impl Engine {
             }
         }
         *self = next;
+    }
+
+    /// The daemon supplies a fresh restricted-worker snapshot before each tick.
+    pub fn set_files(&mut self, files: [Option<f32>; 16]) {
+        self.files = files;
     }
 
     /// Advances one poll cycle: evaluates the custom sensors in config order (each sees the
@@ -358,48 +451,66 @@ impl Engine {
                 &mut self.sensors[index],
                 &self.values,
                 &mut self.mix_scratch,
+                &self.files,
             );
             self.values[2 + index] = value.filter(|v| v.is_finite());
             self.output.sensors[index].1 = Some(self.values[2 + index].unwrap_or(sensors::TEMP_FAILSAFE) as f32);
             self.output.sensor_valid[index] = self.values[2 + index].is_some();
         }
-        for index in 0..CHANNEL_COUNT {
-            if self.channels[index].is_some() {
-                self.run_channel(index);
+        self.files.fill(None);
+        for (i, profile) in self.profiles.iter().enumerate() {
+            let (earlier, rest) = self.demands.split_at_mut(i);
+            let demand = &mut rest[0];
+            if demand.referenced || !profile.config.curve.is_graph() {
+                demand.duty = demand.evaluate(profile, &self.values, earlier);
+            }
+        }
+        for (out, channel) in self.output.channels.iter_mut().zip(&mut self.channels) {
+            let Some(channel) = channel else { *out = ChannelCommand::default(); continue };
+            let profile = &self.profiles[channel.profile_index];
+            if profile.config.curve.is_graph() {
+                *out = Self::run_channel(channel, profile, &self.values);
             } else {
-                self.output.channels[index] = ChannelCommand::default();
+                let duty = self.demands[channel.profile_index].duty.unwrap_or(100);
+                let applied = duty.max(channel.min_duty);
+                *out = ChannelCommand {
+                    controlled: true, target_duty: Some(f32::from(duty)), applied_duty: Some(applied),
+                    write: channel.last_written != Some(applied),
+                };
+                channel.last_written = Some(applied);
             }
         }
         &self.output
     }
 
+    fn fail_safe(channel: &mut ChannelState) -> ChannelCommand {
+        if let Some(standard) = &mut channel.standard {
+            standard.temp_hist_stack.clear();
+            standard.temp_hist_stack.push_back(CRITICAL_TEMP);
+            standard.last_applied_temp = CRITICAL_TEMP;
+            standard_post_process(standard, Some(MAX_DUTY_VALUE));
+        }
+        channel.threshold.last_manual_speeds_set.clear();
+        channel.threshold.last_manual_speeds_set.push_back(MAX_DUTY_VALUE);
+        channel.latch.no_duty_set_counter = 0;
+        let write = channel.last_written != Some(MAX_DUTY_VALUE);
+        channel.last_written = Some(MAX_DUTY_VALUE);
+        ChannelCommand {
+            controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
+        }
+    }
+
     /// CoolerControl's `process_speed_setting` for one channel: the processors run in the same
     /// order — safety latch, (identity | standard) pre-processor, graph interpolation, duty
     /// threshold post-processor, standard post-processor, safety latch again.
-    fn run_channel(&mut self, index: usize) {
-        let channel = self.channels[index].as_mut().expect("controlled channel");
-        let profile = &self.profiles[channel.profile_index];
+    fn run_channel(channel: &mut ChannelState, profile: &ProcessedProfile, values: &[Option<f64>]) -> ChannelCommand {
         let source_value = profile
             .sensor_slot
-            .and_then(|slot| self.values.get(slot))
+            .and_then(|slot| values.get(slot))
             .copied()
             .flatten();
         if source_value.is_none() {
-            if let Some(standard) = &mut channel.standard {
-                standard.temp_hist_stack.clear();
-                standard.temp_hist_stack.push_back(CRITICAL_TEMP);
-                standard.last_applied_temp = CRITICAL_TEMP;
-                standard_post_process(standard, Some(MAX_DUTY_VALUE));
-            }
-            channel.threshold.last_manual_speeds_set.clear();
-            channel.threshold.last_manual_speeds_set.push_back(MAX_DUTY_VALUE);
-            channel.latch.no_duty_set_counter = 0;
-            let write = channel.last_written != Some(MAX_DUTY_VALUE);
-            channel.last_written = Some(MAX_DUTY_VALUE);
-            self.output.channels[index] = ChannelCommand {
-                controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
-            };
-            return;
+            return Self::fail_safe(channel);
         }
         let mut data = ChainData {
             profile,
@@ -454,12 +565,12 @@ impl Engine {
             // is re-applied so a min_duty raised by a config reload takes effect at once.
             None => channel.last_written.map(|held| held.max(channel.min_duty)),
         };
-        self.output.channels[index] = ChannelCommand {
+        ChannelCommand {
             controlled: true,
             target_duty: target_duty.map(f32::from),
             applied_duty: applied,
             write: data.duty.is_some(),
-        };
+        }
     }
 }
 
@@ -496,6 +607,88 @@ mod tests {
         Channel, CustomSensor, Function, MixFunction, SensorKind, SOURCE_CPU_PACKAGE,
         SOURCE_GPU_CORE,
     };
+
+    fn typed(curve: Curve, points: &[(f32,u8)]) -> Config {
+        let mut cfg = Config::example();
+        cfg.profiles.truncate(1);
+        cfg.channels.truncate(1);
+        let p = &mut cfg.profiles[0];
+        p.curve = curve;
+        p.speed_profile = points.to_vec();
+        p.function = Function::default();
+        p.sensor = SOURCE_CPU_PACKAGE.into();
+        cfg.channels[0].min_duty = 0;
+        cfg.validate().unwrap();
+        cfg
+    }
+
+    fn series(c: &Config, temps: &[f32]) -> Vec<u8> {
+        let mut engine = Engine::new(c);
+        temps.iter().enumerate().map(|(i,&t)| engine.tick(i as f64,
+            &Inputs { cpu_package: Some(t), gpu_core: Some(38.0) }).channels[0].applied_duty.unwrap()).collect()
+    }
+
+    #[test]
+    fn typed_curves_hold_endpoints_and_trigger_remembers_the_crossing() {
+        let points = [(40.0, 30), (70.0, 90)];
+        assert_eq!(series(&typed(Curve::Flat, &[(0.0, 44)]), &[5., 98., 100.]), [44, 44, 100]);
+        assert_eq!(series(&typed(Curve::Linear, &points), &[20., 55., 95., 100.]), [30, 60, 90, 100]);
+        assert_eq!(series(&typed(Curve::Trigger, &points), &[55., 40., 55., 70., 55., 40.]), [90,30,30,90,90,30]);
+        let out = series(&typed(Curve::Auto, &points), &[30., 45., 45., 40., 39., 70., 100.]);
+        assert!(out[2] > out[1] && out[2] == out[3] && out[4] < out[3], "{out:?}");
+        assert_eq!(&out[5..], &[90,100]);
+    }
+
+    #[test]
+    fn nested_mix_and_sync_propagate_failure_and_respect_destination_floor() {
+        let mut cfg = typed(Curve::Flat, &[(0.,40)]);
+        let mut gpu = cfg.profiles[0].clone();
+        gpu.name = "Graphics".into();
+        gpu.sensor = SOURCE_GPU_CORE.into();
+        gpu.speed_profile[0].1 = 80;
+        let mut mix = gpu.clone();
+        mix.name = "Mixed".into();
+        mix.sensor.clear();
+        mix.speed_profile.clear();
+        mix.curve = Curve::Mix { first: cfg.profiles[0].name.clone(), second: gpu.name.clone(), operation: Operation::Average };
+        let mut sync = mix.clone();
+        sync.name = "Follower".into();
+        sync.curve = Curve::Sync { source: mix.name.clone(), offset: -10 };
+        cfg.channels[0].profile = Some(sync.name.clone());
+        cfg.profiles.extend([gpu,mix,sync]);
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        assert_eq!(series(&cfg, &[25.,100.]), [50,100]);
+        cfg.channels[0].min_duty = 65;
+        assert_eq!(series(&cfg, &[25.]), [65]);
+        if let Curve::Mix { operation, .. } = &mut cfg.profiles[2].curve { *operation = Operation::Min; }
+        let mut engine = Engine::new(&cfg);
+        let lost = Inputs { cpu_package: Some(35.), gpu_core: None };
+        assert_eq!(engine.tick(0., &lost).channels[0].applied_duty, Some(100));
+        cfg.profiles.swap(2,3);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn file_offset_is_consumed_once_and_cannot_cool_critical_or_missing_data() {
+        let mut cfg = typed(Curve::Linear, &[(0.,0), (80.,80)]);
+        cfg.sensors = vec![
+            CustomSensor { name: "Water".into(), kind: SensorKind::File { slot: 2 } },
+            CustomSensor { name: "Adjusted".into(), kind: SensorKind::Offset { source: "Water".into(), degrees: -10 } },
+        ];
+        cfg.profiles[0].sensor = "Adjusted".into();
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        let mut engine = Engine::new(&cfg);
+        let mut files = [None; 16];
+        files[1] = Some(60.);
+        engine.set_files(files);
+        assert_eq!(engine.tick(0., &Inputs::default()).channels[0].applied_duty, Some(50));
+        assert_eq!(engine.tick(1., &Inputs::default()).channels[0].applied_duty, Some(100));
+        files[1] = Some(100.);
+        engine.set_files(files);
+        assert_eq!(engine.tick(2., &Inputs::default()).channels[0].applied_duty, Some(100));
+        cfg.sensors[0].kind = SensorKind::File { slot: 17 };
+        assert!(cfg.validate().is_err());
+    }
 
     struct Runner {
         engine: Engine,
@@ -541,6 +734,7 @@ mod tests {
             nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
+                curve: Default::default(),
                 name: "Test Profile".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
                 speed_profile: curve,
@@ -1366,6 +1560,7 @@ mod tests {
             nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
+                curve: Default::default(),
                 name: "Flat".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
                 speed_profile: vec![(0.0, 0), (150.0, 0)],
@@ -1397,6 +1592,7 @@ mod tests {
             nvidia_profile: None,
             sensors: vec![],
             profiles: vec![Profile {
+                curve: Default::default(),
                 name: "Flat".into(),
                 sensor: SOURCE_CPU_PACKAGE.into(),
                 speed_profile: vec![(0.0, 0), (150.0, 0)],

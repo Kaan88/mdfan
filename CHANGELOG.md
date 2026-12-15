@@ -3,6 +3,8 @@
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
 ## Unreleased
+
+- Choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix when adding a curve. Add signed Offset and numbered File sensors, with automatic full duty when a required file is missing or stale.
 - Recover recorded NVIDIA fans by GPU UUID after a same-boot engine restart and log policy transitions (#26).
 - Add opt-in NVIDIA GPU 0 fan control on direct GPU curves. A zero command returns control to the driver for native Fan Stop on supported cards.
 

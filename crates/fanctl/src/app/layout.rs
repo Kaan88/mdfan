@@ -75,6 +75,7 @@ pub struct Layout {
     pub segs: Vec<Rect>,
     pub profile_picker: Rect,
     pub curve_name: Rect,
+    pub(super) typed: super::curve_types::Fields,
     pub add_curve: Rect,
     pub duplicate_curve: Rect,
     pub delete_curve: Rect,
@@ -215,6 +216,7 @@ impl Layout {
             segs: Vec::new(),
             profile_picker: Rect::default(),
             curve_name: Rect::default(),
+            typed: Default::default(),
             add_curve: Rect::default(),
             duplicate_curve: Rect::default(),
             delete_curve: Rect::default(),
@@ -413,12 +415,24 @@ impl Layout {
         self.plot_card = Rect::new(left, plot_y, width, plot_h);
         self.settings = Rect::new(left, plot_y + plot_h + 12.0, width, settings_h);
 
+        if let Some(profile) = app.profile().filter(|p| !p.curve.is_graph()) {
+            if !matches!(profile.curve, fanctl_core::config::Curve::Linear) {
+                self.plot_card.h = self.footer_top - 14.0 - plot_y;
+                self.settings = Rect::default();
+                if !profile.curve.composed() {
+                    self.input_dd = Rect::new(left + 20.0, plot_y + 174.0, 226.0, DROPDOWN_H);
+                }
+            }
+            self.typed.layout(self.plot_card, &profile.curve);
+            if self.settings.w == 0.0 { return; }
+        }
+
         // The plot card: the selected point's exact numbers on top, the graph under them.
         let inner = self.plot_card.inset(14.0);
         let row_cy = inner.y + 14.0;
         let points = app.cur_points();
         self.axis = logic::temp_axis(&points);
-        if let Some(selected) = app.sel_point.filter(|_| !points.is_empty()) {
+        if let Some(selected) = app.sel_point.filter(|_| !points.is_empty() && app.profile().is_some_and(|p| p.curve.is_graph())) {
             let label = format!("Point {} of {}", selected + 1, points.len());
             let label_w = p.measure(Face::Semibold, 12.0, &label);
             self.point_label = Rect::new(inner.x, row_cy - 10.0, label_w, 20.0);
@@ -433,6 +447,8 @@ impl Layout {
             (inner.w - 40.0).max(0.0),
             (inner.h - 50.0 - 22.0).max(0.0),
         );
+
+        if app.profile().is_some_and(|p| !p.curve.is_graph()) { self.plot = Rect::default(); }
 
         // The settings card: the input, and the response beside it or under it.
         let inner = self.settings.inset(16.0);
@@ -575,15 +591,17 @@ impl Layout {
             self.s_add_source = Rect::new(inner.x, y + 24.0, field_x - inner.x - 8.0, DROPDOWN_H);
             y = (row_y + CHIP_H).max(self.s_add_source.bottom()) + 6.0;
         } else {
-            self.s_source = Rect::new(field_x, y, field_w, DROPDOWN_H);
-            y += dd_step;
+            if app.dds[2].selected() != Some(4) {
+                self.s_source = Rect::new(field_x, y, field_w, DROPDOWN_H);
+                y += dd_step;
+            }
             self.s_window = Rect::new(field_x, y, 104.0, 30.0);
             // The window's hint sits right of the field when it fits whole, and is left out
             // when it does not: a hint cut short tells nobody anything.
             let hint = "Readings newer than this are averaged";
             let hint_w = p.measure(Face::Ui, 11.5, hint);
             let hint_x = self.s_window.right() + 34.0;
-            if hint_x + hint_w <= inner.right() - 4.0 {
+            if matches!(app.dds[2].selected(), Some(0 | 1)) && hint_x + hint_w <= inner.right() - 4.0 {
                 self.s_window_hint = Rect::new(hint_x, y + 4.0, hint_w, 22.0);
             }
             y += 38.0;
@@ -701,6 +719,10 @@ impl Layout {
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),
             T::ProfilePicker => self.profile_picker,
             T::CurveName => self.curve_name,
+            T::CurveValue(i) => self.typed.values[i],
+            T::CurveFirst => self.typed.first,
+            T::CurveSecond => self.typed.second,
+            T::CurveOperation => self.typed.operation,
             T::AddCurve => self.add_curve,
             T::DuplicateCurve => self.duplicate_curve,
             T::DeleteCurve => self.delete_curve,

@@ -434,6 +434,9 @@ fn on_tick(hwnd: HWND) {
     DAEMON.with_borrow_mut(|daemon| {
         let Some(daemon) = daemon.as_mut() else { return };
         apply_requests(daemon, now);
+        CONFIG_FILE.with_borrow(|file| {
+            if let Some(file) = file { daemon.set_files(file.files.snapshot(now)); }
+        });
         published = HISTORY.with_borrow(|section| {
             Some(*daemon.tick(now, unix_ms(), section.as_ref().map(HistorySection::block)))
         });

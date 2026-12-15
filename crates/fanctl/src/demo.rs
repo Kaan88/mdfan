@@ -43,6 +43,7 @@ pub struct DemoStatus {
     tick: u64,
     /// The config the fake engine "loaded" (the one the UI started with).
     config: Config,
+    preview: Option<fanctl_engine::Engine>,
     /// Each channel's applied duty, moved toward its curve's duty a step a tick.
     applied: [f32; CHANNEL_COUNT],
     windows: Vec<Window>,
@@ -81,11 +82,14 @@ impl DemoStatus {
                     samples: VecDeque::with_capacity(usize::from(*time_window_seconds).max(1)),
                     len: usize::from(*time_window_seconds).max(1),
                 },
-                SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
+                SensorKind::Offset { .. } | SensorKind::File { .. } | SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
             })
             .collect();
         DemoStatus {
             tick: 0,
+            preview: (config.profiles.iter().any(|p| !p.curve.is_graph())
+                || config.sensors.iter().any(|s| matches!(s.kind, SensorKind::Offset { .. } | SensorKind::File { .. })))
+                .then(|| fanctl_engine::Engine::with_headers(&config, Some(DEMO_BOARD.headers))),
             config,
             applied: [f32::NAN; CHANNEL_COUNT],
             windows,
@@ -171,6 +175,7 @@ impl DemoStatus {
         let mut scratch: Vec<f32> = Vec::new();
         for (index, sensor) in self.config.sensors.iter().enumerate() {
             let value = match &sensor.kind {
+                SensorKind::File { .. } | SensorKind::Offset { .. } => unreachable!("handled by preview engine"),
                 SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
                     let sample = match source.as_str() {
                         "cpu_package" => cpu,
@@ -239,7 +244,16 @@ impl DemoStatus {
         self.tick += 1;
         let cpu = self.reading(BuiltIn::Cpu);
         let gpu = self.reading(BuiltIn::Gpu);
-        let sensors = self.sensors(cpu, gpu);
+        let (sensors, preview) = if let Some(engine) = &mut self.preview {
+            let inputs = fanctl_engine::Inputs { cpu_package: cpu, gpu_core: gpu };
+            let out = engine.tick((self.phase + self.tick) as f64, &inputs);
+            let values = out.sensors.iter().zip(&out.sensor_valid).map(|((name, value), valid)| {
+                (name.clone(), if *valid { value.unwrap_or(FAILSAFE) } else { f32::NAN })
+            }).collect();
+            (values, Some(out.channels))
+        } else {
+            (self.sensors(cpu, gpu), None)
+        };
         let controlling = self.mode == Mode::Controlling;
         let mut block = StatusBlock {
             magic: MAGIC,
@@ -306,7 +320,9 @@ impl DemoStatus {
             }
             .unwrap_or(FAILSAFE);
             let floor = f32::from(channel.min_duty.max(header.min_duty()));
-            let target = duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0);
+            let command = preview.as_ref().map(|channels| channels[index]);
+            let target = command.and_then(|c| c.target_duty)
+                .unwrap_or_else(|| duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0));
             if self.applied[index].is_nan() {
                 self.applied[index] = target;
             }
@@ -314,6 +330,8 @@ impl DemoStatus {
             let step = f32::from(profile.function.step_size_max).max(1.0);
             let duty = if identify > 0 {
                 100.0
+            } else if let Some(duty) = command.and_then(|c| c.applied_duty) {
+                f32::from(duty)
             } else {
                 let from = self.applied[index];
                 from + (target - from).clamp(-step, step)
@@ -344,6 +362,14 @@ impl DemoStatus {
 }
 
 impl StatusSource for DemoStatus {
+    fn preview(&mut self, config: &Config) {
+        self.config.clone_from(config);
+        self.preview = Some(fanctl_engine::Engine::with_headers(config, Some(DEMO_BOARD.headers)));
+        if let Some(history) = &self.history {
+            history.reset(4242, &Names::from_config(config, DEMO_BOARD.headers.iter().map(|h| h.name)));
+        }
+    }
+
     fn board_identity(&self) -> BoardIdentity {
         BoardIdentity::from_strings(DEMO_BOARD.manufacturer, DEMO_BOARD.product)
     }

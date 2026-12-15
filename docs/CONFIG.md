@@ -19,6 +19,8 @@ Each table requires `name` and `kind`. Enter the fields for the chosen kind.
 
 | `kind` | Required keys | Values |
 |---|---|---|
+| `offset` | `source`, `degrees` | Signed integer correction from −50 to 50 °C; a critical source stays critical |
+| `file` | `slot` | Integer 1–16; see [file sensors](USING-MDFAN.md#file-sensors) |
 | `time_average` | `source`, `time_window_seconds` | One source name and a window of 1–300 seconds |
 | `exponential_moving_avg` | `source`, `time_window_seconds` | Same inputs, with exponential weighting |
 | `mix` | `sources`, `mix_function` | Nonempty array of source names. Function is `min`, `max`, `delta`, `avg` or `sum` |
@@ -27,14 +29,24 @@ A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rul
 
 ## Profiles and functions
 
+Use `curve = { kind = "flat" }` with one point (only duty matters). For `linear`, `trigger` or `auto`, provide two increasing temperatures below 100 °C with nondecreasing duties. Only Graph and Linear support a custom response function.
+
+Sync and Mix take earlier curves by exact name. Set `sensor = ""` and `speed_profile = []` for both. Examples:
+
+- `curve = { kind = "sync", source = "Intake", offset = -5 }` (integer percentage points, −100 to 100).
+- `curve = { kind = "mix", first = "Processor", second = "Graphics", operation = "max" }` (distinct inputs; operations: `min`, `max`, `average`).
+
+See [curve behavior](PROFILES.md#curve-types) for the meaning of each parameter.
+
 | Key in `[[profile]]` | Required | Meaning |
 |---|---|---|
 | `name` | Yes | Profile name used by channel assignments |
-| `sensor` | Yes | One built-in or derived sensor name |
-| `speed_profile` | Yes | Nonempty array of `[temperature, duty]` pairs. Temperatures must be finite, strictly increasing and in 0–150 °C. Duty is an integer from 0 to 100 |
+| `curve` | No | Inline table with `kind`; omitted means `graph` |
+| `sensor` | Yes | One built-in or derived sensor name; `""` for Sync and Mix |
+| `speed_profile` | Yes | Array of `[temperature, duty]` pairs; empty only for Sync and Mix. Temperatures must be finite, strictly increasing and in 0–150 °C. Duty is an integer from 0 to 100 |
 | `function` | No | Nested response table. Omission uses the defaults below |
 
-A single point is valid. The runtime normalizes the curve to nondecreasing duty and inserts 100 °C / 100%, including when the file specifies less duty at 100 °C. For interpolation, timing and worked examples see [How profiles work](PROFILES.md).
+For Graph, a single point is valid. The runtime normalizes the curve to nondecreasing duty and inserts 100 °C / 100%, including when the file specifies less duty at 100 °C. For interpolation, timing and worked examples see [How profiles work](PROFILES.md).
 
 | Key in `[profile.function]` | Default | Meaning and allowed range |
 |---|---|---|

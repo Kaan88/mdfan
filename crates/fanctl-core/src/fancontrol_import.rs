@@ -669,6 +669,7 @@ fn profile(curve: &Curve, sources: &mut Sources, notes: &mut Notes) -> Result<Op
     };
     set_rates(&mut function, Rates(8, 8));
     Ok(Some(Profile {
+        curve: Default::default(),
         name: String::new(),
         sensor,
         speed_profile,

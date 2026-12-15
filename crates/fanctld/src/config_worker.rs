@@ -14,6 +14,7 @@ struct Update {
 }
 
 pub struct ConfigWorker {
+    pub files: std::sync::Arc<crate::file_inputs::FileInputs>,
     select: SyncSender<Name>,
     updates: Receiver<Update>,
     menu: Menu,
@@ -52,7 +53,7 @@ impl ConfigWorker {
                 }
             }
         });
-        Self { select, updates, menu: Menu::default(), disconnected: false }
+        Self { files: crate::file_inputs::FileInputs::start(), select, updates, menu: Menu::default(), disconnected: false }
     }
 
     pub fn menu(&self) -> Menu { self.menu.clone() }
@@ -66,6 +67,7 @@ impl ConfigWorker {
             match self.updates.try_recv() {
                 Ok(update) => {
                     if let Some(menu) = update.menu { self.menu = menu; }
+                    if let Some(Ok((config, _, _))) = &update.config { self.files.configure(config); }
                     if update.config.is_some() { return update.config; }
                 }
                 Err(TryRecvError::Disconnected) if !self.disconnected => {
@@ -86,7 +88,7 @@ mod tests {
     fn control_can_poll_while_the_file_worker_has_no_result() {
         let (select, requests) = mpsc::sync_channel(1);
         let (replies, updates) = mpsc::sync_channel(1);
-        let mut worker = ConfigWorker { select, updates, menu: Menu::default(), disconnected: false };
+        let mut worker = ConfigWorker { files: Default::default(), select, updates, menu: Menu::default(), disconnected: false };
         assert!(worker.poll().is_none());
         worker.switch(&Name::default()).unwrap();
         assert!(worker.switch(&Name::default()).is_err());

@@ -108,7 +108,7 @@ pub static BOARDS: &[BoardDescription] = &[BoardDescription {
         Header { name: "SYS_FAN1", has_tach: true, role: HeaderRole::System },
         Header { name: "SYS_FAN2", has_tach: true, role: HeaderRole::System },
         Header { name: "SYS_FAN3_PUMP", has_tach: true, role: HeaderRole::FanOrPump },
-        Header { name: "CPU_OPT", has_tach: true, role: HeaderRole::Cpu },
+        Header { name: "CPU_OPT", has_tach: true, role: HeaderRole::FanOrPump },
     ],
 }];
 
@@ -264,7 +264,10 @@ mod tests {
         assert!(b.check_chip("IT8689E", 4).is_err());
         let mut cfg = crate::config::Config::generic_for(b);
         assert_eq!(cfg.channels.len(), 5);
-        assert_eq!(cfg.channels[4].profile.as_deref(), Some("CPU"));
+        assert_eq!(cfg.channels[4].profile.as_deref(), Some("Pump"));
+        cfg.channels[4].min_duty = 49;
+        assert!(cfg.validate_for_board(Some(b)).is_err());
+        cfg.channels[4].min_duty = 60;
         assert!(cfg.channels[1].profile.is_none());
         assert_eq!(cfg.channels[3].min_duty, 60);
         cfg.validate_for_board(Some(b)).unwrap();

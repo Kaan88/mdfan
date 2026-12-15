@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Restrict new IT8689E control to owner verification builds, protect CPU_OPT as a possible pump, and verify the complete saved state on hand-back (#25).
+
 - Name fan groups and customize their automatic colors in Organize. Dragging lifts a card and animates it into place.
 - Fans → Organize supports drag-and-drop ordering and named groups with a single profile assignment. Each fan keeps its own RPM, minimum duty and start/stop thresholds.
 - Find my fans can mark a dual-purpose fan/pump connector as a case fan. Pump protection stays on by default.

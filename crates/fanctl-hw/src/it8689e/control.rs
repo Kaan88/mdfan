@@ -79,7 +79,12 @@ impl Bios {
         }
         reg.put(MODE[i], self.mode)?;
         reg.output(i, self.enabled)?;
-        reg.put(DUTY[i], self.duty)
+        reg.put(DUTY[i], self.duty)?;
+        // A later write can invalidate an earlier readback. Keep recovery armed on any mismatch.
+        if Self::capture(reg, i)? != *self {
+            return Err("IT8689E final BIOS state differs from saved state".into());
+        }
+        Ok(())
     }
 
     fn packed(self) -> u32 {
@@ -190,6 +195,7 @@ mod tests {
     struct Fake {
         bytes: [Cell<u8>; 256],
         fail: Cell<Option<u8>>,
+        ignore: Cell<Option<u8>>,
     }
     impl Registers for Fake {
         fn read(&self, r: u8) -> Result<u8, String> {
@@ -199,7 +205,9 @@ mod tests {
             if self.fail.get() == Some(r) {
                 return Err("injected failure".into());
             }
-            self.bytes[r as usize].set(v);
+            if self.ignore.get() != Some(r) {
+                self.bytes[r as usize].set(v);
+            }
             Ok(())
         }
     }
@@ -210,6 +218,7 @@ mod tests {
             let f = Fake {
                 bytes: std::array::from_fn(|_| Cell::new(0)),
                 fail: Cell::new(None),
+                ignore: Cell::new(None),
             };
             assert!(Bios::capture(&f, i).is_err());
             f.put(MODE[i], 0x82).unwrap();
@@ -234,6 +243,9 @@ mod tests {
             f.fail.set(Some(DUTY[i]));
             assert!(saved.restore(&f, i).is_err());
             f.fail.set(None);
+            f.ignore.set(Some(DUTY[i]));
+            assert!(saved.restore(&f, i).is_err(), "auto mode alone is not a complete restore");
+            f.ignore.set(None);
             saved.restore(&f, i).unwrap();
             assert_eq!(f.read(MAIN).unwrap(), 0xa8);
             assert_eq!(Bios::capture(&f, i).unwrap(), b);

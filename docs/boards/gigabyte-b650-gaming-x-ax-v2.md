@@ -1,6 +1,12 @@
 # Gigabyte B650 GAMING X AX V2
 
-Experimental. Normal operation and installer hand-back have been exercised on hardware. Manual control
+Experimental. Standard builds refuse new manual control while physical isolation is pending.
+Recovery remains available for previously recorded headers. Only the board owner should build
+with `cargo build --release --features fanctl-hw/it8689e-owner-test` for the staged checks in
+[the port guide](../ADDING-A-BOARD.md). Confirm each physical connection before running the engine.
+Record the original mode, output-enable bit and duty, then compare after hand-back.
+
+Normal operation and installer hand-back have been exercised on hardware. Manual control
 requires IT8689E revision 2 and a header initially in BIOS automatic mode.
 
 | Item | Expected value |
@@ -24,7 +30,7 @@ Do not reuse it for V2. Verify labels against the board before enabling writes.
 | 1 | SYS_FAN1 | System | Yes |
 | 2 | SYS_FAN2 | System | Yes |
 | 3 | SYS_FAN3_PUMP | Fan or pump, 50% minimum by default | Yes |
-| 4 | CPU_OPT | Secondary CPU fan | Yes |
+| 4 | CPU_OPT | Fan or pump, 50% minimum by default | Yes |
 
 For a confirmed case fan on SYS_FAN3_PUMP, use **Find my fans** and select
 **Case fan only (allows fan stop)** before assigning the desired profile.
@@ -32,7 +38,7 @@ Imports never infer the device from fan names or calibration data. An imported
 profile with a minimum below 50% remains unassigned on this connector until
 reviewed. The diagnostic CLI always enforces the pump floor.
 
-CPU_OPT can also carry a pump. Confirm its use before enabling control.
+CPU_OPT also defaults to pump protection. Review existing configurations before use; a minimum below 50% requires an explicit fan-only declaration.
 Channel 5 is outside the board table.
 
 ## Registers

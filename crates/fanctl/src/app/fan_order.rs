@@ -425,6 +425,7 @@ mod tests {
             BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
         let board = id.description.unwrap();
         let mut cfg = Config::generic_for(board);
+        cfg.channels[4].case_fan = true; // CPU_OPT is explicitly a fan in this group.
         cfg.channels[4].min_duty = 38;
         let mut app = FanApp::new(
             cfg.clone(),

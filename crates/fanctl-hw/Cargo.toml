@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 perf-fixture = []
+# Temporary owner verification build; not enabled by release builds.
+it8689e-owner-test = []
 
 [dependencies]
 fanctl-core = { path = "../fanctl-core" }

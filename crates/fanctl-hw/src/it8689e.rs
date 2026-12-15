@@ -45,6 +45,14 @@ fn probe(port: &LpcPort<'_>) -> Result<(u16, u8), DetectError> {
     Ok((base, port.read_byte(0x22).map_err(Io)? & 0xf))
 }
 
+fn allow_manual() -> Result<(), String> {
+    if cfg!(feature = "it8689e-owner-test") {
+        Ok(())
+    } else {
+        Err("IT8689E control disabled pending physical header verification".into())
+    }
+}
+
 impl It8689e<'_> {
     fn reg(&self, index: u8) -> Result<u8, DetectError> {
         use DetectError::Io;
@@ -168,6 +176,7 @@ impl Chip for It8689e<'_> {
     }
     fn save(&self, i: usize) -> Result<SavedChannel, String> {
         self.ensure_control(i)?;
+        allow_manual()?;
         let bios = Bios::capture(self, i)?;
         bios.persist()?;
         Ok(Box::new(bios))
@@ -175,6 +184,7 @@ impl Chip for It8689e<'_> {
 
     fn write(&self, i: usize, raw: u8) -> Result<(), String> {
         self.ensure_control(i)?;
+        allow_manual()?;
         control::manual(self, i, raw)
     }
 
@@ -211,6 +221,11 @@ mod tests {
             assert_eq!(temperatures(|r| if r == 0x2a { invalid } else { Some(40) }),
                 [Some(40), None, Some(40)]);
         }
+    }
+
+    #[test]
+    fn manual_control_requires_owner_build() {
+        assert_eq!(allow_manual().is_ok(), cfg!(feature = "it8689e-owner-test"));
     }
 
     #[test]

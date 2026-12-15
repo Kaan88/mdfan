@@ -1688,7 +1688,7 @@ impl FanApp {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
         }
-        if self.page == Page::Sensors && self.tray_picker.menu.is_some() {
+        if self.page == Page::Sensors && self.tray_picker.is_open() {
             return tray_settings::event(self, cx, layout, e);
         }
         if self.page == Page::Sensors && self.history.menu.is_some() {
@@ -2553,6 +2553,9 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(color) = &mut self.tray_picker.color {
+            color.draw(p, &self.pal, layout.tray_settings, page, self.high_contrast);
+        }
         if let Some(menu) = &mut self.tray_picker.menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw_in(p, &self.pal, page);
@@ -2951,7 +2954,7 @@ impl FanApp {
                 self.pointer = Some((x, y));
                 let Some(layout) = layout.as_ref() else { return };
                 if self.page == Page::Sensors {
-                    let hovering = self.tray_picker.menu.is_none() && self.history.menu.is_none()
+                    let hovering = !self.tray_picker.is_open() && self.history.menu.is_none()
                         && !self.dds.iter().any(Dropdown::is_open)
                         && layout.history_plot.contains(x, y)
                         && !self.history.data.is_empty();

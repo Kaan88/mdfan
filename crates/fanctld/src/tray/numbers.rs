@@ -150,6 +150,10 @@ impl Numbers {
         }
     }
 
+    pub(super) fn first_visible(&self) -> Option<u32> {
+        self.0.iter().position(Option::is_some).map(|i| TRAY_ID + 1 + i as u32)
+    }
+
     pub(super) fn invalidated(&mut self) {
         self.0.fill(None);
     }
@@ -169,6 +173,15 @@ mod tests {
             assert!(!icon.is_null());
             assert_ne!(unsafe { DestroyIcon(icon) }, 0);
         }
+    }
+
+    #[test]
+    fn only_successfully_added_icons_replace_the_main_icon() {
+        let mut icons = Numbers(vec![None, Some(Sample::default())]);
+        assert_eq!(icons.first_visible(), Some(TRAY_ID+2));
+        icons.invalidated();
+        assert_eq!(icons.first_visible(), None);
+        assert_eq!(Numbers::default().first_visible(), None);
     }
 
     #[test]

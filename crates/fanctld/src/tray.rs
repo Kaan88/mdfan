@@ -124,6 +124,7 @@ impl Tray {
 
     /// New tooltip text; adds the icon if it is not there yet (the taskbar was not up at logon).
     pub fn set_tip(&mut self, tip: &str) {
+        if self.numbers.first_visible().is_some() { return; }
         let data = self.data(tip);
         // SAFETY: as in `add`.
         let ok = unsafe { Shell_NotifyIconW(if self.shown { NIM_MODIFY } else { NIM_ADD }, &data) } != 0;
@@ -141,6 +142,7 @@ impl Tray {
 
     pub fn balloon(&self, title: &str, message: &str, urgent: bool) {
         let mut data = self.data("");
+        data.uID = self.numbers.first_visible().unwrap_or(TRAY_ID);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = if urgent { NIIF_ERROR } else { NIIF_WARNING };
         copy_tip(&mut data.szInfoTitle, title);
@@ -149,12 +151,21 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
-    pub fn sync_sensors(&mut self, samples: &[numbers::Sample]) {
+    pub fn sync_sensors(&mut self, samples: &[numbers::Sample], tip: &str) {
         self.numbers.sync(self.hwnd, samples);
+        if self.numbers.first_visible().is_some() {
+            if self.shown {
+                let data = self.data("");
+                // Keep the main icon until a number has been registered with Explorer.
+                if unsafe { Shell_NotifyIconW(NIM_DELETE, &data) } != 0 { self.shown = false; }
+            }
+        } else if !self.shown {
+            self.set_tip(tip);
+        }
     }
 
     pub fn remove(&mut self) {
-        self.sync_sensors(&[]);
+        self.numbers.sync(self.hwnd, &[]);
         let data = self.data("");
         // SAFETY: as in `add`.
         unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };

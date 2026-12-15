@@ -483,7 +483,7 @@ fn on_tick(hwnd: HWND) {
         });
     }
     SAMPLES.with_borrow(|samples| TRAY.with_borrow_mut(|tray| {
-        if let Some(tray) = tray { tray.sync_sensors(samples); }
+        if let Some(tray) = tray { TIP.with_borrow(|tip| tray.sync_sensors(samples, tip)); }
     }));
     if let Some(text) = text.filter(|text| TIP.with_borrow(|tip| tip != text)) {
         TIP.with_borrow_mut(|tip| tip.clone_from(&text));

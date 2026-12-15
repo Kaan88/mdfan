@@ -103,7 +103,7 @@ impl Sources {
         }
         let id = source.identifier.as_str();
         let label = source.name();
-        if let Some(builtin) = builtin_source(id, label) {
+        if let Some(builtin) = builtin_source(id, source.name.as_deref().unwrap_or(label)) {
             self.known.insert(id.into(), builtin.into());
             notes.carried(label, format!("Temperature source → {builtin}"));
         } else {
@@ -594,8 +594,12 @@ fn timed_profile(curve: &Curve, sensor: Option<String>, notes: &mut Notes) -> Re
         } else { Ok(value as u8) }
     };
     let response = integer(curve.response_time.or(curve.selected_response_time.map(f64::from)).unwrap_or(1.), 60)?;
+    let timing = curve.response_time_config.as_ref();
+    let up = timing.and_then(|h| h.response_time_up).unwrap_or(response);
+    let down = timing.and_then(|h| h.response_time_down).unwrap_or(response);
+    if up > 60 || down > 60 { return Err("Trigger response exceeds 60 seconds.".into()); }
     let (kind, min, max) = match (curve.idle_fan_speed, curve.load_fan_speed) {
-        (Some(min), Some(max)) => (Kind::Trigger { response }, min, max),
+        (Some(min), Some(max)) => (Kind::Trigger { response: up, response_down: (up != down).then_some(down) }, min, max),
         (None, None) => {
             let step = integer(curve.step.ok_or("Missing Auto step.")?, 100)?;
             let deadband = integer(curve.deadband.ok_or("Missing Auto deadband.")?, 50)?;

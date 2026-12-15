@@ -111,7 +111,12 @@ pub enum Curve {
     Graph,
     Flat,
     Linear,
-    Trigger { #[serde(default)] response: u8 },
+    Trigger {
+        #[serde(default)]
+        response: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_down: Option<u8>,
+    },
     // Keep the original two-point feedback controller for saved profiles.
     Auto,
     #[serde(rename = "auto_load")]
@@ -412,7 +417,7 @@ impl Config {
             match &profile.curve {
                 Curve::Sync { offset, .. } if !(-100..=100).contains(offset) =>
                     errors.push(format!("{}: sync offset must be -100..100", profile.name)),
-                Curve::Trigger { response } if *response > 60 =>
+                Curve::Trigger { response, response_down } if *response > 60 || response_down.is_some_and(|s| s > 60) =>
                     errors.push(format!("{}: response must be 0..60 s", profile.name)),
                 Curve::Load { step, deadband, response } if !(1..=100).contains(step)
                     || *response > 60 || *deadband > 50

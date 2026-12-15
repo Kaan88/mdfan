@@ -31,7 +31,7 @@ A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rul
 
 Use `curve = { kind = "flat" }` with one point (only duty matters). For `linear`, `trigger`, `auto_load` or legacy `auto`, provide two increasing temperatures below 100 °C with nondecreasing duties. Only Graph and Linear support Smoothed response. Other types accept a default function or imported direct rates with both minimum steps set to one and positive maximum steps.
 
-- `curve = { kind = "trigger", response = 1 }`: require a sustained crossing for 0–60 seconds (omitted: immediate).
+- `curve = { kind = "trigger", response = 1, response_down = 3 }`: require a sustained crossing for 0–60 seconds. `response` defaults to immediate; `response_down` defaults to `response`.
 - `curve = { kind = "auto_load", step = 2, deadband = 3, response = 1 }`: idle and load points. Step is 1–100 percentage points, deadband 0–50 °C and less than the temperature span, response 0–60 seconds. All three are integers. Existing `kind = "auto"` retains the legacy target/upper-limit controller.
 
 Sync and Mix take earlier curves by exact name. Set `sensor = ""` and `speed_profile = []` for both. Examples:

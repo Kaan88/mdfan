@@ -197,15 +197,14 @@ Control's hardware from initialising, so remove it once the recording is done.
 Run `cargo test -p fanctl-engine replay_v288 -- --nocapture`. Each CSV row advances the engine once.
 The test compares the output on the same row, without shifting either series to hide response lag.
 It excludes only blank reference outputs. The timestamps are irregular; controller intervals are set to one
-second. The replay uses one second for Trigger and Auto response, since the recording notes do not specify
-them. This is agreement on one recorded workload, not a calibration or live hardware result.
+second. The V288 test export specifies one second in both directions for Trigger and two seconds for Auto. This is agreement on one recorded workload, not a calibration or live hardware result.
 
 | Curve | Within 5 percentage points | Median absolute error | Worst absolute error |
 |---|---:|---:|---:|
 | Linear | 1625/1673 | 0 | 70 |
 | Flat | 1672/1693 | 0 | 63 |
 | Trigger | 1643/1673 | 0 | 70 |
-| Auto | 1356/1673 | 0 | 80 |
+| Auto | 1351/1673 | 0 | 80 |
 | Max of Linear and Trigger | 1648/1673 | 0 | 70 |
 | Legacy Auto with the same points | 870/1673 | 3.48 | 80 |
 

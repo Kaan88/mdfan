@@ -221,11 +221,12 @@ impl Feedback {
         let previous = self.previous.replace(temp);
         let linear = |t: f64| min + (max - min) * ((t - low) / (high - low)).clamp(0.0, 1.0);
         let duty = match p.config.curve {
-            Curve::Trigger { response } => {
+            Curve::Trigger { response, response_down } => {
                 let old = prior.unwrap_or(if temp <= low { min } else { max });
                 let direction = if temp >= high && old < max { 1 }
                     else if temp <= low && old > min { -1 } else { 0 };
-                if self.ready(direction, response.into(), p.poll_rate) {
+                let delay = if direction < 0 { response_down.unwrap_or(response) } else { response };
+                if self.ready(direction, delay.into(), p.poll_rate) {
                     if direction > 0 { max } else { min }
                 } else { old }
             }
@@ -719,7 +720,7 @@ mod tests {
         let points = [(40.0, 30), (70.0, 90)];
         assert_eq!(series(&typed(Curve::Flat, &[(0.0, 44)]), &[5., 98., 100.]), [44, 44, 100]);
         assert_eq!(series(&typed(Curve::Linear, &points), &[20., 55., 95., 100.]), [30, 60, 90, 100]);
-        assert_eq!(series(&typed(Curve::Trigger { response: 0 }, &points), &[55., 40., 55., 70., 55., 40.]), [90,30,30,90,90,30]);
+        assert_eq!(series(&typed(Curve::Trigger { response: 0, response_down: None }, &points), &[55., 40., 55., 70., 55., 40.]), [90,30,30,90,90,30]);
         let out = series(&typed(Curve::Auto, &points), &[30., 45., 45., 40., 39., 70., 100.]);
         assert!(out[2] > out[1] && out[2] == out[3] && out[4] < out[3], "{out:?}");
         assert_eq!(&out[5..], &[90,100]);

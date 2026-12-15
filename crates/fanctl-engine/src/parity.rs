@@ -24,7 +24,7 @@ fn folds_all_members_before_rounding_and_never_masks_loss() {
 
 #[test]
 fn trigger_demands_a_sustained_crossing_in_seconds_and_preserves_state() {
-    let mut cfg = typed(Curve::Trigger { response: 1 }, &[(50., 30), (70., 80)]);
+    let mut cfg = typed(Curve::Trigger { response: 1, response_down: None }, &[(50., 30), (70., 80)]);
     cfg.poll_interval_ms = 500;
     let mut e = Engine::new(&cfg);
     let mut values = Vec::new();
@@ -132,7 +132,7 @@ fn proportional_offsets_and_ordered_subtraction_do_not_mask_a_lost_input() {
 
 #[test]
 fn destination_rate_never_delays_a_failsafe() {
-    let mut cfg = typed(Curve::Trigger { response: 0 }, &[(50., 30), (70., 80)]);
+    let mut cfg = typed(Curve::Trigger { response: 0, response_down: None }, &[(50., 30), (70., 80)]);
     cfg.profiles[0].function = Function {
         step_size_min: 1,
         step_size_max: 8,
@@ -155,12 +155,12 @@ fn replay_v288_virtual_controls() {
         only_downward: Some(false),
         ignore_hysteresis_at_limits: Some(true),
     };
-    let trigger = typed(Curve::Trigger { response: 1 }, &[(50., 30), (70., 80)]);
+    let trigger = typed(Curve::Trigger { response: 1, response_down: None }, &[(50., 30), (70., 80)]);
     let auto = typed(
         Curve::Load {
             step: 2,
             deadband: 3,
-            response: 1,
+            response: 2,
         },
         &[(50., 20), (75., 100)],
     );
@@ -184,7 +184,10 @@ fn replay_v288_virtual_controls() {
     let mut legacy = auto.profiles[0].clone();
     legacy.curve = Curve::Auto;
     cfg.profiles.push(legacy);
-    let names = ["Linear", "Flat", "Trigger", "Auto", "Mix", "Legacy on same points"];
+    let mut baseline = auto.profiles[0].clone();
+    baseline.curve = Curve::Load { step: 2, deadband: 3, response: 1 };
+    cfg.profiles.push(baseline);
+    let names = ["Linear", "Flat", "Trigger", "Auto", "Mix", "Legacy on same points", "Auto (1s baseline)"];
     cfg.channels.clear();
     for (i, p) in cfg.profiles.iter_mut().enumerate() {
         p.name = names[i].into();
@@ -198,7 +201,7 @@ fn replay_v288_virtual_controls() {
     }
     cfg.validate().unwrap();
     let mut e = Engine::new(&cfg);
-    let mut errors: [Vec<f32>; 6] = Default::default();
+    let mut errors: [Vec<f32>; 7] = Default::default();
     for line in include_str!("../../../docs/data/fancontrol-types-trace.csv")
         .lines()
         .skip(1)
@@ -212,7 +215,7 @@ fn replay_v288_virtual_controls() {
                 gpu_core: None,
             },
         );
-        for (i, column) in [6, 8, 10, 12, 14, 12].into_iter().enumerate() {
+        for (i, column) in [6, 8, 10, 12, 14, 12, 12].into_iter().enumerate() {
             if let Ok(recorded) = cols[column].parse::<f32>() {
                 let applied = out.channels[i].applied_duty.unwrap();
                 errors[i].push((f32::from(applied) - recorded).abs());
@@ -230,9 +233,9 @@ fn replay_v288_virtual_controls() {
             samples.last().unwrap()
         );
         assert!(samples.len() > 1600);
-        if i < 5 {
+        if i != 5 {
             assert!(samples[samples.len() / 2] <= 5.);
-            assert!(within >= [1625, 1672, 1643, 1356, 1648][i], "{}", names[i]);
+            assert!(within >= [1625, 1672, 1643, 1351, 1648, 0, 1356][i], "{}", names[i]);
         }
         if i == 1 {
             // Flat is sensor-independent in Fan Control. mdfan deliberately requests 100
@@ -241,4 +244,10 @@ fn replay_v288_virtual_controls() {
             assert_eq!(within, samples.len() - 21);
         }
     }
+}
+
+#[test]
+fn trigger_applies_separate_rise_and_fall_delays() {
+    let cfg = typed(Curve::Trigger { response: 0, response_down: Some(2) }, &[(50., 30), (70., 80)]);
+    assert_eq!(series(&cfg, &[40., 71., 49., 49., 49.]), [30, 80, 80, 80, 30]);
 }

@@ -394,10 +394,37 @@ fn imports_timed_percent_profiles_offsets_and_follow_transforms() {
           {"Identifier":"/lpc/nct6687d/control/2","Enable":true,"SelectedFanCurve":{"Name":"Sync"}}]}}"#;
     let config = from_json(json, Some(TEST_BOARD)).unwrap().config;
     assert!(matches!(config.sensors[0].kind, SensorKind::Offset { degrees:-5.5, proportional:true, .. }));
-    assert_eq!(config.profiles[0].curve,Kind::Trigger {response:3});
+    assert_eq!(config.profiles[0].curve,Kind::Trigger {response:3,response_down:None});
     assert_eq!(config.profiles[1].curve,Kind::Load {step:2,deadband:3,response:2});
     assert_eq!(config.profiles[2].curve,Kind::Sync {source:"Fan".into(), offset:-10,proportional:true});
     assert_eq!(config.channels[1].min_duty,40);
     assert_eq!(config.channels[1].profile.as_deref(),Some("Sync"));
     assert_eq!(Config::from_toml(&config.to_toml()).unwrap(),config);
+}
+
+#[test]
+fn legacy_main_with_both_names_and_v288_timing_fields() {
+    let json = br#"{"Main":{"Controls":[],"FanCurves":[
+        {"Name":"Feedback","SelectedTempSource":{"Identifier":"/intelcpu/0/temperature/12","Name":"CPU Package","NickName":"Processor"},
+         "IdleTemperature":50,"LoadTemperature":75,"MinFanSpeed":20,"MaxFanSpeed":100,"Step":2,"Deadband":3,"SelectedResponseTime":2},
+        {"Name":"Switch","SelectedTempSource":{"Identifier":"/gpu-nvidia/0/temperature/0"},
+         "IdleFanSpeed":30,"LoadFanSpeed":80,"IdleTemperature":50,"LoadTemperature":70,
+         "ResponseTimeConfig":{"ResponseTimeUp":3,"ResponseTimeDown":7}}
+    ]}}"#;
+    let cfg = from_json(json,Some(TEST_BOARD)).unwrap().config;
+    assert_eq!(cfg.profiles.len(), 2);
+    assert_eq!(cfg.profiles[0].sensor, SOURCE_CPU_PACKAGE);
+    assert_eq!(cfg.profiles[0].curve, Kind::Load {response:2,step:2,deadband:3});
+    assert_eq!(cfg.profiles[1].curve, Kind::Trigger {response:3,response_down:Some(7)});
+}
+
+#[test]
+fn unselected_legacy_input_omits_only_the_broken_mix() {
+    let json = br#"{"Main":{"Controls":[],"CustomSensors":[
+        {"Identifier":"Mix/Test","Name":"Test","SelectedMixFunction":0,"SelectedSensors":[{},{"Identifier":"/gpu-nvidia/0/temperature/0"}]}
+    ],"FanCurves":[{"Name":"Fixed","Percent":45}]}}"#;
+    let result = from_json(json, Some(TEST_BOARD)).unwrap();
+    assert!(result.config.sensors.is_empty());
+    assert_eq!(result.config.profiles.len(), 1);
+    assert!(result.notes.not_carried.iter().any(|n| n.name == "Test"));
 }

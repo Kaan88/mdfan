@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Read older Fan Control `Main` exports and V288 Auto speed limits, keep saved tach wiring on import, and support independent Trigger delays up and down.
+
 - Add timed Trigger, idle/load Auto, multi-input Mix with Sum and Subtract, proportional Sync and Offset, subtracting sensor mixes and `.sensor` files. Curve averages now round down. Existing Auto profiles keep their original controller.
 - Import recognized Fan Control percentage Trigger, Auto, Max mix, Follow offsets and Offset sensors. Report unsupported or unresolved inputs instead of assigning partial mixes.
 

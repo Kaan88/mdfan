@@ -69,6 +69,13 @@ impl FanApp {
             channels: logic::expand_channels(config.channels, self.description()),
             ..config
         };
+        // RPM wiring belongs to the physical header. A paired Fan Control sensor
+        // does not establish that the header actually carries a tach signal.
+        for channel in &mut self.edit.channels {
+            if let Some(saved) = logic::channel_of(&self.saved, usize::from(channel.index)) {
+                channel.tach = saved.tach;
+            }
+        }
         self.cur_profile = 0;
         self.cur_sensor = None;
         self.list_scroll = 0.0;
@@ -404,5 +411,20 @@ mod tests {
         app.do_revert();
         assert_eq!(app.edit, original);
         assert!(!logic::apply_enabled(&app.pending));
+    }
+
+    #[test]
+    fn importing_uses_saved_tach_wiring_by_header_even_when_assignments_change() {
+        let mut saved = Config::example();
+        saved.channels[2].tach = false;
+        saved.channels.swap(0,2);
+        let mut app = FanApp::new(saved.clone(),false,None,Box::new(DemoStatus::new(saved)),None);
+        let mut incoming = Config::example();
+        incoming.channels[2].profile = Some("CPU".into());
+        incoming.channels[3].tach = true;
+        app.stage_import(incoming);
+        assert!(!logic::channel_of(&app.edit,2).unwrap().tach);
+        assert!(logic::channel_of(&app.edit,0).unwrap().tach);
+        assert_eq!(logic::channel_of(&app.edit,2).unwrap().profile.as_deref(),Some("CPU"));
     }
 }

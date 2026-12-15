@@ -60,18 +60,18 @@ Raw temperatures and physical header readings survive an accepted configuration 
 
 ## Import from Fan Control
 
-In **Settings → Configuration → Import from Fan Control…**, select a JSON configuration from Fan Control’s `Configurations` folder. Read both **Carried over** and **Not carried**. **Cancel** preserves existing edits. **Use this** stages the converted configuration in place of pending edits. Inspect sensors, curves, assignments, tach settings and floors, then choose **Apply** or **Revert**. To preserve the existing configuration as another preset, copy it in Configurations first.
+In **Settings → Configuration → Import from Fan Control…**, select a JSON configuration from Fan Control’s `Configurations` folder. Both current `FanControl` and older `Main` layouts are recognized. Read both **Carried over** and **Not carried**. **Cancel** preserves existing edits. **Use this** stages the converted configuration in place of pending edits. Inspect sensors, curves, assignments, tach settings and floors, then choose **Apply** or **Revert**. To preserve the existing configuration as another preset, copy it in Configurations first.
 
 | In the export | What mdfan does |
 |---|---|
 | Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum/subtract mixes and absolute or proportional offsets. File paths, unsupported sources, cycles and dependent curves are reported |
-| Graph, Linear, Flat, Trigger, Auto | Imports recognizable percentage fields. Auto uses mdfan feedback. Flat with explicit hysteresis stays a graph. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
+| Graph, Linear, Flat, Trigger, Auto | Imports recognizable percentage fields. Trigger preserves separate up and down delays. Auto uses mdfan feedback. Flat with explicit hysteresis stays a graph. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
 | Directional hysteresis, delays, ignore at limits | Imports supported response fields and uses mdfan’s sustained-window behavior |
 | Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
 | Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Whole-point or proportional Follow offsets become Sync curves before floors. Reassigning the original header later does not retarget the Sync |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
 | Curve mixes | Imports confirmed Max (function 0), including nested mixes. Other function IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
-| Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
+| Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. The window keeps saved tach settings by physical header. New headers default to tach enabled |
 
 ## Engine, tray and recovery
 

@@ -29,7 +29,7 @@ impl FanApp {
         let (curve, points) = match choice {
             1 => (Curve::Flat, vec![(0.0, 60)]),
             2 => (Curve::Linear, vec![(35.0, 30), (85.0, 100)]),
-            3 => (Curve::Trigger { response: 1 }, vec![(45.0, 35), (65.0, 85)]),
+            3 => (Curve::Trigger { response: 1, response_down: None }, vec![(45.0, 35), (65.0, 85)]),
             4 => (
                 Curve::Load {
                     step: 2,
@@ -123,8 +123,11 @@ impl FanApp {
             self.nums[T::CurveValue(i).num_slot().unwrap()].nf =
                 NumberField::new(low, high, step, value).decimals(decimals);
         };
-        if let Curve::Trigger { response } | Curve::Load { response, .. } = profile.curve {
+        if let Curve::Trigger { response, .. } | Curve::Load { response, .. } = profile.curve {
             number(4, 0., 60., 1., response.into(), 0);
+        }
+        if let Curve::Trigger { response, response_down } = profile.curve {
+            number(5, 0., 60., 1., response_down.unwrap_or(response).into(), 0);
         }
         if let Curve::Load { step, deadband, .. } = profile.curve {
             number(5, 1., 100., 1., step.into(), 0);
@@ -153,7 +156,14 @@ impl FanApp {
         }
         if i >= 4 {
             match (&mut p.curve, i) {
-                (Curve::Trigger { response } | Curve::Load { response, .. }, 4) => *response = value as u8,
+                (Curve::Trigger { response, response_down }, 4 | 5) => {
+                    let down = if i == 5 { value as u8 } else { response_down.unwrap_or(*response) };
+                    if i == 4 {
+                        *response = value as u8;
+                    }
+                    *response_down = (down != *response).then_some(down);
+                }
+                (Curve::Load { response, .. }, 4) => *response = value as u8,
                 (Curve::Load { step, .. }, 5) => *step = value as u8,
                 (Curve::Load { deadband, .. }, 6) => *deadband = value as u8,
                 _ => {}
@@ -260,7 +270,7 @@ impl Fields {
                 *r = Rect::new(x + i as f32 * ((area.w - 40.0) / 4.0).min(170.0), y, 94.0, 30.0);
             }
             if matches!(curve, Curve::Trigger { .. } | Curve::Load { .. }) {
-                let n = if matches!(curve, Curve::Load { .. }) { 3 } else { 1 };
+                let n = if matches!(curve, Curve::Load { .. }) { 3 } else { 2 };
                 for j in 0..n {
                     self.values[4 + j] = Rect::new(x + j as f32 * 150., y + 68., 100., 30.);
                 }
@@ -320,7 +330,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret: bool, f
     };
     let composed = curve.composed();
     let linear = matches!(curve, Curve::Linear);
-    let labels = if matches!(curve, Curve::Trigger { .. }) {
+    let trigger = matches!(curve, Curve::Trigger { .. });
+    let labels = if trigger {
         [low, "Low duty", high, "High duty"]
     } else {
         [low, "Minimum duty", high, "Maximum duty"]
@@ -345,6 +356,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret: bool, f
             r,
             if i < 4 {
                 labels[i]
+            } else if trigger {
+                ["Delay up", "Delay down"][i - 4]
             } else {
                 ["Response", "Step", "Deadband"][i - 4]
             },
@@ -354,7 +367,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret: bool, f
             p,
             &pal,
             r,
-            if i == 4 {
+            if i == 4 || (i == 5 && trigger) {
                 "s"
             } else if sync || i % 2 == 1 {
                 "%"

@@ -6,6 +6,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Export {
+    #[serde(alias = "Main")]
     pub fan_control: Setup,
     #[serde(default)]
     pub sensors: Inventory,
@@ -44,20 +45,23 @@ impl Inventory {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Source {
+    // Older exports can contain an empty selection ({}). Never resolve it.
+    #[serde(default)]
     pub identifier: String,
-    #[serde(alias = "Name")]
+    pub name: Option<String>,
     pub nick_name: Option<String>,
 }
 
 impl Source {
     pub fn name(&self) -> &str {
-        label(self.nick_name.as_deref(), &self.identifier)
+        label(self.nick_name.as_deref(), label(self.name.as_deref(), &self.identifier))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Sensor {
+    pub name: Option<String>,
     pub identifier: String,
     pub nick_name: Option<String>,
     pub selected_temp_source: Option<Source>,
@@ -72,7 +76,7 @@ pub(super) struct Sensor {
 
 impl Sensor {
     pub fn name(&self) -> &str {
-        label(self.nick_name.as_deref(), &self.identifier)
+        label(self.nick_name.as_deref(), label(self.name.as_deref(), &self.identifier))
     }
 }
 
@@ -85,7 +89,9 @@ pub(super) struct Curve {
     pub points: Option<Vec<String>>,
     pub minimum_temperature: Option<f32>,
     pub maximum_temperature: Option<f32>,
+    #[serde(alias = "MinFanSpeed")]
     pub minimum_fan_speed: Option<f64>,
+    #[serde(alias = "MaxFanSpeed")]
     pub maximum_fan_speed: Option<f64>,
     pub percent: Option<f64>,
     pub selected_control: Option<Source>,
@@ -100,6 +106,7 @@ pub(super) struct Curve {
     #[serde(alias = "DeadBand", alias = "SelectedDeadband", alias = "SelectedDeadBand")]
     pub deadband: Option<f64>,
     pub response_time: Option<f64>,
+    pub response_time_config: Option<Hysteresis>,
     pub selected_offset: Option<f64>,
     pub proportional: Option<bool>,
     pub hysteresis_config: Option<Hysteresis>,

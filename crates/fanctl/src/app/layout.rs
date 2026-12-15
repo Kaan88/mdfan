@@ -657,7 +657,10 @@ impl Layout {
             }
             self.c_name[i] = Rect::new(cols.name_x, row_cy - 15.0, cols.name_w, 30.0);
             if first {
-                self.c_profile[i] = Rect::new(cols.prof_x, row_cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
+                let n = app.edit.fan_group(i as u8).map_or(1, |g|
+                    self.f_visible.clone().filter(|&j| g.members.contains(&(self.order[j] as u8))).count());
+                let cy = row_cy + (n-1) as f32 * row_h * 0.5 + if n > 1 { 9.0 } else { 0.0 };
+                self.c_profile[i] = Rect::new(cols.prof_x, cy - DROPDOWN_H / 2.0, cols.prof_w, DROPDOWN_H);
             }
             self.c_min[i] = Rect::new(cols.min_x, row_cy - 15.0, cols.min_w, 30.0);
             self.c_tach[i] = Rect::new(cols.tach_x + (cols.tach_w - check_w) / 2.0, row_cy - 14.0, check_w, 28.0);

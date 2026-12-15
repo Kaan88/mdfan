@@ -133,13 +133,12 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         app.draw_text(p, T::ChanName(index), l.c_name[i], caret_on, window_focused, !used);
 
         // Profile drop-down ("BIOS control" when unused).
-        if let Some(group) = app.edit.fan_group(index) {
-
-            if l.c_profile[i].w == 0.0 {
-                p.text(Face::Ui,12.0,cols.prof_x+8.0,row_cy,group.name.as_deref().unwrap_or_default(),pal.text,cols.prof_w-8.0);
-            }
-        }
         if l.c_profile[i].w > 0.0 {
+            if l.c_profile[i].cy() > row_cy + 1.0
+                && let Some(group) = app.edit.fan_group(index) {
+                let label = group.name.as_deref().unwrap_or_default();
+                p.text(Face::Semibold, 12.0, cols.prof_x+3.0, l.c_profile[i].y-11.0, label, pal.text, cols.prof_w-6.0);
+            }
             let dd_look = app.dropdown_look(T::ChanProfile(index), l.c_profile[i], window_focused, false);
             draw_dropdown(p, &pal, l.c_profile[i], &app.dds[6 + i], dd_look);
         }

@@ -1736,6 +1736,9 @@ impl FanApp {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
         }
+        if self.page == Page::Sensors && self.history.menu.is_some() {
+            return history::series_event(self, cx, layout, e);
+        }
         if let Some(picker) = &mut self.group_color {
             use mdshared_ui::colour_picker::Confirmation;
             let id = picker.source;
@@ -1752,9 +1755,6 @@ impl FanApp {
             }
             cx.request_redraw_all();
             return !matches!(e, Event::Focus(_) | Event::Scale(_) | Event::PressLost { .. });
-        }
-        if self.page == Page::Sensors && self.history.menu.is_some() {
-            return history::series_event(self, cx, layout, e);
         }
         // An open drop-down takes the event before anything else, so a press or wheel over its
         // list never reaches a control under it (rule 5).
@@ -2635,12 +2635,12 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
-        if let Some(picker) = &mut self.group_color {
-            picker.draw(p, &self.pal, layout.swatch[picker.source as usize], page, self.high_contrast);
-        }
         if let Some(menu) = &mut self.history.menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw_in(p, &self.pal, page);
+        }
+        if let Some(picker) = &mut self.group_color {
+            picker.draw(p, &self.pal, layout.swatch[picker.source as usize], page, self.high_contrast);
         }
         if let Some(mut dialog) = self.import_dialog.take() {
             dialog.draw(p, self, page, window_focused);

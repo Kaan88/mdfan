@@ -305,7 +305,7 @@ impl DemoStatus {
                 name => sensors.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
             }
             .unwrap_or(FAILSAFE);
-            let floor = f32::from(channel.min_duty.max(header.min_duty()));
+            let floor = f32::from(channel.min_duty.max(header.configured(Some(channel)).min_duty()));
             let target = duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0);
             if self.applied[index].is_nan() {
                 self.applied[index] = target;

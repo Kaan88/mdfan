@@ -213,9 +213,16 @@ pub struct Channel {
     /// Positive commands below this value request a stop.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stop_duty: u8,
+    /// Explicit hardware declaration for a dual-purpose fan/pump connector only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub case_fan: bool,
     /// Whether the connected fan provides a speed signal. Omitted means true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub tach: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -426,6 +433,10 @@ impl Config {
             if std::mem::replace(&mut seen[index], true) {
                 errors.push(format!("channel index {} is listed twice", channel.index));
             }
+            let header = board.and_then(|b| b.headers.get(index));
+            if channel.case_fan && header.is_some_and(|h| h.role != HeaderRole::FanOrPump) {
+                errors.push(format!("channel {name}: case_fan requires a dual-purpose fan/pump header"));
+            }
             if channel.start_duty > 100 || channel.stop_duty > 100 {
                 errors.push(format!("channel {name}: start_duty and stop_duty must be in 0-100"));
             }
@@ -436,7 +447,7 @@ impl Config {
                 if !profiles.contains_key(profile.as_str()) {
                     errors.push(format!("channel \"{}\" uses unknown profile \"{}\"", name, shown(profile)));
                 }
-                let floor = board.and_then(|board| board.headers.get(index)).map_or(0, |header| header.min_duty());
+                let floor = header.map_or(0, |h| h.configured(Some(channel)).min_duty());
                 if channel.min_duty < floor {
                     errors.push(format!("the pump channel needs min_duty of at least {floor}"));
                 }
@@ -457,7 +468,7 @@ impl Config {
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
-            start_duty: 0, stop_duty: 0,
+            start_duty: 0, stop_duty: 0, case_fan: false,
             tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
@@ -531,7 +542,7 @@ impl Config {
             channels: board.headers.iter().take(CHANNEL_COUNT).enumerate().map(|(index, header)| {
                 let (profile, min_duty) = match header.role {
                     HeaderRole::Cpu => (Some("CPU"), 30),
-                    HeaderRole::Pump => (Some("Pump"), 60),
+                    HeaderRole::Pump | HeaderRole::FanOrPump => (Some("Pump"), 60),
                     HeaderRole::System => (None, 0),
                 };
                 Channel {
@@ -539,7 +550,7 @@ impl Config {
                     name: header.name.into(),
                     profile: profile.map(str::to_owned),
                     min_duty,
-                    start_duty: 0, stop_duty: 0,
+                    start_duty: 0, stop_duty: 0, case_fan: false,
                     tach: true,
                 }
             }).collect(),

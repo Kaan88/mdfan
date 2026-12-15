@@ -57,6 +57,7 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 | Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Unsupported offset or proportional Follow assignments stay on BIOS control |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
 | RPM-based, mix-of-curves, Trigger or Auto curves | Unsupported. Temperature mixes are a separate supported sensor feature |
+| Dual-purpose fan/pump connector | Defaults to pump protection. For a confirmed case fan, use **Find my fans**, check **Case fan only (allows fan stop)**, select a profile and review the minimum on Fans before applying |
 | Start and Stop | Imports per-header percentages rounded up. Start lasts one poll. Minimum duty and pump floors still apply |
 | A maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. Imported channels start with tach enabled |
 

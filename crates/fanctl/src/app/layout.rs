@@ -622,7 +622,7 @@ impl Layout {
             self.c_reading[i] = logic::reading_rect(&cols, Rect::new(left, row_top, width, row_h));
             self.c_identify[i] =
                 driven[i].then(|| logic::identify_rect(&cols, row_cy, button_w)).flatten();
-            if headers[i].min_duty() > 0 {
+            if headers[i].configured(logic::channel_of(&app.edit, i)).min_duty() > 0 {
                 let free = self.c_identify[i].map_or(cols.tach_x, |r| r.x);
                 if note_x + note_w < free - 8.0 {
                     self.c_pump_chip[i] = Some(Rect::new(note_x, row_cy - 10.0, note_w, 20.0));
@@ -666,6 +666,7 @@ impl Layout {
             T::SetupName => self.setup.name,
             T::SetupProfile => self.setup.profile,
             T::SetupTach => self.setup.tach,
+            T::SetupCaseFan => self.setup.case_fan,
             T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),

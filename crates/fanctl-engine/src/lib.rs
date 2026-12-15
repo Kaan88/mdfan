@@ -255,7 +255,7 @@ impl Engine {
             };
             channels[index] = Some(ChannelState::new(
                 profile_index,
-                channel.min_duty.max(headers.map_or(0, |headers| headers[index].min_duty())),
+                channel.min_duty.max(headers.map_or(0, |headers| headers[index].configured(Some(channel)).min_duty())),
                 channel.start_duty,
                 channel.stop_duty,
                 &profiles[profile_index],
@@ -570,7 +570,7 @@ mod tests {
                 name: "fan1".into(),
                 profile: Some("Test Profile".into()),
                 min_duty: 0,
-                start_duty: 0, stop_duty: 0,
+                start_duty: 0, stop_duty: 0, case_fan: false,
                 tach: true,
             }],
         })
@@ -1403,9 +1403,9 @@ mod tests {
                 function: Function::default(),
             }],
             channels: vec![
-                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, tach: true },
-                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, stop_duty: 0, tach: true },
-                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, tach: true },
+                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
+                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
+                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
             ],
         };
         let mut runner = Runner::new(&config);
@@ -1432,7 +1432,7 @@ mod tests {
                 speed_profile: vec![(0.0, 0), (150.0, 0)],
                 function: Function::default(),
             }],
-            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, tach: true }],
+            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, case_fan: false, tach: true }],
         };
         let mut runner = Runner::new(&config);
         assert!(runner.tick(Some(20.0), None).channels[0].write);

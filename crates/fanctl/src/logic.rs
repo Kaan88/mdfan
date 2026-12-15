@@ -1092,7 +1092,7 @@ fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
     for (index, row) in rows.iter().enumerate() {
         if status.channels[index].stalled == 1 {
             first.get_or_insert(index);
-            pump |= live.headers[index].role == HeaderRole::Pump;
+            pump |= live.headers[index].configured(channel_of(live.config, index)).role == HeaderRole::Pump;
             names.push(row.name.as_str());
         }
     }
@@ -1414,16 +1414,17 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     for index in 0..CHANNEL_COUNT {
         let cell = |config: &Config| {
             channel_of(config, index).map_or(
-                (spare_name(index), None, 0, true),
-                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach),
+                (spare_name(index), None, 0, true, false),
+                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach, c.case_fan),
             )
         };
-        let (saved_name, saved_profile, saved_min, saved_tach) = cell(saved);
-        let (edit_name, edit_profile, edit_min, edit_tach) = cell(edit);
+        let (saved_name, saved_profile, saved_min, saved_tach, saved_case) = cell(saved);
+        let (edit_name, edit_profile, edit_min, edit_tach, edit_case) = cell(edit);
         let count = u32::from(saved_name != edit_name)
             + u32::from(saved_profile != edit_profile)
             + u32::from(saved_min != edit_min)
-            + u32::from(saved_tach != edit_tach);
+            + u32::from(saved_tach != edit_tach)
+            + u32::from(saved_case != edit_case);
         if count > 0 {
             let name = if edit_name.is_empty() { spare_name(index) } else { edit_name };
             edits.push(PendingEdit { page: Page::Fans, phrase: format!("to {name}"), changes: count, fans: None });
@@ -1961,7 +1962,7 @@ pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescripti
         for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
             if channels.iter().all(|channel| channel.index != index) {
-                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, tach: true });
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true });
             }
         }
     }

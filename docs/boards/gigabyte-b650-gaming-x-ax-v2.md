@@ -23,8 +23,14 @@ Do not reuse it for V2. Verify labels against the board before enabling writes.
 | 0 | CPU_FAN | CPU | Yes |
 | 1 | SYS_FAN1 | System | Yes |
 | 2 | SYS_FAN2 | System | Yes |
-| 3 | SYS_FAN3_PUMP | Pump, 50% minimum | Yes |
+| 3 | SYS_FAN3_PUMP | Fan or pump, 50% minimum by default | Yes |
 | 4 | CPU_OPT | Secondary CPU fan | Yes |
+
+For a confirmed case fan on SYS_FAN3_PUMP, use **Find my fans** and select
+**Case fan only (allows fan stop)** before assigning the desired profile.
+Imports never infer the device from fan names or calibration data. An imported
+profile with a minimum below 50% remains unassigned on this connector until
+reviewed. The diagnostic CLI always enforces the pump floor.
 
 CPU_OPT can also carry a pump. Confirm its use before enabling control.
 Channel 5 is outside the board table.

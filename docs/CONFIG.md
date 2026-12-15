@@ -78,6 +78,7 @@ ignore_hysteresis_at_limits = true
 | `index` | Required | Integer 0–15, in chip order. Use a physical index from the [board table](boards/msi-mpg-z790-carbon-wifi.md). Board-aware validation rejects indices beyond the physical headers |
 | `name` | Required | Display name |
 | `profile` | Omitted | Name of an existing profile. Leave the key out for BIOS control |
+| `case_fan` | false | Only for dual-purpose fan/pump headers. Set true only after verifying a case fan is connected. This permits duty below 50% including stop. Dedicated pump headers reject this setting |
 | `start_duty` | 0 | Minimum duty for the first poll when starting from zero, integer 0–100. Returns to the curve on the next poll |
 | `stop_duty` | 0 | Commands below this percentage request zero before enforcing minimum and pump floors, integer 0–100 |
 | `min_duty` | 0 | Minimum commanded duty in percent, integer 0–100. A pump with an assigned profile requires at least 50 |

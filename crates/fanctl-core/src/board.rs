@@ -6,6 +6,8 @@ use crate::config::{CHANNEL_COUNT, Channel, PUMP_MIN_DUTY};
 pub enum HeaderRole {
     Cpu,
     Pump,
+    /// Dual-purpose connector. Treat as a pump until explicitly assigned a case fan.
+    FanOrPump,
     System,
 }
 
@@ -22,8 +24,15 @@ impl Header {
         self.has_tach && channel.is_none_or(|channel| channel.tach)
     }
 
+    pub fn configured(mut self, channel: Option<&Channel>) -> Self {
+        if self.role == HeaderRole::FanOrPump {
+            self.role = if channel.is_some_and(|c| c.case_fan) { HeaderRole::System } else { HeaderRole::Pump };
+        }
+        self
+    }
+
     pub fn min_duty(self) -> u8 {
-        if self.role == HeaderRole::Pump {
+        if matches!(self.role, HeaderRole::Pump | HeaderRole::FanOrPump) {
             PUMP_MIN_DUTY
         } else {
             0
@@ -98,7 +107,7 @@ pub static BOARDS: &[BoardDescription] = &[BoardDescription {
         Header { name: "CPU_FAN", has_tach: true, role: HeaderRole::Cpu },
         Header { name: "SYS_FAN1", has_tach: true, role: HeaderRole::System },
         Header { name: "SYS_FAN2", has_tach: true, role: HeaderRole::System },
-        Header { name: "SYS_FAN3_PUMP", has_tach: true, role: HeaderRole::Pump },
+        Header { name: "SYS_FAN3_PUMP", has_tach: true, role: HeaderRole::FanOrPump },
         Header { name: "CPU_OPT", has_tach: true, role: HeaderRole::Cpu },
     ],
 }];

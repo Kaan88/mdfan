@@ -676,7 +676,8 @@ impl<B: Board> Daemon<B> {
             }
             let duty = if identifying { Some(100) } else { command.applied_duty };
             let Some(duty) = duty else { continue };
-            let raw = duty_to_raw(header, duty);
+            let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
+            let raw = duty_to_raw(header.configured(configured), duty);
             let manual = snapshot.and_then(|s| s.channels[channel].manual);
             let taken = self.is_taken(channel);
             if !taken || manual == Some(false) {
@@ -733,7 +734,7 @@ impl<B: Board> Daemon<B> {
             watch.taken_at.get_or_insert(now);
             if watch.observe(now, rpm, duty, identifying == Some(channel)) {
                 let alert = StallAlert {
-                    pump: header.role == HeaderRole::Pump,
+                    pump: header.configured(configured).role == HeaderRole::Pump,
                     fan: configured.unwrap().name.clone(),
                 };
                 (self.log)(&format!("{}: {} ({})", alert.title(), alert.fan, header.name));
@@ -803,7 +804,7 @@ impl<B: Board> Daemon<B> {
         let headers = self.description.map_or(&[][..], |board| board.headers);
         let mut order: Vec<usize> = (0..CHANNEL_COUNT).collect();
         order.sort_by_key(|&channel| match headers.get(channel).map(|header| header.role) {
-            Some(HeaderRole::Cpu | HeaderRole::Pump) => 0,
+            Some(HeaderRole::Cpu | HeaderRole::Pump | HeaderRole::FanOrPump) => 0,
             _ => 1,
         });
         loop {
@@ -1527,6 +1528,25 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_case_fan_on_a_dual_header_can_stop() {
+        let id = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let mut cfg = Config::generic_for(id.description.unwrap());
+        cfg.channels.retain(|ch| ch.index == 3);
+        cfg.channels[0].case_fan = true;
+        cfg.channels[0].profile = Some("Case".into());
+        cfg.channels[0].min_duty = 0;
+        cfg.channels[0].stop_duty = 60;
+        cfg.validate_for_board(id.description).unwrap();
+        let now = Instant::now();
+        let mut daemon = Daemon::new(warm(), &id, cfg, 0, None, now, quiet);
+        let status = daemon.tick(now, 0, None);
+        assert_eq!(status.channels[3].applied_duty, 0.0);
+        assert_eq!(daemon.board.ops, [Op::Take(3), Op::Write(3, 0)]);
+        daemon.shutdown("test exit");
+        assert!(matches!(daemon.board.ops.last(), Some(Op::Restore(3, _))));
+    }
+
+    #[test]
     fn the_last_channel_can_be_a_pump() {
         use fanctl_core::board::HeaderRole;
         use fanctl_core::config::Channel;
@@ -1544,7 +1564,7 @@ mod tests {
         let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
         let mut config = Config::example();
         config.channels = vec![Channel {
-            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, stop_duty: 0, tach: true,
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true,
         }];
         let now = Instant::now();
         let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);

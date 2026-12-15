@@ -1895,7 +1895,7 @@ fn every_header_gets_an_entry_to_edit() {
         name: "Rear".into(),
         profile: None,
         min_duty: 0,
-        start_duty: 0, stop_duty: 0,
+        start_duty: 0, stop_duty: 0, case_fan: false,
         tach: true,
     }], Some(TEST_BOARD));
     assert_eq!(spare.len(), TEST_BOARD.headers.len());

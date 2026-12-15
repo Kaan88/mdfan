@@ -321,6 +321,7 @@ fn render(
         let label = match header.role {
             HeaderRole::Cpu => "CPU cooler".into(),
             HeaderRole::Pump => "Pump".into(),
+            HeaderRole::FanOrPump => "Fan / pump".into(),
             HeaderRole::System => {
                 system_number += 1;
                 format!("System {system_number}")

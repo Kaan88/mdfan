@@ -155,6 +155,7 @@ pub enum T {
     SetupName,
     SetupProfile,
     SetupTach,
+    SetupCaseFan,
     ConfigList,
     ConfigName,
     ConfigNew,
@@ -355,7 +356,7 @@ impl T {
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
-            T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
+            T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
@@ -440,7 +441,7 @@ impl T {
                 | T::SetupPrimary
                 | T::SetupNo
                 | T::SetupCancel
-                | T::SetupTach
+                | T::SetupTach | T::SetupCaseFan
                 | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
                 | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
@@ -812,7 +813,7 @@ impl FanApp {
                 .and_then(|name| self.edit.profiles.iter().position(|p| p.name == name))
                 .map_or(0, |k| k + 1);
             self.dds[6 + i] = Dropdown::new(options.clone(), selected);
-            let floor = f64::from(self.headers().get(i).map_or(0, |header| header.min_duty()));
+            let floor = f64::from(self.headers().get(i).map_or(0, |header| header.configured(logic::channel_of(&self.edit, i)).min_duty()));
             self.nums[11 + i].nf = NumberField::new(floor, 100.0, 1.0, min_duty.max(floor));
         }
     }
@@ -1665,6 +1666,7 @@ impl FanApp {
             }
             T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
                 || (self.identify_enabled() && !self.identify_busy()),
+            T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
             T::Apply | T::Revert => !self.pending.is_empty(),
@@ -2054,7 +2056,7 @@ impl FanApp {
             return configurations::BUTTONS.into_iter().find_map(check);
         }
         if self.page == Page::Fans && self.wizard.is_some() {
-            return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach].into_iter().find_map(check);
+            return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
         if let Some(hit) = check(T::FindFans) {
             return Some(hit);
@@ -2229,7 +2231,7 @@ impl FanApp {
                     cx.request_redraw_all();
                 }
             }
-            T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach => {
+            T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach | T::SetupCaseFan => {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
@@ -2567,7 +2569,7 @@ impl FanApp {
             return;
         }
         if self.page == Page::Fans && self.wizard.is_some() {
-            for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
+            for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCaseFan, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
                 if self.enabled(t, layout) {
                     self.focus.add(t);
                 }
@@ -3403,6 +3405,31 @@ mod tests {
         app.settings.scroll = l.window_settings.max_scroll;
         let l = Layout::compute(p, &app, logic::MIN_W, SHORT_H);
         (app, l)
+    }
+
+    #[test]
+    fn dual_header_device_choice_is_visible_and_resets_profile() {
+        let board = fanctl_core::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let cfg = Config::generic_for(board);
+        let mut app = FanApp::new(cfg.clone(), false, None, Box::new(DemoStatus::new(cfg.clone())), None);
+        app.go_to_page(Page::Fans);
+        let mut wizard = crate::wizard::Wizard::new(board.headers, cfg);
+        wizard.index = 3;
+        wizard.step = crate::wizard::Step::Answer { tach: true };
+        app.wizard = Some(wizard);
+        let now = Instant::now();
+        app.setup_press_for_test(T::SetupPrimary, now);
+        let mut bmp = Bitmap::new(logic::MIN_W as u32, logic::MIN_H as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let l = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H);
+        assert!(app.enabled(T::SetupCaseFan, &l));
+        let check = l.rect_of(T::SetupCaseFan).unwrap();
+        assert!(check.x >= l.setup.tach.right() && check.right() <= l.setup.body.right());
+        app.setup_press_for_test(T::SetupCaseFan, now);
+        assert!(app.wizard.as_ref().unwrap().draft.channels[3].case_fan);
+        assert_eq!(app.dds[T::SetupProfile.dd_slot().unwrap()].selected_value(), Some(&0));
+        app.draw_all(&mut p, (logic::MIN_W, logic::MIN_H), false, true, |_, _| {});
     }
 
     #[test]

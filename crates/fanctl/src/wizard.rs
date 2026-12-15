@@ -95,16 +95,31 @@ impl Wizard {
         }
     }
 
+    pub fn dual_purpose(&self) -> bool {
+        self.headers.get(self.index).is_some_and(|h| h.role == HeaderRole::FanOrPump)
+    }
+
+    fn assigned_header(&self) -> Header {
+        self.headers[self.index].configured(logic::channel_of(&self.draft, self.index))
+    }
+
+    pub fn toggle_case_fan(&mut self) {
+        if self.dual_purpose() && matches!(self.step, Step::Assign { .. }) {
+            let channel = self.channel_mut();
+            channel.case_fan = !channel.case_fan;
+        }
+    }
+
     pub fn offers_case(&self) -> bool {
-        self.headers[self.index].role == HeaderRole::System
+        self.assigned_header().role == HeaderRole::System
             && !self.draft.profiles.iter().any(|profile| profile.name.eq_ignore_ascii_case(CASE))
     }
 
     /// The list starts with BIOS, followed by the profiles and, optionally, Create Case.
     pub fn profiles(&self) -> (Vec<(usize, String)>, usize) {
-        let role = match self.headers[self.index].role {
+        let role = match self.assigned_header().role {
             HeaderRole::Cpu => "CPU",
-            HeaderRole::Pump => "Pump",
+            HeaderRole::Pump | HeaderRole::FanOrPump => "Pump",
             HeaderRole::System => CASE,
         };
         // Profile references are case-sensitive: an existing assignment matches exactly. Only
@@ -140,7 +155,7 @@ impl Wizard {
             self.created_case = true;
         }
         let profile = choice.checked_sub(1).and_then(|i| self.draft.profiles.get(i)).map(|p| p.name.clone());
-        let floor = self.headers[self.index].min_duty();
+        let floor = self.assigned_header().min_duty();
         let channel = self.channel_mut();
         if profile.is_some() { channel.min_duty = channel.min_duty.max(floor); }
         channel.name = name.into();
@@ -188,6 +203,34 @@ mod tests {
     }
 
     const IDENTIFY_DURATION: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn only_dual_purpose_headers_accept_an_explicit_case_fan() {
+        let board = fanctl_core::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let mut cfg = Config::generic_for(board);
+        cfg.channels[3].profile = None;
+        cfg.channels[3].min_duty = 0;
+        let mut w = Wizard::new(board.headers, cfg);
+        w.index = 3;
+        w.step = Step::Assign { tach: true };
+        assert_eq!(w.assigned_header().min_duty(), 50);
+        w.toggle_case_fan();
+        assert_eq!(w.assigned_header().min_duty(), 0);
+        w.assign("Side", 3);
+        assert_eq!(w.draft.channels[3].min_duty, 0);
+        let text = w.draft.to_toml();
+        let loaded = Config::from_toml_for_board(&text, Some(board)).unwrap();
+        assert!(loaded.channels[3].case_fan);
+        w.index = 3;
+        w.step = Step::Assign { tach: true };
+        w.toggle_case_fan();
+        w.assign("Pump", 2);
+        assert_eq!(w.draft.channels[3].min_duty, 50);
+        let mut fixed = Config::generic_for(MSI_MPG_Z790_CARBON_WIFI);
+        fixed.channels[1].case_fan = true;
+        assert!(fixed.validate_for_board(Some(MSI_MPG_Z790_CARBON_WIFI)).is_err());
+        assert_eq!(MSI_MPG_Z790_CARBON_WIFI.headers[1].configured(Some(&fixed.channels[1])).min_duty(), 50);
+    }
 
     #[test]
     fn walks_every_header_and_builds_a_pending_config() {

@@ -357,7 +357,7 @@ fn import_controls(
             min_duty: minimum_percent(control.minimum_percent.unwrap_or(0.0)).unwrap_or(0),
             profile: None,
             start_duty: 0,
-            stop_duty: 0,
+            stop_duty: 0, case_fan: false,
             tach: true,
         };
         let assignment = (|| {

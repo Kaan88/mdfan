@@ -29,6 +29,7 @@ mod overview;
 mod sensors;
 mod tray_settings;
 mod setup;
+mod start_stop;
 mod settings;
 mod ui;
 
@@ -162,6 +163,10 @@ pub enum T {
     ChanName(u8),
     ChanProfile(u8),
     ChanMin(u8),
+    StartStop,
+    StartDuty(u8),
+    StartDuration(u8),
+    StopDuty(u8),
     NoTach(u8),
     Identify(u8),
     FindFans,
@@ -211,8 +216,10 @@ pub enum T {
 const RESPONSE: [T; 8] =
     [T::DevUp, T::DelayUp, T::StepUp, T::DevDown, T::DelayDown, T::StepDown, T::SkipUp, T::SkipDown];
 /// Every number field: the point editor's two, the response's eight, the sensor's window, and
-/// each header's minimum.
-const NUMBERS: [T; 19 + CHANNEL_COUNT] = {
+/// each header's minimum and start/stop settings, curve values and sign-in delay.
+const START_BASE: usize = 19 + CHANNEL_COUNT;
+const NUMBER_COUNT: usize = START_BASE + 3 * CHANNEL_COUNT;
+const NUMBERS: [T; NUMBER_COUNT] = {
     let fixed = [
         T::PointTemp,
         T::PointDuty,
@@ -226,7 +233,7 @@ const NUMBERS: [T; 19 + CHANNEL_COUNT] = {
         T::SkipDown,
         T::SensorWindow,
     ];
-    let mut targets = [T::ChanMin(0); 19 + CHANNEL_COUNT];
+    let mut targets = [T::ChanMin(0); NUMBER_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
@@ -236,11 +243,18 @@ const NUMBERS: [T; 19 + CHANNEL_COUNT] = {
         targets[i] = T::ChanMin((i - fixed.len()) as u8);
         i += 1;
     }
-    while i + 1 < targets.len() {
+    while i + 1 < START_BASE {
         targets[i] = T::CurveValue(i - 11 - CHANNEL_COUNT);
         i += 1;
     }
     targets[i] = T::SignInSeconds;
+    i = 0;
+    while i < CHANNEL_COUNT {
+        targets[START_BASE + 3 * i] = T::StartDuty(i as u8);
+        targets[START_BASE + 3 * i + 1] = T::StartDuration(i as u8);
+        targets[START_BASE + 3 * i + 2] = T::StopDuty(i as u8);
+        i += 1;
+    }
     targets
 };
 /// Every drop-down, including the profile picker and each header's profile.
@@ -308,7 +322,7 @@ const TEXTS: [T; 4 + CHANNEL_COUNT] = {
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
-const NUM_TIMERS: [&str; 19 + CHANNEL_COUNT] = [
+const NUM_TIMERS: [&str; NUMBER_COUNT] = [
     "curve-point-temp",
     "curve-point-duty",
     "resp-dev-up",
@@ -338,6 +352,22 @@ const NUM_TIMERS: [&str; 19 + CHANNEL_COUNT] = [
     "chan-min-15",
     "curve-low", "curve-low-duty", "curve-high", "curve-high-duty", "curve-response", "curve-step", "curve-deadband",
     "sign-in-seconds",
+    "start-duty-0", "start-duration-0", "stop-duty-0",
+    "start-duty-1", "start-duration-1", "stop-duty-1",
+    "start-duty-2", "start-duration-2", "stop-duty-2",
+    "start-duty-3", "start-duration-3", "stop-duty-3",
+    "start-duty-4", "start-duration-4", "stop-duty-4",
+    "start-duty-5", "start-duration-5", "stop-duty-5",
+    "start-duty-6", "start-duration-6", "stop-duty-6",
+    "start-duty-7", "start-duration-7", "stop-duty-7",
+    "start-duty-8", "start-duration-8", "stop-duty-8",
+    "start-duty-9", "start-duration-9", "stop-duty-9",
+    "start-duty-10", "start-duration-10", "stop-duty-10",
+    "start-duty-11", "start-duration-11", "stop-duty-11",
+    "start-duty-12", "start-duration-12", "stop-duty-12",
+    "start-duty-13", "start-duration-13", "stop-duty-13",
+    "start-duty-14", "start-duration-14", "stop-duty-14",
+    "start-duty-15", "start-duration-15", "stop-duty-15",
 ];
 const TXT_TIMERS: [&str; 4 + CHANNEL_COUNT] = [
     "sensor-name",
@@ -408,7 +438,7 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::StartDuty(_) | T::StartDuration(_) | T::StopDuty(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
@@ -434,6 +464,9 @@ impl T {
             T::SignInSeconds => 18 + CHANNEL_COUNT,
             T::SensorWindow => 10,
             T::CurveValue(i) => 11 + CHANNEL_COUNT + i,
+            T::StartDuty(i) => START_BASE + 3 * usize::from(i),
+            T::StartDuration(i) => START_BASE + 3 * usize::from(i) + 1,
+            T::StopDuty(i) => START_BASE + 3 * usize::from(i) + 2,
             T::ChanMin(i) => 11 + usize::from(i),
             _ => return None,
         })
@@ -502,7 +535,7 @@ impl T {
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
-                | T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..)
+                | T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..)
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
@@ -563,6 +596,7 @@ pub struct FanApp {
     pub status: Option<StatusBlock>,
     fan_scroll: usize,
     organizing: bool,
+    start_stop: bool,
     fan_drag: Option<u8>,
     fan_motion: Option<(u8, Instant, f32, f32)>,
     group_color: Option<color_edit::ColorEdit<u8>>,
@@ -684,6 +718,7 @@ impl FanApp {
             status: None,
             fan_scroll: 0,
             organizing: false,
+            start_stop: false,
             fan_drag: None,
             fan_motion: None,
             group_color: None,
@@ -904,6 +939,7 @@ impl FanApp {
             self.dds[6 + i] = Dropdown::new(options.clone(), selected);
             self.dds[GROUP_SLOT + i] = self.group_picker(i);
             let floor = f64::from(self.headers().get(i).map_or(0, |header| header.configured(logic::channel_of(&self.edit, i)).min_duty()));
+            self.sync_start_stop(i);
             self.nums[11 + i].nf = NumberField::new(floor, 100.0, 1.0, min_duty.max(floor));
         }
     }
@@ -1104,6 +1140,15 @@ impl FanApp {
                         SensorKind::Offset { degrees, .. } => *degrees = v,
                         SensorKind::File { slot } => *slot = v as u8,
                         SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => {}
+                    }
+                }
+            }
+            T::StartDuty(i) | T::StartDuration(i) | T::StopDuty(i) => {
+                if let Some(c) = self.edit.channels.iter_mut().find(|c| c.index == i) {
+                    match t {
+                        T::StartDuty(_) => c.start_duty = v as u8,
+                        T::StartDuration(_) => c.start_duration_ms = v as u32,
+                        _ => c.stop_duty = v as u8,
                     }
                 }
             }
@@ -1475,6 +1520,7 @@ impl FanApp {
             self.fan_motion = None;
             self.sync_channels();
         }
+        self.start_stop = false;
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1886,7 +1932,7 @@ impl FanApp {
             T::AddSource => !self.dds[5].options().is_empty()
                 && r.y >= layout.s_body.y && r.bottom() <= layout.s_body.bottom(),
             T::ChanName(i) if self.organizing => self.edit.fan_group(i).is_some(),
-            T::ChanName(i) | T::ChanMin(i) => {
+            T::ChanName(i) | T::ChanMin(i) | T::StartDuty(i) | T::StartDuration(i) | T::StopDuty(i) => {
                 logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| self.edit.profile_for(c).is_some())
             }
             T::NoTach(i) => self.headers().get(usize::from(i)).is_some_and(|header| header.has_tach),
@@ -2329,7 +2375,7 @@ impl FanApp {
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
-        if let Some(hit) = check(T::OrganizeFans).or_else(|| check(T::FindFans)) {
+        if let Some(hit) = check(T::StartStop).or_else(|| check(T::OrganizeFans)).or_else(|| check(T::FindFans)) {
             return Some(hit);
         }
         if self.page.edits() {
@@ -2524,6 +2570,11 @@ impl FanApp {
                     self.group_color = Some(color_edit::ColorEdit::new(id, color));
                     cx.request_redraw_all();
                 }
+            }
+            T::StartStop => {
+                self.commit_numbers(|t| t.page() == Some(Page::Fans));
+                self.start_stop = !self.start_stop;
+                cx.request_redraw_all();
             }
             T::OrganizeFans => {
                 self.fan_motion = None;
@@ -2897,7 +2948,7 @@ impl FanApp {
             }
             return;
         }
-        stops.extend([T::FindFans,T::OrganizeFans]);
+        stops.extend([T::StartStop,T::OrganizeFans,T::FindFans]);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
@@ -2942,6 +2993,10 @@ impl FanApp {
             Page::Fans => {
                 for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
+                    if self.start_stop {
+                        stops.extend([T::StartDuty(index), T::StartDuration(index), T::StopDuty(index)]);
+                        continue;
+                    }
                     stops.extend([T::MoveFan(index),T::FanGroup(index),T::GroupColor(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
@@ -3707,6 +3762,12 @@ impl FanApp {
     pub fn configuration_action_for_test(&mut self, t: T, option: usize) {
         self.dds[T::ConfigList.dd_slot().unwrap()].select(option);
         self.configuration_action(t);
+    }
+
+    pub fn start_stop_for_test(&mut self) {
+        self.go_to_page(Page::Fans);
+        self.start_stop = true;
+        self.sync_channels();
     }
 
     pub fn setup_press_for_test(&mut self, t: T, now: Instant) {

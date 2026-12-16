@@ -324,6 +324,17 @@ mod render {
                 fans.step_for_test(Some(stalled), now);
                 render(&mut fans, Page::Overview, &format!("overview-stalled{tag}"), dark, &dir, size);
                 render(&mut fans, Page::Fans, &format!("fans-stalled{tag}"), dark, &dir, size);
+                let mut thresholds = fresh_app();
+                for (index, start, duration, stop) in [(2, 38, 1500, 18), (3, 45, 0, 20)] {
+                    let ch = &mut thresholds.edit.channels[index];
+                    ch.min_duty = 0;
+                    ch.start_duty = start;
+                    ch.start_duration_ms = duration;
+                    ch.stop_duty = stop;
+                }
+                thresholds.start_stop_for_test();
+                thresholds.refresh_edits_for_test(now);
+                render(&mut thresholds, Page::Fans, &format!("fans-start-stop{tag}"), dark, &dir, size);
                 setup_shots(&tag, dark, &dir, size);
                 configuration_shots(&store, &tag, dark, &dir, size);
                 render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);

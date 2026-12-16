@@ -50,9 +50,19 @@ Each row corresponds to a physical header. Assign a profile to enable control, e
 
 ![Find my fans review before applying assignments](../crates/fanctl/screenshots/find-fans-summary.png)
 
+## Starting and stopping fans
+
+In **Fans → Start / Stop**, set each assigned header independently, including fans in a group. Select **Done** and **Apply** to save.
+
+- **Start** sets the lowest duty during spin-up when output rises from zero. Set it to zero to disable the boost.
+- **Duration** holds that starting floor for up to 10,000 ms, checked at each poll. Zero keeps the original one-poll behavior. A higher curve request takes effect immediately.
+- **Stop** requests zero below the specified duty. The channel minimum and pump protection still apply. Whether the fan stops at 0% depends on the fan and board.
+
+If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion.
+
 ## Stall alerts
 
-A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. Five seconds of valid positive speed clear an active alert. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
+A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. The zero-RPM timer excludes the configured spin-up interval. Five seconds of valid positive speed or a successful zero-duty command clear an active alert. A lower nonzero command by itself does not clear the warning. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
 
 ## Managing curves and sensors
 
@@ -92,7 +102,7 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
 | Curve mixes | Imports V288 Maximum, Sum, Average, Minimum and Subtract (IDs 0–4), including nested mixes. Subtract keeps the listed order. [Sensor IDs differ](FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Unknown IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
 | Dual-purpose fan/pump connector | Defaults to pump protection. For a confirmed case fan, use **Find my fans**, check **Case fan only (allows fan stop)**, select a profile and review the minimum on Fans before applying |
-| Start and Stop | Imports per-header percentages rounded up. Start lasts one poll. Minimum duty and pump floors still apply |
+| Start and Stop | Imports per-header percentages rounded up. Start defaults to one poll. Duration can be changed after import. Minimum duty and pump floors still apply |
 | A maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. The window keeps saved tach settings by physical header. New headers default to tach enabled |
 
 ## Engine, tray and recovery

@@ -330,9 +330,12 @@ pub struct Channel {
     /// Floor for the duty written, in percent.
     #[serde(default)]
     pub min_duty: u8,
-    /// One-tick boost when leaving zero, before enforcing the header floor.
+    /// Minimum startup duty when leaving zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub start_duty: u8,
+    /// Hold startup duty this many milliseconds. Zero preserves a single tick.
+    #[serde(default, skip_serializing_if = "duration_is_zero")]
+    pub start_duration_ms: u32,
     /// Positive commands below this value request a stop.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stop_duty: u8,
@@ -347,6 +350,8 @@ pub struct Channel {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+fn duration_is_zero(ms: &u32) -> bool { *ms == 0 }
 
 fn is_zero(value: &u8) -> bool {
     *value == 0
@@ -697,6 +702,9 @@ impl Config {
             if channel.case_fan && header.is_some_and(|h| h.role != HeaderRole::FanOrPump) {
                 errors.push(format!("channel {name}: case_fan requires a dual-purpose fan/pump header"));
             }
+            if channel.start_duration_ms > 10_000 {
+                errors.push(format!("channel {name}: start_duration_ms must be in 0-10000"));
+            }
             if channel.start_duty > 100 || channel.stop_duty > 100 {
                 errors.push(format!("channel {name}: start_duty and stop_duty must be in 0-100"));
             }
@@ -773,7 +781,7 @@ impl Config {
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
-            start_duty: 0, stop_duty: 0, case_fan: false,
+            start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false,
             tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
@@ -862,7 +870,7 @@ impl Config {
                     name: header.name.into(),
                     profile: profile.map(str::to_owned),
                     min_duty,
-                    start_duty: 0, stop_duty: 0, case_fan: false,
+                    start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false,
                     tach: true,
                 }
             }).collect(),
@@ -934,6 +942,18 @@ fn check_name(errors: &mut Diagnostics, what: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_duration_defaults_to_one_tick_and_is_bounded() {
+        let mut cfg = Config::example();
+        let text = cfg.to_toml();
+        assert!(!text.contains("start_duration_ms"));
+        assert_eq!(Config::from_toml(&text).unwrap().channels[0].start_duration_ms, 0);
+        cfg.channels[0].start_duration_ms = 10_000;
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        cfg.channels[0].start_duration_ms += 1;
+        assert!(Config::from_toml(&cfg.to_toml()).unwrap_err().contains("start_duration_ms"));
+    }
 
     #[test]
     fn the_published_revision_tells_names_with_identical_settings_apart() {

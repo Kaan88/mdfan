@@ -4,6 +4,9 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Edit start duty, spin-up duration and stop threshold per header in Fans → Start / Stop. Existing profiles keep the one-poll startup pulse.
+- Clear the stalled indicator on an intentional stop and exclude timed spin-up from the zero-RPM alert timer.
+
 - Show the full release changelog in Hub, with a short summary while it loads.
 
 ## 0.3.0 - 2026-12-16

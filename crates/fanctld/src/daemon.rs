@@ -785,6 +785,19 @@ impl<B: Board> Daemon<B> {
                 *watch = StallWatch::default();
                 continue;
             }
+            // A successful stop ends the episode. Missing tach samples, failed writes
+            // and low but nonzero commands cannot clear a latched stall.
+            if self.last_raw[channel] == Some(0) {
+                watch.since = None;
+                watch.stalled = false;
+                self.alerts[channel] = None;
+                continue;
+            }
+            // Exclude only the bounded spin-up interval from zero-RPM timing.
+            if !watch.stalled && self.engine.starting(channel, now.duration_since(self.started).as_secs_f64()) {
+                watch.since = None;
+                continue;
+            }
             let rpm = snapshot.map(|s| &s.channels[channel])
                 .filter(|reading| reading.manual == Some(true)).and_then(|reading| reading.rpm);
             let Some(duty) = prior[channel].zip(self.last_raw[channel]).map(|(before, after)| before.min(after)) else {
@@ -1560,6 +1573,57 @@ mod tests {
     }
 
     #[test]
+    fn only_a_successful_stop_clears_a_stall_without_positive_rpm() {
+        let mut run = Run::new(warm());
+        run.board().stopped = 1;
+        run.ticks(27);
+        assert!(run.daemon.stalls[0].stalled);
+        let now = run.now();
+        let snap = run.board().snapshot();
+        for raw in [None, Some(percent_to_raw(20)), Some(0)] {
+            let before = run.daemon.last_raw;
+            run.daemon.last_raw[0] = raw;
+            run.daemon.check_stalls(now, TEST_BOARD.headers, snap.as_ref(), None, &before);
+            assert_eq!(run.daemon.stalls[0].stalled, raw != Some(0));
+        }
+        assert!(run.daemon.take_stall_alerts()[0].is_none());
+        assert_eq!(run.tick().channels[0].stalled, 0);
+        run.ticks(10);
+        assert_eq!(run.tick().channels[0].stalled, 1);
+        assert!(run.daemon.take_stall_alerts()[0].is_some());
+    }
+
+    #[test]
+    fn a_delayed_restart_excludes_the_start_pulse_from_stall_timing() {
+        let mut cfg = Config::example();
+        cfg.profiles[0].sensor = "cpu_package".into();
+        cfg.profiles[0].curve = fanctl_core::config::Curve::Linear;
+        cfg.profiles[0].function = Default::default();
+        cfg.profiles[0].speed_profile = vec![(40., 0), (60., 35)];
+        cfg.channels[0].min_duty = 0;
+        cfg.channels[0].start_duty = 60;
+        cfg.channels[0].start_duration_ms = 8000;
+        cfg.channels[0].stop_duty = 26;
+        let mut run = Run::with_config(cfg, warm());
+        run.board().cpu = Some(40.);
+        run.board().stopped = 1;
+        run.ticks(30);
+        assert_eq!(run.daemon.last_raw[0], Some(0));
+        run.board().cpu = Some(60.);
+        assert_eq!(run.tick().channels[0].applied_duty, 60.);
+        run.ticks(7);
+        assert_eq!(run.tick().channels[0].applied_duty, 35.);
+        run.ticks(8);
+        assert_eq!(run.tick().channels[0].stalled, 0);
+        assert_eq!(run.tick().channels[0].stalled, 1);
+        assert!(run.daemon.take_stall_alerts()[0].is_some());
+        run.board().cpu = Some(40.);
+        let stopped = run.tick().channels[0];
+        assert_eq!(stopped.applied_duty, 0.);
+        assert_eq!(stopped.stalled, 0);
+    }
+
+    #[test]
     fn a_prewrite_rpm_at_low_duty_does_not_start_the_stall_clock() {
         let mut run = Run::new(warm());
         run.tick();
@@ -1785,7 +1849,7 @@ mod tests {
         let id = BoardIdentity { name: BOARD.name.into(), description: Some(&BOARD) };
         let mut config = Config::example();
         config.channels = vec![Channel {
-            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true,
+            index: 15, name: "PUMP".into(), profile: Some(config.profiles[0].name.clone()), min_duty: 0, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true,
         }];
         let now = Instant::now();
         let mut daemon = Daemon::new(warm(), &id, config, 0, None, now, quiet);

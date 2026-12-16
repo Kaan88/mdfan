@@ -608,15 +608,16 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, focused: bool,
     if let Some(err) = &state.link_error {
         p.text(Face::Ui, 12.0, x, a.about.y + 96.0, err, pal.danger, width);
     }
-    app.draw_number(p, T::SignInSeconds, a.seconds, caret_on, focused, !app.settings_enabled(T::SignInSeconds));
+    app.draw_number(p, T::SignInSeconds, a.seconds, caret_on, focused, !app.enabled(T::SignInSeconds, l));
     p.restore(page_clip);
 }
 
 impl FanApp {
     pub(super) fn query_signin(&mut self, cx: &mut Cx<'_, Message>, change: Option<SignIn>) {
-        if self.settings.demo || self.settings.signin_busy { return; }
-        self.settings.signin_busy = true;
         self.settings.signin_refresh = false;
+        if self.settings.demo || self.settings.signin_busy
+            || (change.is_some() && change == self.settings.signin) { return; }
+        self.settings.signin_busy = true;
         let proxy = cx.proxy();
         if std::thread::Builder::new().name("mdfan-signin".into()).spawn(move || {
             let failed = change.is_some_and(|mode| write_signin(mode).is_err());
@@ -629,6 +630,7 @@ impl FanApp {
     }
 
     pub(super) fn signin_finished(&mut self, actual: Option<SignIn>, failed: bool) {
+        self.settings.signin_refresh = false;
         self.settings.signin_busy = false;
         self.settings.signin = actual;
         self.settings.signin_failed = failed;
@@ -648,14 +650,14 @@ impl FanApp {
     pub(super) fn settings_enabled(&self, t: T) -> bool {
         match t {
             T::InstallUpdate => self.pending.is_empty() && self.wizard.is_none() && self.settings.can_update()
-                && !self.settings.busy && !self.settings.pawnio_busy,
+                && !self.settings.busy && !self.settings.pawnio_busy && !self.settings.signin_busy,
             T::CheckUpdates => self.settings.can_update() && !self.settings.busy && !self.settings.pawnio_busy,
             T::InstallPawnIo => self.pending.is_empty() && self.wizard.is_none() && !self.settings.demo
-                && !self.settings.busy && !self.settings.pawnio_busy
+                && !self.settings.busy && !self.settings.pawnio_busy && !self.settings.signin_busy
                 && self.settings.pawnio.as_ref().and_then(pawnio::Check::offer).is_some(),
             T::AutoUpdates => self.settings.can_update(),
             T::SignIn(_) | T::SignInSeconds | T::SetSignIn => !self.settings.demo
-                && !self.settings.signin_busy && self.settings.signin.is_some()
+                && !self.settings.busy && !self.settings.signin_busy && self.settings.signin.is_some()
                 && self.settings.pawnio_installing.is_none(),
             T::StartEngineOnOpen => !self.settings.demo,
             _ => true,
@@ -981,7 +983,12 @@ mod tests {
         app.store_number(T::SignInSeconds, 81.);
         assert_eq!(signin_status(&app.settings), "After 73 s");
         assert!(app.pending.is_empty());
+        app.settings.busy = true;
+        assert!(!app.settings_enabled(T::SetSignIn));
+        app.settings.busy = false;
+        app.settings.signin_refresh = true;
         app.signin_finished(Some(SignIn::Off), true);
+        assert!(!app.settings.signin_refresh);
         assert!(signin_status(&app.settings).ends_with("Off"));
         assert_eq!(app.settings.prefs.start_engine_on_open, open);
         app.settings.demo = true;

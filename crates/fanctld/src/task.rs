@@ -149,13 +149,18 @@ fn register(exe: &std::path::Path, mode: SignIn) -> Result<(), String> {
     Ok(())
 }
 
-/// Only replace the task definition. Never stop, start or take ownership of hardware here.
-pub fn change_signin(mode: SignIn) -> Result<String, String> {
+fn task_guard() -> Result<std::os::windows::io::OwnedHandle, String> {
     use fanctl_core::object_security::{Created, create_mutex};
-    let Created::New(_guard) = create_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER)
+    let Created::New(guard) = create_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER)
         .map_err(|e| e.to_string())? else {
         return Err("Another maintenance operation is in progress.".into());
     };
+    Ok(guard)
+}
+
+/// Only replace the task definition. Never stop, start or take ownership of hardware here.
+pub fn change_signin(mode: SignIn) -> Result<String, String> {
+    let _guard = task_guard()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let old = signin::read()?.ok_or("The mdfan task is not installed.")?;
     if old != mode {
@@ -171,8 +176,12 @@ fn install_mode(existing: Result<Option<SignIn>, String>) -> Result<SignIn, Stri
 /// First installation defaults to immediate. Setup also calls this on upgrades.
 pub fn install() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mode = install_mode(signin::read())?;
-    register(&exe, mode)?;
+    {
+        // Serialize the read/replace pair, but release maintenance before engine startup.
+        let _guard = task_guard()?;
+        let mode = install_mode(signin::read())?;
+        register(&exe, mode)?;
+    }
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
     let old_pid = crate::shm::Section::latest().map(|block| block.pid);
     schtasks(&["/Run", "/TN", TASK_NAME])?;

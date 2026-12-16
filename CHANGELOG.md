@@ -4,7 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Keep motherboard fan control running if an NVIDIA driver update crashes or stalls GPU monitoring. Retry the GPU worker and recover recorded NVIDIA fan policies before resuming manual control.
+- Keep motherboard fan control running if an NVIDIA driver update crashes or stalls GPU monitoring. Replace even a responsive worker if previously available temperatures stay missing, and recover recorded NVIDIA fan policies before resuming manual control.
 - Restart a crashed fan controller up to three times independently of Task Scheduler. The live engine now requires an administrator-protected installation to launch elevated child processes.
 - Return motherboard headers first on pause, sleep and exit. Report unconfirmed NVIDIA hand-back while paused and refuse maintenance while GPU recovery is pending.
 

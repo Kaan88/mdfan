@@ -205,6 +205,15 @@ mod tests {
             let op = request[0];
             if sampled && op == TEMP {
                 match mode.as_str() {
+                    "transient" => {
+                        sampled = false;
+                        output.write_all(&reply(TEMP, Ok(0))).unwrap();
+                        continue;
+                    }
+                    "missing" => {
+                        output.write_all(&reply(TEMP, Ok(0))).unwrap();
+                        continue;
+                    }
                     "crash" => std::process::exit(0xc0000005u32 as i32),
                     "late" => std::thread::sleep(Duration::from_secs(10)),
                     "wrong" => {
@@ -217,7 +226,7 @@ mod tests {
             let value = match op {
                 TEMP => {
                     sampled = true;
-                    53
+                    if mode == "absent" { 0 } else { 53 }
                 }
                 AUTO => 3,
                 1..=100 if mode == "write-fault" => std::process::exit(17),
@@ -230,7 +239,11 @@ mod tests {
 
     fn fake(mode: &str) -> Link {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        let name = format!("Local\\mdfan-fake-gpu-{}-{mode}", std::process::id());
+        // Multiple tests can run the same fixture mode concurrently.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("Local\\mdfan-fake-gpu-{}-{id}-{mode}", std::process::id());
         let Created::New(lease) = create_mutex(&name).unwrap() else {
             panic!()
         };
@@ -282,6 +295,78 @@ mod tests {
             assert_eq!(gpu.restore().unwrap(), Some(3));
             exited(&gpu.link.take().unwrap().retire());
         }
+    }
+
+    #[test]
+    fn responsive_worker_losing_temperature_is_replaced_after_a_grace_period() {
+        let mut gpu = Gpu {
+            link: Some(fake("missing")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        assert_eq!(gpu.read(now), Some(53.0));
+        gpu.manual(60).unwrap();
+        assert_eq!(gpu.read(now), None);
+        assert!(gpu.manual(60).is_err());
+        assert_eq!(gpu.read(now + Duration::from_millis(1999)), None);
+        assert!(gpu.link.is_some());
+        assert_eq!(gpu.read(now + Duration::from_secs(2)), None);
+        assert!(
+            gpu.link.is_none(),
+            "missing replies must retire the stale worker"
+        );
+        exited(gpu.retiring.as_ref().unwrap());
+        assert!(gpu.stopped());
+        assert_eq!(gpu.owned, 3);
+        assert!(gpu.retry.is_some());
+
+        // A replacement started during the update can also get stuck.
+        gpu.retry = None;
+        gpu.link = Some(fake("absent"));
+        assert_eq!(gpu.restore().unwrap(), Some(3));
+        assert_eq!(gpu.read(now + Duration::from_secs(5)), None);
+        assert!(gpu.link.is_some());
+        assert_eq!(gpu.read(now + Duration::from_secs(7)), None);
+        exited(gpu.retiring.as_ref().unwrap());
+        assert!(gpu.stopped());
+        gpu.retry = None;
+        gpu.link = Some(fake("restored"));
+        assert_eq!(gpu.read(now + Duration::from_secs(10)), Some(53.0));
+        gpu.manual(50).unwrap();
+        assert_eq!(gpu.restore().unwrap(), Some(3));
+        exited(&gpu.link.take().unwrap().retire());
+    }
+
+    #[test]
+    fn a_good_sample_resets_the_missing_reply_timer() {
+        let mut gpu = Gpu {
+            link: Some(fake("transient")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        for second in [0, 3, 6] {
+            let at = now + Duration::from_secs(second);
+            assert_eq!(gpu.read(at), Some(53.0));
+            assert_eq!(gpu.read(at + Duration::from_secs(1)), None);
+            assert!(gpu.link.is_some());
+            assert!(gpu.retry.is_none());
+        }
+        exited(&gpu.link.take().unwrap().retire());
+    }
+
+    #[test]
+    fn no_gpu_at_startup_does_not_spawn_new_workers_forever() {
+        let mut gpu = Gpu {
+            link: Some(fake("absent")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        for seconds in [0, 2, 10, 60, 3600] {
+            assert_eq!(gpu.read(now + Duration::from_secs(seconds)), None);
+            assert!(gpu.link.is_some());
+            assert!(gpu.retry.is_none());
+        }
+        exited(&gpu.link.take().unwrap().retire());
     }
 
     #[test]

@@ -58,6 +58,12 @@ impl GpuTemp {
         }
     }
 
+    /// Release the old NVML reference before loading the driver again.
+    /// Assignment alone initializes the new session before dropping the old one.
+    pub fn reinitialize(&mut self) {
+        reopen(&mut self.nvml, || Self::new().nvml);
+    }
+
     /// Core temperature of GPU device 0 in °C, or `None` when NVML fails.
     pub fn core_temperature(&self) -> Option<u32> {
         let nvml = self.nvml.as_ref()?;
@@ -70,6 +76,11 @@ impl GpuTemp {
     }
 }
 
+fn reopen<T>(session: &mut Option<T>, open: impl FnOnce() -> Option<T>) {
+    drop(session.take());
+    *session = open();
+}
+
 impl Default for GpuTemp {
     fn default() -> Self {
         Self::new()
@@ -78,6 +89,20 @@ impl Default for GpuTemp {
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn retry_releases_the_last_library_reference_before_initializing_again() {
+        use std::rc::Rc;
+        let mut session = Some(Rc::new(()));
+        let old = Rc::downgrade(session.as_ref().unwrap());
+        super::reopen(&mut session, || {
+            assert!(old.upgrade().is_none(), "old NVML session still loaded");
+            Some(Rc::new(()))
+        });
+        assert!(session.is_some());
+        super::reopen(&mut session, || None);
+        assert!(session.is_none());
+    }
+
     #[test]
     fn nvml_uses_the_system_library_path_without_loading_it() {
         let path = super::nvml_path().unwrap();

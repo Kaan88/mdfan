@@ -36,6 +36,8 @@ pub struct Gpu {
     retiring: Option<Child>,
     retry: Option<(Instant, Instant)>,
     missing: bool,
+    had_temperature: bool,
+    empty_since: Option<Instant>,
     fresh: bool,
     urgent_restore: bool,
     owned: u32,
@@ -44,6 +46,7 @@ pub struct Gpu {
 impl Gpu {
     fn failed(&mut self, reason: io::Error) {
         self.fresh = false;
+        self.empty_since = None;
         if let Some(link) = self.link.take() {
             self.retiring = Some(link.retire());
         }
@@ -93,10 +96,28 @@ impl Gpu {
         }
     }
 
-    pub fn read(&mut self, _now: Instant) -> Option<f32> {
+    pub fn read(&mut self, now: Instant) -> Option<f32> {
         self.fresh = false;
         let value = match self.connect() {
-            Ok(true) => self.call(TEMP).ok().filter(|v| (1..=255).contains(v)),
+            Ok(true) => {
+                let sample = self.call(TEMP).ok().filter(|v| (1..=255).contains(v));
+                // A driver replacement can leave a responsive worker permanently
+                // returning no temperature. Give it time for an in-process retry
+                // and automatic fan hand-back before discarding the whole job.
+                // Keep retrying across replacements, but avoid process churn on
+                // machines that have never reported an NVIDIA temperature.
+                if sample.is_none()
+                    && self.link.is_some()
+                    && (self.had_temperature || self.owned != 0)
+                    && now.saturating_duration_since(*self.empty_since.get_or_insert(now))
+                        >= GPU_RETRY_EARLY
+                {
+                    self.failed(io::Error::other(
+                        "GPU temperature still unavailable after retry",
+                    ));
+                }
+                sample
+            }
             Ok(false) => None,
             Err(e) => {
                 self.failed(e);
@@ -104,6 +125,8 @@ impl Gpu {
             }
         };
         if value.is_some() {
+            self.had_temperature = true;
+            self.empty_since = None;
             self.retry = None;
             self.fresh = true;
             if self.missing {
@@ -310,7 +333,7 @@ impl Source {
             .is_none_or(|at| now.duration_since(at) >= gap)
         {
             self.last_init = Some(now);
-            self.nvml = GpuTemp::new();
+            self.nvml.reinitialize();
             if let Some(value) = self.nvml.core_temperature() {
                 self.failing_since = None;
                 return Some(value);

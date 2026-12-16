@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Show the full release changelog in Hub, with a short summary while it loads.
+
 ## 0.3.0 - 2026-12-16
 
 ### Boards and fans

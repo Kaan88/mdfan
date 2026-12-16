@@ -33,6 +33,16 @@ try {
     $package = [regex]::Match($toml, '(?ms)^\[workspace\.package\][^\S\r\n]*\r?\n(.*?)(?=^\[|\z)')
     $version = [regex]::Match($package.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
     if (!(& $script -Version $version)) { throw "CHANGELOG.md has no notes for $version." }
+    $body = "### Changes`n`n- Faster graphs.`n- 0 °C."
+    $log = Write-Log "## 1.0.0`n$body`n## 0.9.0`nOld."
+    $hub = & "$PSScriptRoot/write-hub-notes.ps1" -Version 1.0.0 -Dist $dir -Path $log
+    if ($hub.Notes -cne 'Faster graphs.' -or $hub.NotesFile -cne 'release-notes-1.0.0.md' -or
+        [IO.File]::ReadAllText((Join-Path $dir $hub.NotesFile)) -cne $body) { throw 'Incorrect Hub notes' }
+    $log = Write-Log ("## 1.0.0`n" + ('°' * 32769))
+    try {
+        & "$PSScriptRoot/write-hub-notes.ps1" -Version 1.0.0 -Dist $dir -Path $log
+        throw 'Oversized Hub notes accepted'
+    } catch { if ($_.Exception.Message -notlike '*exceed 64 KiB*') { throw } }
     'Changelog tests passed.'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force

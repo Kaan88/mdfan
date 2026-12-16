@@ -49,8 +49,9 @@ jobs:
           $asset = "mdfan-setup-$version.exe"
           $setup = "$dist/$asset"
           ./tools/make-update-manifest.ps1 -Version $version -Setup $setup -Out "$dist/mdfan-update.txt"
-          ./tools/write-hub-txt.ps1 -App mdfan -Repo mdfan -Version $version `
-            -Notes "mdfan $version for Windows." -Kind setup -Exe mdfan.exe `
+          $hubNotes = ./tools/write-hub-notes.ps1 -Version $version -Dist $dist
+          ./tools/write-hub-txt.ps1 -App mdfan -Repo mdfan -Version $version @hubNotes `
+            -Kind setup -Exe mdfan.exe `
             -Uninstall '{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}_is1' -Wait mdfan.exe `
             -Files @{ Name = $asset; Path = $setup; Role = 'setup'; Scope = 'machine';
                       Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' } -Out "$dist/hub.txt"

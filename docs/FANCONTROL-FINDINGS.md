@@ -204,7 +204,7 @@ second. The V288 test export specifies one second in both directions for Trigger
 | Linear | 1625/1673 | 0 | 70 |
 | Flat | 1672/1693 | 0 | 63 |
 | Trigger | 1643/1673 | 0 | 70 |
-| Auto | 1351/1673 | 0 | 80 |
+| Auto | 1365/1673 | 0 | 80 |
 | Max of Linear and Trigger | 1648/1673 | 0 | 70 |
 | Legacy Auto with the same points | 870/1673 | 3.48 | 80 |
 
@@ -218,5 +218,105 @@ CoolerControl [MixFold at 0d73fb9](https://gitlab.com/coolercontrol/coolercontro
 defines integer averaging, clamped sum and ordered subtraction. The [custom sensor implementation](https://gitlab.com/coolercontrol/coolercontrol/-/blob/0d73fb93b03091b9d83da941d0f299a7a9150182/coolercontrold/daemon/src/repositories/custom_sensors_repo.rs)
 applies scale before offset and reads integer millidegrees for file temperatures. mdfan uses the Fan
 Control Celsius convention, fixed slots and a freshness limit. It does not import arbitrary paths.
-Only curve mix ID 0 is confirmed by the recorded export behavior; other IDs are skipped rather than
-guessed from the different sensor numbering.
+
+## V288 full profile: 27 virtual outputs
+
+[Sanitized test settings](data/fancontrol-v288-full.json) · [Program trace](data/fancontrol-v288-full.csv)
+· [Recorder](../tools/fancontrol-parity-plugin/ParityRig.cs). These are test fixtures, not a loadable hardware profile.
+The trace keeps elapsed time, both scripted inputs, outputs and actual Set counters. It removes wall time
+and excludes the idle tail after 1,673 s. The next sample after 1,672.488 s was at 1673.489 s.
+There are 1,670 rows and 44,759 Set calls. Startup took 3.340 s between the first two samples;
+no subsequent interval during the program exceeded 1.018 s. A was blank on 20 rows
+(1,503.368–1,522.378 s); B stayed valid. A missing Set is not a zero-duty command.
+
+### What the export numbers mean
+
+| ID | Percentage curve mix | Temperature sensor mix |
+|---|---|---|
+| 0 | Maximum | Average |
+| 1 | Sum | Maximum |
+| 2 | Average | Minimum |
+| 3 | Minimum | Sum |
+| 4 | Subtract | Subtract |
+
+To identify operations, compare each recorded curve mix with the same row's recorded members
+(Linear and Trigger for 0; Linear and Flat for 1–4). All five fit 1,649/1,649 complete rows each
+within 0.011 points. The nested maximum also fits. Sensor mixes feed 0–100 identity graphs;
+each fits 1,648/1,648 complete pairs against A and B **two rows earlier**, with the same tolerance.
+These are effective outputs: saturation at 100 does not establish an internal temperature ceiling.
+Subtract behaves as first minus second with negative outputs floored at zero, not absolute difference.
+Ordered subtraction with more than two operands follows CoolerControl MixFold, not a measured V288 result.
+
+- Sync, Sync −8 points and Sync ×1.20 fit the previous Graph output (clipped to 100) on all 1,648
+  comparable rows each. Offset +5 °C and ×0.85 fit A two rows earlier on all 1,648 pairs.
+  The file graph agreed within 0.05 points with A two rows earlier (one-decimal file).
+  The lag includes recorder sequencing; mdfan does not add an artificial delay.
+- Direct Graph matched piecewise interpolation of the previous row's A within 0.031 points on
+  1,649 pairs. Time Average matched a 20-sample rolling mean ending two rows earlier within
+  0.008 points on all 1,610 complete windows. The nested average matched the mean of recorded
+  Time Average, Offset and B from two rows earlier (only B shifted) within 0.008 on 1,648 rows.
+- A first reached 70 °C at 150.475 s on the ramp. Trigger switched at 151.476 s and the separate
+  2/6 s Trigger at 152.476 s. On the drop to 50 °C at 250.535 s they fell at 251.535 and 256.538 s.
+  Keep sustained, cancelable crossings. Graph moved at most +4/−2 points per adjacent populated row;
+  the floor test stayed at or above 45% and moved at most +3/−1. Keep the directional limits and
+  the independent per-header minimum.
+- At 1,513 s, Flat and curve mixes 1–3 still received 37%, and sensor mixes 0–3 followed B.
+  Mix 4 stopped receiving commands in both families. Keep mdfan's full-duty protection for all
+  affected demands, including Flat, negative offsets and minimums, after the raw source grace.
+  A missing file slot fails immediately and a fresh value is usable immediately. A zero Set count
+  alone does not tell us what a physical fan would do.
+- In the ±1 then ±3 °C noise windows (420–500 s), Smoothed Graph made zero changes in both
+  implementations versus 40 each for Direct. Use Smoothed for noise rejection, Direct for fast
+  response. Preserve Linear's endpoint holds and Flat's fixed setpoint subject to safety overrides.
+- Auto used to change 40 times here. With the bounded hold below load it changed 20 times
+  versus V288's 19, and same-row agreement improved from 1,329 to 1,359 of 1,649. On 482 rows
+  at A ≥75 °C it stayed more than five points below V288 on three rows both before and after.
+  It requests maximum immediately on the 50→80 °C step; V288 reached maximum one row later.
+  Keep the exported two-second setting and mdfan feedback. This is not a closed-loop temperature,
+  RPM, overshoot or acoustic measurement.
+- Keep CoolerControl's integer curve average (20 and 37 yield 28 rather than V288's 28.5),
+  capped sum and ordered difference. Preserve fractional sensor averages, separate Delta from
+  Subtract, and use V288's Celsius file units with mdfan's slot and freshness restrictions.
+  CoolerControl's [function processors](https://gitlab.com/coolercontrol/coolercontrol/-/blob/0d73fb93b03091b9d83da941d0f299a7a9150182/coolercontrold/daemon/src/engine/processors/functions.rs)
+  provide the graph response reference; its sensor scale/offset and MixFold sources are linked above.
+  This comparison reads published source, not a live CoolerControl run.
+
+### Same-row engine replay
+
+Run `cargo test -p fanctl-engine replay_v288_full_profile -- --nocapture`. The test maps virtual
+IDs to synthetic input and control slots in memory. It imports Graph and Linear with their own
+rates and reuses a third slot for each other output. File input is reconstructed from A to one
+decimal, not read from disk. It scores actual Set rows without lag correction. 42,411/44,759
+were within five duty points. Shared inputs mean these are not independent trials.
+The worst errors include transition timing and deliberate safety overrides. Neither a good fit
+nor a small median proves identical runtime behavior.
+
+| Output | Sets | Within ±5 points | Median absolute error | Worst absolute error |
+|---|---:|---:|---:|---:|
+| graph | 1649 | 1503 (91.1%) | 0.15 | 65.00 |
+| linear | 1649 | 1601 (97.1%) | 0.00 | 70.00 |
+| flat | 1669 | 1648 (98.7%) | 0.00 | 63.00 |
+| trigger | 1649 | 1619 (98.2%) | 0.00 | 70.00 |
+| auto | 1649 | 1359 (82.4%) | 0.00 | 80.00 |
+| mixcurve | 1649 | 1624 (98.5%) | 0.00 | 70.00 |
+| sync | 1648 | 1460 (88.6%) | 0.16 | 65.00 |
+| offset | 1649 | 1558 (94.5%) | 0.02 | 40.00 |
+| file | 1649 | 1557 (94.4%) | 0.00 | 40.00 |
+| timeavg | 1668 | 1646 (98.7%) | 0.76 | 30.00 |
+| mixsensor | 1669 | 1597 (95.7%) | 0.52 | 46.06 |
+| mixcurve1 | 1669 | 1605 (96.2%) | 0.00 | 63.00 |
+| mixsensor1 | 1669 | 1562 (93.6%) | 0.67 | 46.06 |
+| mixcurve2 | 1669 | 1602 (96.0%) | 0.50 | 63.00 |
+| mixsensor2 | 1669 | 1620 (97.1%) | 0.56 | 46.56 |
+| mixcurve3 | 1669 | 1628 (97.5%) | 0.00 | 63.00 |
+| mixsensor3 | 1669 | 1603 (96.0%) | 0.00 | 46.06 |
+| mixcurve4 | 1649 | 1602 (97.1%) | 0.00 | 63.00 |
+| mixsensor4 | 1649 | 1563 (94.8%) | 0.40 | 83.44 |
+| nested | 1669 | 1504 (90.1%) | 0.00 | 63.00 |
+| syncminus | 1648 | 1460 (88.6%) | 0.16 | 73.00 |
+| syncrel | 1648 | 1426 (86.5%) | 0.00 | 58.00 |
+| trigdual | 1649 | 1614 (97.9%) | 0.00 | 70.00 |
+| floor | 1669 | 1669 (100.0%) | 0.00 | 3.55 |
+| direct | 1649 | 1624 (98.5%) | 0.00 | 65.00 |
+| offsetrel | 1649 | 1558 (94.5%) | 0.50 | 40.50 |
+| nestedavg | 1669 | 1599 (95.8%) | 0.67 | 46.06 |

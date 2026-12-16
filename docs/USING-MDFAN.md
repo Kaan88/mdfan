@@ -70,7 +70,7 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 | Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
 | Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Whole-point or proportional Follow offsets become Sync curves before floors. Reassigning the original header later does not retarget the Sync |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
-| Curve mixes | Imports confirmed Max (function 0), including nested mixes. Other function IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
+| Curve mixes | Imports V288 Maximum, Sum, Average, Minimum and Subtract (IDs 0–4), including nested mixes. Subtract keeps the listed order. [Sensor IDs differ](FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Unknown IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
 | Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. The window keeps saved tach settings by physical header. New headers default to tach enabled |
 
 ## Engine, tray and recovery

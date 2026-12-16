@@ -547,10 +547,21 @@ fn resolve_mixes(
         pending.retain(|&i| {
             let curve = &curves[i];
             let children = curve.selected_fan_curves.as_ref().unwrap();
-            // Fan Control V288: 0 is Max here but Average on sensors (see the plugin trace).
-            if curve.command_mode.unwrap_or(0) != 0 || curve.selected_mix_function != Some(0)
-                || curve.selected_control.is_some() {
-                notes.omitted(&curve.name, "Only verified percentage Max mixes (function 0) can be imported.");
+            // V288 numbers curve functions differently from temperature mixes.
+            // See docs/FANCONTROL-FINDINGS.md and the 27-output virtual-control trace.
+            let (operation, description) = match curve.selected_mix_function {
+                Some(0) => (Operation::Max, "Maximum"),
+                Some(1) => (Operation::Sum, "Sum"),
+                Some(2) => (Operation::Average, "Average"),
+                Some(3) => (Operation::Min, "Minimum"),
+                Some(4) => (Operation::Subtract, "Subtract in listed order"),
+                _ => {
+                    notes.omitted(&curve.name, "Unverified percentage mix function.");
+                    return false;
+                }
+            };
+            if curve.command_mode.unwrap_or(0) != 0 || curve.selected_control.is_some() {
+                notes.omitted(&curve.name, "Mix must use percentage curves, not RPM or Follow.");
                 return false;
             }
             let mut seen = HashSet::new();
@@ -564,10 +575,10 @@ fn resolve_mixes(
             }).collect::<Option<Vec<_>>>() else { return true };
             let mut inputs = inputs.into_iter();
             let name = names.take(&curve.name, "Mix");
-            notes.carried(&curve.name, format!("Maximum of all inputs → {name}"));
+            notes.carried(&curve.name, format!("{description} → {name}"));
             entries[i] = Some(Profile {
                 curve: Kind::Mix { first: inputs.next().unwrap(), second: inputs.next().unwrap(),
-                    extra: inputs.collect(), operation: Operation::Max },
+                    extra: inputs.collect(), operation },
                 name, sensor: String::new(), speed_profile: vec![], function: Function::default(),
             });
             order.push(i);

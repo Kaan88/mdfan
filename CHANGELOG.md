@@ -4,6 +4,9 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Import Fan Control V288 Sum, Average, Minimum and Subtract curve mixes, preserving the order of nested inputs.
+- Filter small temperature fluctuations on idle/load Auto curves with a nonzero deadband below the load zone.
+
 - Read older Fan Control `Main` exports and V288 Auto speed limits, keep saved tach wiring on import, and support independent Trigger delays up and down.
 
 - Add timed Trigger, idle/load Auto, multi-input Mix with Sum and Subtract, proportional Sync and Offset, subtracting sensor mixes and `.sensor` files. Curve averages now round down. Existing Auto profiles keep their original controller.

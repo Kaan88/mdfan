@@ -251,3 +251,174 @@ fn trigger_applies_separate_rise_and_fall_delays() {
     let cfg = typed(Curve::Trigger { response: 0, response_down: Some(2) }, &[(50., 30), (70., 80)]);
     assert_eq!(series(&cfg, &[40., 71., 49., 49., 49.]), [30, 80, 80, 80, 30]);
 }
+
+const FULL_TRACE: &str = include_str!("../../../docs/data/fancontrol-v288-full.csv");
+
+// Map the plugin to synthetic motherboard inputs only inside the test. Keep Graph
+// on 0 for Sync and Linear on 3 for Mix (preserve their exported rates).
+// Reuse 2 for each remaining output. No real hardware is opened.
+fn replay_config(output: &str) -> Config {
+    use fanctl_core::{board::MSI_MPG_Z790_CARBON_WIFI, fancontrol_import::from_json};
+
+    let export = include_str!("../../../docs/data/fancontrol-v288-full.json")
+        .replace(
+            "mdfan parity rig/mdfan-parity/temp/a",
+            "/intelcpu/0/temperature/22",
+        )
+        .replace(
+            "mdfan parity rig/mdfan-parity/temp/b",
+            "/gpu-nvidia/0/temperature/0",
+        )
+        .replace(
+            "mdfan parity rig/mdfan-parity/control/graph",
+            "/lpc/nct6687d/control/0",
+        )
+        .replace(
+            "mdfan parity rig/mdfan-parity/control/linear",
+            "/lpc/nct6687d/control/3",
+        )
+        .replace(
+            &format!("mdfan parity rig/mdfan-parity/control/{output}\""),
+            "/lpc/nct6687d/control/2\"",
+        );
+    // File paths are intentionally not imported. Bind its identity graph to an
+    // in-memory slot after import and supply the recorded temperature each tick.
+    let export = export.replace(
+        "\"SelectedTempSource\":{\"Identifier\":\"File/P File\"",
+        "\"SelectedTempSource\":{\"Identifier\":\"/intelcpu/0/temperature/22\"",
+    );
+    let mut cfg = from_json(export.as_bytes(), Some(MSI_MPG_Z790_CARBON_WIFI))
+        .unwrap()
+        .config;
+    if output == "file" {
+        cfg.sensors.push(CustomSensor {
+            name: "Replay file".into(),
+            kind: SensorKind::File { slot: 1 },
+        });
+        cfg.profiles
+            .iter_mut()
+            .find(|p| p.name == "P Id File")
+            .unwrap()
+            .sensor = "Replay file".into();
+    }
+    cfg.validate().unwrap();
+    cfg
+}
+
+#[test]
+fn replay_v288_full_profile() {
+    let mut lines = FULL_TRACE.lines();
+    let columns: Vec<_> = lines.next().unwrap().split(',').collect();
+    assert_eq!(columns.len(), 57);
+    let rows: Vec<Vec<_>> = lines
+        .map(|line| line.split(',').map(|s| s.parse::<f32>().ok()).collect())
+        .collect();
+    assert_eq!(rows.len(), 1670);
+    assert!(rows.iter().all(|r| r.len() == columns.len()));
+    assert_eq!(rows.iter().filter(|r| r[1].is_none()).count(), 20);
+    let mut total = 0;
+    for i in (3..columns.len()).step_by(2) {
+        let output = columns[i];
+        let cfg = replay_config(output);
+        let channel = match output {
+            "graph" => 0,
+            "linear" => 3,
+            _ => 2,
+        };
+        let mut engine = Engine::new(&cfg);
+        let mut errors = Vec::new();
+        let mut sets = 0;
+        let mut previous: Option<(u8, f32)> = None;
+        let mut changes = [0; 2];
+        let mut below_when_hot = 0;
+        for row in &rows {
+            let mut files = [None; 16];
+            files[0] = row[1].map(|t| (t * 10.).round() / 10.);
+            engine.set_files(files);
+            let result = engine.tick(
+                f64::from(row[0].unwrap()),
+                &Inputs {
+                    cpu_package: row[1],
+                    gpu_core: row[2],
+                },
+            );
+            let duty = result.channels[channel].applied_duty.expect(output);
+            let t = row[0].unwrap();
+            if (output == "file" && row[1].is_none())
+                || ((1506.0..1526.0).contains(&t) && !matches!(output, "floor" | "file"))
+            {
+                assert_eq!(duty, 100, "{output} at {t}");
+            }
+            if output == "floor" {
+                assert!(duty >= 45);
+                if let Some((last, _)) = previous {
+                    assert!((last.saturating_sub(1)..=last + 3).contains(&duty));
+                }
+            }
+            let calls = row[i + 1].unwrap() as usize;
+            assert_eq!(calls, usize::from(row[i].is_some()));
+            if calls > 0 {
+                sets += calls;
+                let reference = row[i].unwrap();
+                if (420.0..500.0).contains(&t)
+                    && let Some((a, b)) = previous
+                {
+                    changes[0] += usize::from(a != duty);
+                    changes[1] += usize::from(b != reference);
+                }
+                previous = Some((duty, reference));
+                if row[1].is_some_and(|x| x >= 75.) && f32::from(duty) + 5. < reference {
+                    below_when_hot += 1;
+                }
+                errors.push((f32::from(duty) - reference).abs());
+            }
+        }
+        errors.sort_by(f32::total_cmp);
+        let within = errors.iter().filter(|&&e| e <= 5.).count();
+        println!(
+            "{output}: {sets} sets, within 5 {within}/{}, median {:.2}, worst {:.2}",
+            errors.len(),
+            errors[errors.len() / 2],
+            errors.last().unwrap()
+        );
+        println!("  noise changes [mdfan, V288] {changes:?}; >5 points below at A >= 75 C: {below_when_hot}");
+        total += sets;
+        // Allow improvements without requiring delayed writes or missing-input behavior.
+        let minimum = match output {
+            "auto" => {
+                assert!(changes[0] <= 20 && below_when_hot <= 3);
+                1359
+            }
+            "graph" => {
+                assert_eq!(changes[0], 0);
+                1503
+            }
+            "floor" => sets,
+            "trigdual" => 1614,
+            "mixcurve" | "mixcurve1" | "mixcurve2" | "mixcurve3" | "mixcurve4" => 1600,
+            "sync" | "syncminus" | "syncrel" => 1426,
+            _ => 1500,
+        };
+        assert!(within >= minimum, "{output}");
+    }
+    assert_eq!(total, 44759);
+}
+
+#[test]
+fn auto_rejects_small_noise_but_tracks_a_ramp_and_immediate_heat() {
+    let mut cfg = typed(
+        Curve::Load {
+            response: 2,
+            step: 2,
+            deadband: 3,
+        },
+        &[(50., 20), (75., 100)],
+    );
+    assert_eq!(
+        series(&cfg, &[60., 61., 59., 60., 61., 62., 80., 100.]),
+        [52, 52, 52, 52, 52, 58, 100, 100]
+    );
+    // A steep curve must not hide a large cooling demand inside a single degree.
+    cfg.profiles[0].speed_profile = vec![(60., 20), (68., 100)];
+    assert_eq!(series(&cfg, &[61., 62.]), [30, 40]);
+}

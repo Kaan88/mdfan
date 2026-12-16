@@ -234,7 +234,19 @@ impl Feedback {
                 let band = high - f64::from(deadband);
                 if temp < band || temp >= high + f64::from(deadband.max(1)) {
                     self.pending = 0;
-                    linear(temp)
+                    let target = linear(temp);
+                    // V288 suppresses ±1 °C noise. Anchor to the last accepted input,
+                    // not the previous sample, so gradual warming still accumulates.
+                    if deadband > 0 && temp > low && temp < band
+                        && let (Some(anchor), Some(old)) = (previous, prior)
+                        && anchor > low && anchor < band && (temp - anchor).abs() <= 1.
+                        && (target - old).abs() <= 4.
+                    {
+                        self.previous = previous;
+                        old
+                    } else {
+                        target
+                    }
                 } else {
                     let old = if previous.is_some_and(|t| t < band) {
                         prior.unwrap_or(min).max(linear(band))

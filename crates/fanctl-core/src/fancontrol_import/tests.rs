@@ -428,3 +428,34 @@ fn unselected_legacy_input_omits_only_the_broken_mix() {
     assert_eq!(result.config.profiles.len(), 1);
     assert!(result.notes.not_carried.iter().any(|n| n.name == "Test"));
 }
+
+#[test]
+fn v288_curve_mix_ids_preserve_operand_order_and_nested_assignments() {
+    // Unlike sensor mixes, curve IDs 1, 2 and 3 mean sum, average and minimum.
+    let json = br#"{"FanControl":{"FanCurves":[
+        {"Name":"Difference","SelectedMixFunction":4,"SelectedFanCurves":[{"Name":"Total"},{"Name":"Low"},{"Name":"A"}]},
+        {"Name":"Total","SelectedMixFunction":1,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"Mean","SelectedMixFunction":2,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"Low","SelectedMixFunction":3,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"RPM","CommandMode":1,"SelectedMixFunction":1,"SelectedFanCurves":[{"Name":"A"},{"Name":"B"}]},
+        {"Name":"Broken","SelectedMixFunction":3,"SelectedFanCurves":[{"Name":"A"},{"Name":"Missing"}]},
+        {"Name":"A","Percent":37},{"Name":"B","Percent":20}],
+        "Controls":[
+          {"Identifier":"/lpc/nct6687d/control/0","Enable":true,"SelectedFanCurve":{"Name":"Difference"}},
+          {"Identifier":"/lpc/nct6687d/control/2","Enable":true,"SelectedFanCurve":{"Name":"RPM"}},
+          {"Identifier":"/lpc/nct6687d/control/3","Enable":true,"SelectedFanCurve":{"Name":"Broken"}}]}}"#;
+    let cfg = from_json(json, Some(TEST_BOARD)).unwrap().config;
+    assert_eq!(cfg.channels[0].profile.as_deref(), Some("Difference"));
+    assert!(cfg.channels[1..].iter().all(|channel| channel.profile.is_none()));
+    for (name, expected) in [
+        ("Total", Operation::Sum),
+        ("Mean", Operation::Average),
+        ("Low", Operation::Min),
+        ("Difference", Operation::Subtract),
+    ] {
+        let profile = cfg.profiles.iter().find(|p| p.name == name).unwrap();
+        assert!(matches!(profile.curve, Kind::Mix { operation, .. } if operation == expected));
+    }
+    assert_eq!(cfg.profiles.last().unwrap().curve.inputs().collect::<Vec<_>>(), ["Total", "Low", "A"]);
+    assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+}

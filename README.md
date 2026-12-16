@@ -77,7 +77,7 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 ![Overview when a header's hand-back could not be confirmed (demo data)](crates/fanctl/screenshots/overview-recovery.png)
 
-On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. Mix can combine several curves; Auto responds to the temperature trend near load. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
+On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. Mix can combine several curves. Fan Control imports support [all five tested mix functions](docs/FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Auto filters small fluctuations below the load zone and responds to the temperature trend near load. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
 
 ## Screenshots
 

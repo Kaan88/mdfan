@@ -86,7 +86,15 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 ![Overview when a header's hand-back could not be confirmed (demo data)](crates/fanctl/screenshots/overview-recovery.png)
 
+## Curves and sensors
+
 On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. Mix can combine several curves. Fan Control imports support [all five tested mix functions](docs/FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Auto filters small fluctuations below the load zone and responds to the temperature trend near load. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
+
+## Temperature tray icons
+
+Open **Sensors → Tray icons** to add individual CPU, GPU or custom
+temperature readings. Choose a color for each, then **Apply**. The engine
+updates the icons while the window is closed. Status warnings take priority over pinned temperatures. See [tray settings](docs/CONFIG.md#temperature-tray-icons).
 
 ## Screenshots
 

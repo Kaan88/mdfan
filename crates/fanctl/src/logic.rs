@@ -338,6 +338,9 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
     if old == to {
         return;
     }
+    for pin in &mut config.tray_sensors {
+        if pin.source == old { pin.source = to.to_string(); }
+    }
     config.sensors[index].name = to.to_string();
     for profile in &mut config.profiles {
         if !profile.curve.composed() && profile.sensor == old {
@@ -1484,6 +1487,9 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     }
     // The sensors match by name: a removal in the middle must not turn the ones after it into
     // phantom edits. A rename is a removal and an addition of its new name.
+    if saved.tray_sensors != edit.tray_sensors {
+        edits.push(PendingEdit { page: Page::Sensors, phrase: "to tray icons".into(), changes: 1, fans: None });
+    }
     for b in &edit.sensors {
         let Some(a) = saved.sensors.iter().find(|s| s.name == b.name) else { continue };
         let count = sensor_changes(a, b);

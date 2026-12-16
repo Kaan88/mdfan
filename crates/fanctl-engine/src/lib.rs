@@ -893,6 +893,7 @@ mod tests {
             poll_interval_ms: 1000,
             nvidia_profile: None,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 curve: Default::default(),
                 name: "Test Profile".into(),
@@ -1745,6 +1746,7 @@ mod tests {
             poll_interval_ms: 1000,
             nvidia_profile: None,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 curve: Default::default(),
                 name: "Flat".into(),
@@ -1778,6 +1780,7 @@ mod tests {
             poll_interval_ms: 1000,
             nvidia_profile: None,
             sensors: vec![],
+            tray_sensors: vec![],
             profiles: vec![Profile {
                 curve: Default::default(),
                 name: "Flat".into(),

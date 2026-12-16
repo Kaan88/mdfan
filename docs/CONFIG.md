@@ -27,6 +27,24 @@ Each table requires `name` and `kind`. Enter the fields for the chosen kind.
 
 A source may be `cpu_package`, `gpu_core` or an earlier derived sensor. This rules out forward references and cycles. Profiles can use any declared sensor. Files are limited to 1 MiB, 128 sensors, 128 profiles, 16 channel tables, 128 inputs per mix and 512 points per curve. A file over the sensor, profile or channel count gets that single error and no further checks. Selectors are limited to 256 bytes. Validation stops checking a sensor or profile once its name or its input or point list exceeds the limit, quotes at most 31 bytes of a name in a message, and reports at most 32 problems and 4 KiB of text, followed by a count of the rest. Live status carries the first 16 custom sensors and history carries the first 30. Extra sensors still participate in control.
 
+## Temperature tray icons
+
+Add one table per temperature. A source can be `cpu_package`, `gpu_core` or a
+derived sensor name. Use a unique source and a six-digit RGB color. For example,
+
+```toml
+[[tray_sensor]]
+source = "cpu_package"
+color = "#F6A748"
+
+[[tray_sensor]]
+source = "gpu_core"
+color = "#57CDE3"
+```
+
+Omit the tables for no extra icons. The window's **Sensors → Tray icons**
+menu edits these entries. Unavailable readings show a dash.
+
 ## Profiles and functions
 
 Use `curve = { kind = "flat" }` with one point (only duty matters). For `linear`, `trigger`, `auto_load` or legacy `auto`, provide two increasing temperatures below 100 °C with nondecreasing duties. Only Graph and Linear support Smoothed response. Other types accept a default function or imported direct rates with both minimum steps set to one and positive maximum steps.

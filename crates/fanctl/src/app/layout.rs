@@ -120,6 +120,7 @@ pub struct Layout {
     pub list_view: f32,
     pub sensor_rows: Vec<Rect>,
     pub list_scrollbar: Option<(Rect, Rect)>,
+    pub tray_settings: Rect,
     pub add_sensor: Rect,
     pub remove_sensor: Rect,
     pub editor: Rect,
@@ -262,6 +263,7 @@ impl Layout {
             list_view: 0.0,
             sensor_rows: Vec::new(),
             list_scrollbar: None,
+            tray_settings: Rect::default(),
             add_sensor: Rect::default(),
             remove_sensor: Rect::default(),
             editor: Rect::default(),
@@ -535,6 +537,7 @@ impl Layout {
     // ---- Sensors -----------------------------------------------------------------------------
 
     fn sensors(&mut self, p: &mut Painter, app: &FanApp) {
+        self.tray_settings = Rect::new(self.right - 144.0, self.head.y + 14.0, 144.0, 28.0);
         let (left, right, width) = (self.left, self.right, self.width);
         self.bottom = self.footer_top;
         let top = self.content.y + 52.0;
@@ -800,6 +803,7 @@ impl Layout {
             T::HistoryMetric => self.history_metric,
             T::HistoryRange => self.history_range,
             T::HistoryLegend => self.history_legend,
+            T::TraySettings => self.tray_settings,
             T::AddSensor => self.add_sensor,
             T::RemoveSensor => self.remove_sensor,
             T::SensorName => self.s_name,

@@ -27,6 +27,7 @@ mod import;
 mod layout;
 mod overview;
 mod sensors;
+mod tray_settings;
 mod setup;
 mod settings;
 mod ui;
@@ -146,6 +147,7 @@ pub enum T {
     HistoryRange,
     HistoryLegend,
     SensorRow(usize),
+    TraySettings,
     AddSensor,
     RemoveSensor,
     SensorName,
@@ -397,7 +399,7 @@ impl T {
             | T::HistoryRange
             | T::HistoryLegend
             | T::SensorRow(_)
-            | T::AddSensor
+            | T::TraySettings | T::AddSensor
             | T::RemoveSensor
             | T::SensorName
             | T::SensorKind
@@ -496,6 +498,7 @@ impl T {
                 | T::RemovePoint
                 | T::NvidiaFans | T::LimitCheck
                 | T::SensorRow(_)
+                | T::TraySettings
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
@@ -568,6 +571,7 @@ pub struct FanApp {
     watch: [Watch; 2],
     hist: Histories,
     history: history::Chart,
+    tray_picker: tray_settings::Picker,
     pub overview: Overview,
     // Commands to the engine that were sent and not answered yet.
     starting: bool,
@@ -688,6 +692,7 @@ impl FanApp {
             watch: [Watch::default(); 2],
             hist: Histories::new(),
             history: history::Chart::default(),
+            tray_picker: Default::default(),
             overview: Overview::default(),
             starting: false,
             start_error: None,
@@ -1445,7 +1450,8 @@ impl FanApp {
                 return;
             }
             self.sensor_scroll = 0.0;
-            self.edit.sensors.remove(i);
+            let removed = self.edit.sensors.remove(i);
+            self.edit.tray_sensors.retain(|pin| pin.source != removed.name);
             self.cur_sensor = if self.edit.sensors.is_empty() {
                 None
             } else {
@@ -1477,6 +1483,7 @@ impl FanApp {
         self.history.reset_motion();
         if page == Page::Settings { self.settings.signin_refresh = true; }
         if leaving == Page::Sensors {
+            self.tray_picker = Default::default();
             self.history.cancel_press();
             self.source.poll_history(None, &mut self.history.data);
             self.history.invalidate();
@@ -1908,6 +1915,9 @@ impl FanApp {
         if press::is_lost(e) {
             self.route_lost(cx, layout, e);
         }
+        if self.page == Page::Sensors && self.tray_picker.is_open() {
+            return tray_settings::event(self, cx, layout, e);
+        }
         if self.page == Page::Sensors && self.history.menu.is_some() {
             return history::series_event(self, cx, layout, e);
         }
@@ -1975,6 +1985,9 @@ impl FanApp {
                 }
                 _ => return true,
             }
+        }
+        if self.page == Page::Sensors && tray_settings::event(self, cx, layout, e) {
+            return true;
         }
         if self.page == Page::Sensors && history::series_event(self, cx, layout, e) {
             return true;
@@ -2351,7 +2364,7 @@ impl FanApp {
                 }
             }
             Page::Sensors => {
-                for t in [T::AddSensor, T::RemoveSensor, T::HistoryLegend, T::HistorySeries] {
+                for t in [T::TraySettings, T::AddSensor, T::RemoveSensor, T::HistoryLegend, T::HistorySeries] {
                     if let Some(hit) = check(t) {
                         return Some(hit);
                     }
@@ -2841,6 +2854,13 @@ impl FanApp {
         for text in &mut self.texts {
             text.input.draw_menu(p, &self.pal, page);
         }
+        if let Some(color) = &mut self.tray_picker.color {
+            color.draw(p, &self.pal, layout.tray_settings, page, self.high_contrast);
+        }
+        if let Some(menu) = &mut self.tray_picker.menu {
+            menu.set_high_contrast(self.high_contrast);
+            menu.draw_in(p, &self.pal, page);
+        }
         if let Some(menu) = &mut self.history.menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw_in(p, &self.pal, page);
@@ -2905,6 +2925,7 @@ impl FanApp {
                     stops.push(T::SensorRow(i));
                 }
                 stops.extend([
+                    T::TraySettings,
                     T::AddSensor,
                     T::RemoveSensor,
                     T::SensorName,
@@ -3288,7 +3309,7 @@ impl FanApp {
                 self.pointer = Some((x, y));
                 let Some(layout) = layout.as_ref() else { return };
                 if self.page == Page::Sensors {
-                    let hovering = self.history.menu.is_none()
+                    let hovering = !self.tray_picker.is_open() && self.history.menu.is_none()
                         && !self.dds.iter().any(Dropdown::is_open)
                         && layout.history_plot.contains(x, y)
                         && !self.history.data.is_empty();

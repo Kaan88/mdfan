@@ -38,6 +38,8 @@ pub struct Config {
     /// listed before it.
     #[serde(default, rename = "sensor")]
     pub sensors: Vec<CustomSensor>,
+    #[serde(default, rename = "tray_sensor", skip_serializing_if = "Vec::is_empty")]
+    pub tray_sensors: Vec<TraySensor>,
     #[serde(default, rename = "profile")]
     pub profiles: Vec<Profile>,
     /// Channels not listed are left to the BIOS.
@@ -86,6 +88,21 @@ fn read_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FanGroup>, 
         Row::Group(group) => group,
         Row::Legacy(members) => FanGroup { members, name: None, profile: None, color: None },
     }).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraySensor {
+    pub source: String,
+    pub color: String,
+}
+
+impl TraySensor {
+    pub fn rgb(&self) -> Option<u32> {
+        let hex = self.color.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        u32::from_str_radix(hex, 16).ok()
+    }
 }
 
 fn default_poll_interval_ms() -> u32 {
@@ -534,6 +551,14 @@ impl Config {
             known.insert(sensor.name.as_str());
         }
 
+        let mut pinned = HashSet::new();
+        for sensor in &self.tray_sensors {
+            if !known.contains(sensor.source.as_str()) || !pinned.insert(&sensor.source) || sensor.rgb().is_none() {
+                errors.push("Tray icons require unique temperature sources and #RRGGBB colors".into());
+                break;
+            }
+        }
+
         let mut profiles: HashMap<&str, &Profile> = HashMap::new();
         for profile in &self.profiles {
             if !check_name(&mut errors, "profile", &profile.name) {
@@ -778,6 +803,7 @@ impl Config {
                     },
                 },
             ],
+            tray_sensors: vec![],
             profiles: vec![
                 profile("CPU", "CPU Avg", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
                 profile("Pump", "CPU Avg", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),
@@ -819,6 +845,7 @@ impl Config {
                 name: "CPU Avg".into(),
                 kind: SensorKind::TimeAverage { source: SOURCE_CPU_PACKAGE.into(), time_window_seconds: 20 },
             }],
+            tray_sensors: vec![],
             profiles: vec![
                 profile("CPU", &[(20.0, 30), (50.0, 30), (65.0, 40), (75.0, 55), (85.0, 80), (92.0, 100)]),
                 profile("Pump", &[(20.0, 70), (60.0, 70), (80.0, 85), (90.0, 100)]),

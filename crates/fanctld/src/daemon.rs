@@ -239,6 +239,7 @@ pub struct Daemon<B: Board> {
     gpu_pending: bool,
     gpu_error: Option<String>,
     config: Config,
+    tray_samples: Vec<crate::tray::numbers::Sample>,
     config_mtime: u64,
     config_error: Option<String>,
     mode: Mode,
@@ -362,6 +363,7 @@ impl<B: Board> Daemon<B> {
             gpu_pending: false,
             gpu_error: None,
             config,
+            tray_samples: Vec::new(),
             config_mtime,
             config_error,
             mode,
@@ -598,6 +600,7 @@ impl<B: Board> Daemon<B> {
         };
 
         if self.suspended {
+            self.tray_samples.clear();
             self.release_all(now);
             self.block.tick = self.ticks;
             self.block.unix_ms = unix_ms;
@@ -664,6 +667,7 @@ impl<B: Board> Daemon<B> {
             }
         }
         self.commands = output.channels;
+        crate::tray::numbers::sample(&mut self.tray_samples, &self.config, &inputs, output);
 
         observe_modes(&mut self.unverified, snapshot.as_ref());
         // Round to the nearest second to absorb ordinary WM_TIMER jitter. Faster polls share
@@ -1149,11 +1153,23 @@ impl<B: Board> Daemon<B> {
         }
     }
 
+    pub fn swap_tray_samples(&mut self, other: &mut Vec<crate::tray::numbers::Sample>) {
+        // Only replace the status tooltip when it would show ordinary temperatures.
+        if self.mode == Mode::Controlling && self.recovery == Recovery::Clear && self.config_error.is_none() && self.gpu_error.is_none() && !self.suspended {
+            std::mem::swap(&mut self.tray_samples, other);
+        } else {
+            other.clear();
+        }
+    }
+
     /// The tray icon's tooltip.
     pub fn tray_text(&self) -> String {
         let temp = |value: f32| if value.is_finite() { format!("{value:.0} °C") } else { "—".into() };
         if matches!(self.recovery, Recovery::Needed { .. }) {
             return "mdfan · header recovery needed, see the window".into();
+        }
+        if self.gpu_error.is_some() {
+            return "mdfan · NVIDIA fan control error, check the engine log".into();
         }
         match (self.mode, &self.config_error) {
             (Mode::AwaitingConfig, _) => "mdfan · configuration unavailable, BIOS control".into(),
@@ -1396,6 +1412,11 @@ mod tests {
         run.board().gpu_recovery = Some(Err("card absent".into()));
         run.tick();
         assert!(run.daemon.gpu_pending);
+        assert!(run.daemon.tray_text().contains("NVIDIA"));
+        run.daemon.tray_samples.push(Default::default());
+        let mut icons = vec![];
+        run.daemon.swap_tray_samples(&mut icons);
+        assert!(icons.is_empty(), "recovery failure must remain visible");
         run.board().gpu_recovery = Some(Ok(Some(3)));
         assert!(run.daemon.set_gpu(Some(60)));
         assert!(run.board().gpu_commands.is_empty());
@@ -2264,6 +2285,33 @@ mod tests {
         // A second shutdown (the session ended, then the loop ended) has nothing left to do.
         run.daemon.shutdown("again");
         assert_eq!(run.ops(), vec![]);
+    }
+
+    #[test]
+    fn pinned_temperatures_yield_to_status_and_return_after_recovery() {
+        let mut run = Run::new(warm());
+        run.daemon.config.tray_sensors.push(fanctl_core::config::TraySensor {
+            source: fanctl_core::config::SOURCE_CPU_PACKAGE.into(),
+            color: "#ffffff".into(),
+        });
+        let mut icons = Vec::new();
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert_eq!(icons.len(), 1);
+        run.daemon.config_error = Some("invalid reload".into());
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert!(icons.is_empty(), "keep the configuration warning visible");
+        run.daemon.config_error = None;
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert_eq!(icons.len(), 1);
+        run.board().fail_restores = true;
+        run.daemon.request(Request::Pause, run.now());
+        run.tick();
+        run.daemon.swap_tray_samples(&mut icons);
+        assert!(icons.is_empty(), "keep failed hand-back visible");
+        assert!(run.daemon.tray_text().contains("hand-back unconfirmed"));
     }
 
     #[test]

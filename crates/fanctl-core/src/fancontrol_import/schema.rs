@@ -9,7 +9,22 @@ pub(super) struct Export {
     #[serde(alias = "Main")]
     pub fan_control: Setup,
     #[serde(default)]
+    pub main_window: Option<WindowSettings>,
+    #[serde(default)]
     pub sensors: Inventory,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct WindowSettings {
+    pub tray_icons: Option<Vec<TraySetting>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct TraySetting {
+    pub sensor_id: Option<Source>,
+    pub color: Option<String>,
 }
 
 #[derive(Deserialize)]

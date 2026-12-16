@@ -1,5 +1,6 @@
 //! The tray icon and its menu.
 
+pub(crate) mod numbers;
 use fanctl_core::configurations::Name;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
@@ -77,6 +78,7 @@ fn load_icon() -> HICON {
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
+    numbers: numbers::Numbers,
     shown: bool,
 }
 
@@ -96,7 +98,7 @@ fn copy_tip(dst: &mut [u16], text: &str) {
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
-        Tray { hwnd, icon: load_icon(), shown: false }
+        Tray { hwnd, icon: load_icon(), numbers: Default::default(), shown: false }
     }
 
     fn data(&self, tip: &str) -> NOTIFYICONDATAW {
@@ -114,6 +116,7 @@ impl Tray {
 
     /// Adds the icon; also after the taskbar restarted (its old icon is gone then).
     pub fn add(&mut self, tip: &str) {
+        self.numbers.invalidated();
         let data = self.data(tip);
         // SAFETY: `data` is a fully initialised struct for our window.
         self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
@@ -121,6 +124,7 @@ impl Tray {
 
     /// New tooltip text; adds the icon if it is not there yet (the taskbar was not up at logon).
     pub fn set_tip(&mut self, tip: &str) {
+        if self.numbers.first_visible().is_some() { return; }
         let data = self.data(tip);
         // SAFETY: as in `add`.
         let ok = unsafe { Shell_NotifyIconW(if self.shown { NIM_MODIFY } else { NIM_ADD }, &data) } != 0;
@@ -138,6 +142,7 @@ impl Tray {
 
     pub fn balloon(&self, title: &str, message: &str, urgent: bool) {
         let mut data = self.data("");
+        data.uID = self.numbers.first_visible().unwrap_or(TRAY_ID);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = if urgent { NIIF_ERROR } else { NIIF_WARNING };
         copy_tip(&mut data.szInfoTitle, title);
@@ -146,7 +151,21 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
+    pub fn sync_sensors(&mut self, samples: &[numbers::Sample], tip: &str) {
+        self.numbers.sync(self.hwnd, samples);
+        if self.numbers.first_visible().is_some() {
+            if self.shown {
+                let data = self.data("");
+                // Keep the main icon until a number has been registered with Explorer.
+                if unsafe { Shell_NotifyIconW(NIM_DELETE, &data) } != 0 { self.shown = false; }
+            }
+        } else if !self.shown {
+            self.set_tip(tip);
+        }
+    }
+
     pub fn remove(&mut self) {
+        self.numbers.sync(self.hwnd, &[]);
         let data = self.data("");
         // SAFETY: as in `add`.
         unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };

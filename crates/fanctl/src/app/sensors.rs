@@ -23,7 +23,11 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         fanctl_core::config::SensorKind::BoardTemperature { .. })).count();
     let sub = if board == 0 { format!("{count} derived · from CPU package and GPU core") }
         else { format!("{} derived · {board} motherboard inputs", count - board) };
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Sensors", &sub, l.right);
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Sensors", &sub, l.tray_settings.x - 10.0);
+    let label = format!("Tray icons ({})", app.edit.tray_sensors.len());
+    let mut look = app.button_look(T::TraySettings, l, window_focused);
+    look.open = app.tray_picker.is_open();
+    mdshared_ui::controls::menu_button::draw(p, &pal, l.tray_settings, &label, Kind::Secondary, look);
 
     super::history::draw(app, p, l, window_focused);
     draw_list(app, p, l, window_focused);

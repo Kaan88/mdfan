@@ -4,9 +4,11 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Keep motherboard fan control running if an NVIDIA driver update crashes or stalls GPU monitoring. Replace even a responsive worker if previously available temperatures stay missing, and recover recorded NVIDIA fan policies before resuming manual control.
-- Restart a crashed fan controller up to three times independently of Task Scheduler. The live engine now requires an administrator-protected installation to launch elevated child processes.
-- Return motherboard headers first on pause, sleep and exit. Report unconfirmed NVIDIA hand-back while paused and refuse maintenance while GPU recovery is pending.
+- Keep motherboard fans running through NVIDIA driver updates. GPU monitoring now recovers independently of motherboard control.
+- Restart a crashed controller up to three times independently of Task Scheduler. Elevated child processes require an administrator-protected installation.
+- Try motherboard hand-back first on pause, sleep and exit. Report unconfirmed NVIDIA hand-back while paused and block engine maintenance while GPU recovery is pending.
+- Set the start duty, spin-up duration and stop threshold for each header in **Fans → Start / Stop**. Existing configurations keep the one-poll startup pulse (#29).
+- Keep running fans at the requested duty across curve edits. Clear a stall warning after a successful intentional stop and exclude timed spin-up from stall detection (#29).
 
 - Show the full release changelog in Hub, with a short summary while it loads.
 

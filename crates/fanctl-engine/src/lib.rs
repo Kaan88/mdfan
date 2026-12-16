@@ -155,6 +155,11 @@ struct ChannelState {
     min_duty: u8,
     start_duty: u8,
     stop_duty: u8,
+    start_duration_ms: u32,
+    /// Header output survives curve resets independently of step-limiter history.
+    commanded_on: bool,
+    /// Deadline on the tick clock. The unboosted duty stays separate from the write.
+    start_until: f64,
     after_start: Option<u8>,
     /// Present exactly when the profile's function is `Standard`.
     standard: Option<StandardState>,
@@ -170,6 +175,7 @@ impl ChannelState {
         min_duty: u8,
         start_duty: u8,
         stop_duty: u8,
+        start_duration_ms: u32,
         profile: &ProcessedProfile,
         poll_rate: f64,
     ) -> Self {
@@ -185,6 +191,9 @@ impl ChannelState {
             min_duty,
             start_duty,
             stop_duty,
+            start_duration_ms,
+            commanded_on: false,
+            start_until: 0.,
             after_start: None,
             standard,
             threshold: ThresholdState::new(),
@@ -331,7 +340,7 @@ impl Demand {
         }
         let temp = temp?;
         match p.config.curve {
-            Curve::Graph | Curve::Linear => Engine::run_channel(&mut self.state, p, values).applied_duty,
+            Curve::Graph | Curve::Linear => Engine::run_channel(&mut self.state, p, values, 0.).applied_duty,
             Curve::Flat => Some(points.first()?.1),
             Curve::Trigger { .. } | Curve::Load { .. } | Curve::Auto => self.adaptive.update(p, temp),
             Curve::Sync { .. } | Curve::Mix { .. } => unreachable!(),
@@ -398,7 +407,7 @@ impl Engine {
                 profiles[..i].iter().position(|other| other.config.name == name));
             Demand {
                 sources: inputs.collect(),
-                state: ChannelState::new(i, 0, 0, 0, profile, poll_rate),
+                state: ChannelState::new(i, 0, 0, 0, 0, profile, poll_rate),
                 duty: None,
                 adaptive: Feedback::default(),
                 referenced: profiles[i+1..].iter().any(|p| p.config.curve.inputs().any(|n| n == profile.config.name)),
@@ -420,6 +429,7 @@ impl Engine {
                 channel.min_duty.max(headers.map_or(0, |headers| headers[index].configured(Some(channel)).min_duty())),
                 channel.start_duty,
                 channel.stop_duty,
+                channel.start_duration_ms,
                 &profiles[profile_index],
                 poll_rate,
             ));
@@ -492,8 +502,15 @@ impl Engine {
                 && self.poll_rate == next.poll_rate
                 && self.profiles[old_channel.profile_index].config
                     == next.profiles[new_channel.profile_index].config;
-            if same_profile && new_channel.start_duty == old_channel.start_duty
-                && new_channel.stop_duty == old_channel.stop_duty {
+            // Applying edits is not a stop. Keep the original deadline for an unchanged
+            // boost, but never extend it or reuse the old curve's pending demand.
+            new_channel.commanded_on = old_channel.commanded_on;
+            let same_start = new_channel.start_duty == old_channel.start_duty
+                && new_channel.start_duration_ms == old_channel.start_duration_ms;
+            if same_start {
+                new_channel.start_until = old_channel.start_until;
+            }
+            if same_profile && same_start && new_channel.stop_duty == old_channel.stop_duty {
                 new_channel.after_start = old_channel.after_start;
                 new_channel.standard = old_channel.standard.clone();
                 new_channel.threshold = old_channel.threshold.clone();
@@ -502,6 +519,14 @@ impl Engine {
             }
         }
         *self = next;
+    }
+
+    /// Whether this physical header is inside an explicitly timed spin-up window.
+    /// Use the same monotonic clock as tick. Legacy one-tick pulses have no grace.
+    pub fn starting(&self, index: usize, now_secs: f64) -> bool {
+        self.channels.get(index).and_then(Option::as_ref).is_some_and(|channel| {
+            channel.start_duty > 0 && channel.start_duration_ms > 0 && now_secs < channel.start_until
+        })
     }
 
     /// The daemon supplies a fresh restricted-worker snapshot before each tick.
@@ -575,7 +600,7 @@ impl Engine {
             let Some(channel) = channel else { *out = ChannelCommand::default(); continue };
             let profile = &self.profiles[channel.profile_index];
             if profile.config.curve.is_graph() {
-                *out = Self::run_channel(channel, profile, &self.values);
+                *out = Self::run_channel(channel, profile, &self.values, now_secs);
             } else {
                 let Some(duty) = self.demands[channel.profile_index].duty else {
                     *out = Self::fail_safe(channel);
@@ -593,7 +618,7 @@ impl Engine {
                     if last == 0 && duty >= channel.stop_duty && next < channel.stop_duty { duty } else { next }
                 } else { duty };
                 let prev = channel.last_written;
-                let applied = Self::apply_limits(channel, stepped);
+                let applied = Self::apply_limits(channel, stepped, now_secs);
                 *out = ChannelCommand {
                     controlled: true, target_duty: Some(f32::from(duty)), applied_duty: Some(applied),
                     write: prev != Some(applied),
@@ -603,14 +628,21 @@ impl Engine {
         &self.output
     }
 
-    fn apply_limits(channel: &mut ChannelState, duty: u8) -> u8 {
+    fn apply_limits(channel: &mut ChannelState, duty: u8, now_secs: f64) -> u8 {
         // The function's step decision, then stop_duty, then the channel's min_duty floor and
         // pump floor, then any startup pulse from a full stop. NOTE(port): CoolerControl has no
         // min-duty floor in the engine (device-side clamping); the function state tracks the
         // pre-floor duty, so these behave like write-time clamps, not like function inputs.
         let requested = if duty < channel.stop_duty { 0 } else { duty };
         let mut floored = requested.max(channel.min_duty);
-        if channel.last_written.unwrap_or_default() == 0 && floored > 0 && floored < channel.start_duty {
+        let starting = !channel.commanded_on && floored > 0;
+        channel.commanded_on = floored > 0;
+        if starting {
+            channel.start_until = now_secs + f64::from(channel.start_duration_ms) / 1000.;
+        }
+        if floored == 0 {
+            channel.start_until = 0.;
+        } else if (starting || now_secs < channel.start_until) && floored < channel.start_duty {
             channel.after_start = Some(duty);
             floored = channel.start_duty;
         }
@@ -630,6 +662,8 @@ impl Engine {
         channel.latch.no_duty_set_counter = 0;
         let write = channel.last_written != Some(MAX_DUTY_VALUE);
         channel.after_start = None;
+        channel.start_until = 0.;
+        channel.commanded_on = true;
         channel.last_written = Some(MAX_DUTY_VALUE);
         ChannelCommand {
             controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
@@ -639,7 +673,7 @@ impl Engine {
     /// CoolerControl's `process_speed_setting` for one channel: the processors run in the same
     /// order — safety latch, (identity | standard) pre-processor, graph interpolation, duty
     /// threshold post-processor, standard post-processor, safety latch again.
-    fn run_channel(channel: &mut ChannelState, profile: &ProcessedProfile, values: &[Option<f64>]) -> ChannelCommand {
+    fn run_channel(channel: &mut ChannelState, profile: &ProcessedProfile, values: &[Option<f64>], now_secs: f64) -> ChannelCommand {
         let source_value = profile
             .sensor_slot
             .and_then(|slot| values.get(slot))
@@ -686,10 +720,13 @@ impl Engine {
             standard_post_process(standard, data.duty);
         }
         latch_end(&mut channel.latch, &mut data);
-        // End a startup pulse even when hysteresis holds the next tick.
-        data.duty = data.duty.or(channel.after_start.take());
+        // Restore the latest unboosted duty on expiry even if hysteresis holds.
+        // While waiting, do not trigger extra writes on a skipped tick.
+        if data.duty.is_some() || now_secs >= channel.start_until {
+            data.duty = data.duty.or(channel.after_start.take());
+        }
         let applied = match data.duty {
-            Some(duty) => Some(Self::apply_limits(channel, duty)),
+            Some(duty) => Some(Self::apply_limits(channel, duty, now_secs)),
             // The step limiter skipped this tick: the duty the engine wants on the fan now is
             // the one it is already holding, so `applied` stays writable every tick. The floor
             // is re-applied so a min_duty raised by a config reload takes effect at once.
@@ -823,6 +860,88 @@ mod tests {
     }
 
     #[test]
+    fn reload_running_header_preserves_only_the_original_spin_up_window() {
+        for duration in [0, 10_000] {
+            let mut cfg = typed(Curve::Flat, &[(0., 35)]);
+            cfg.channels[0].start_duty = 75;
+            cfg.channels[0].start_duration_ms = duration;
+            let mut engine = Engine::new(&cfg);
+            let tick = |e: &mut Engine, now| {
+                e.tick(now, &Inputs { cpu_package: Some(40.), gpu_core: None }).channels[0].applied_duty
+            };
+            assert_eq!(tick(&mut engine, 0.), Some(75));
+            cfg.profiles[0].speed_profile[0].1 = 37;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 5.), Some(if duration == 0 { 37 } else { 75 }));
+            assert_eq!(tick(&mut engine, 10.), Some(37));
+            cfg.profiles[0].speed_profile[0].1 = 36;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 32.), Some(36));
+            assert!(!engine.starting(0, 32.));
+            cfg.channels[0].start_duty = 80;
+            cfg.channels[0].stop_duty = 40;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 33.), Some(0));
+            cfg.channels[0].stop_duty = 30;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 34.), Some(80));
+            cfg.channels[0].start_duration_ms = 5000;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 35.), Some(36));
+            assert!(!engine.starting(0, 35.));
+        }
+    }
+
+    #[test]
+    fn start_duration_uses_elapsed_time_and_survives_reload_for_dc_fans() {
+        for (start, stop) in [(28, 16), (44, 26)] {
+            for curve in [Curve::Graph, Curve::Linear] {
+                let mut cfg = typed(curve, &[(20., 0), (90., 70)]);
+                cfg.profiles[0].function.step_size_max = 100;
+                cfg.profiles[0].function.step_size_min = 1;
+                cfg.channels[0].start_duty = start;
+                cfg.channels[0].stop_duty = stop;
+                cfg.channels[0].start_duration_ms = 1500;
+                let run = 20. + f32::from(stop);
+                let mut engine = Engine::new(&cfg);
+                let duty = |e: &mut Engine, now, temp| {
+                    e.tick(now, &Inputs { cpu_package: Some(temp), gpu_core: None }).channels[0].applied_duty.unwrap()
+                };
+                assert_eq!(duty(&mut engine, 0., 20.), 0);
+                assert_eq!(duty(&mut engine, 1., run), start);
+                assert_eq!(duty(&mut engine, 1.2, run), start);
+                engine.reconfigure(&cfg);
+                assert_eq!(duty(&mut engine, 2.499, run), start);
+                assert!(engine.starting(0, 2.499));
+                assert!(!engine.starting(0, 2.5));
+                assert!(!engine.starting(CHANNEL_COUNT, 2.499));
+                assert_eq!(duty(&mut engine, 2.5, run), stop);
+                assert_eq!(duty(&mut engine, 3., 20.), 0);
+                assert_eq!(duty(&mut engine, 4., run), start);
+                assert_eq!(duty(&mut engine, 4.2, 80.), 60);
+                assert_eq!(duty(&mut engine, 4.4, 20.), 0);
+                assert!(!engine.starting(0, 4.4));
+                assert_eq!(duty(&mut engine, 5., run), start);
+                assert_eq!(duty(&mut engine, 5.7, run), start);
+                assert_eq!(duty(&mut engine, 6., 100.), 100);
+            }
+        }
+    }
+
+    #[test]
+    fn start_duration_does_not_feed_the_destination_step_limiter() {
+        let mut cfg = typed(Curve::Flat, &[(0., 20)]);
+        cfg.channels[0].start_duty = 50;
+        cfg.channels[0].start_duration_ms = 2000;
+        let f = &mut cfg.profiles[0].function;
+        f.step_size_min_decreasing = 1;
+        f.step_size_max_decreasing = 2;
+        assert_eq!(series(&cfg, &[30.; 4]), [50, 50, 20, 20]);
+        cfg.channels[0].min_duty = 60;
+        assert_eq!(series(&cfg, &[30.; 3]), [60, 60, 60]);
+    }
+
+    #[test]
     fn typed_curves_apply_start_stop_and_combine_file_and_board_sensors() {
         let mut cfg = typed(Curve::Linear, &[(20., 0), (80., 60)]);
         cfg.sensors = vec![
@@ -906,7 +1025,7 @@ mod tests {
                 name: "fan1".into(),
                 profile: Some("Test Profile".into()),
                 min_duty: 0,
-                start_duty: 0, stop_duty: 0, case_fan: false,
+                start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false,
                 tach: true,
             }],
             fan_layout: Vec::new(),
@@ -1755,9 +1874,9 @@ mod tests {
                 function: Function::default(),
             }],
             channels: vec![
-                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
-                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
-                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true },
+                Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true },
+                Channel { index: 1, name: "Pump".into(), profile: Some("Flat".into()), min_duty: 0, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true },
+                Channel { index: 2, name: "BIOS".into(), profile: None, min_duty: 0, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true },
             ],
             fan_layout: Vec::new(),
         };
@@ -1788,7 +1907,7 @@ mod tests {
                 speed_profile: vec![(0.0, 0), (150.0, 0)],
                 function: Function::default(),
             }],
-            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, stop_duty: 0, case_fan: false, tach: true }],
+            channels: vec![Channel { index: 0, name: "Fan".into(), profile: Some("Flat".into()), min_duty: 30, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true }],
             fan_layout: Vec::new(),
         };
         let mut runner = Runner::new(&config);

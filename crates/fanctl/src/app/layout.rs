@@ -62,6 +62,8 @@ pub struct Layout {
     pub setup_banner: Rect,
     pub find_fans: Rect,
     pub organize: Rect,
+    pub start_stop: Rect,
+    pub thresholds: [[Rect; 3]; CHANNEL_COUNT],
     pub order: [usize; CHANNEL_COUNT],
     pub handle: [Rect; CHANNEL_COUNT],
     pub swatch: [Rect; CHANNEL_COUNT],
@@ -210,6 +212,8 @@ impl Layout {
             setup_banner: Rect::default(),
             find_fans: Rect::default(),
             organize: Rect::default(),
+            start_stop: Rect::default(),
+            thresholds: [[Rect::default(); 3]; CHANNEL_COUNT],
             order: std::array::from_fn(|i|i),
             handle: [Rect::default();CHANNEL_COUNT],
             swatch: [Rect::default(); CHANNEL_COUNT],
@@ -657,14 +661,20 @@ impl Layout {
         let max_h = self.footer_top - 12.0 - y;
         // The note under the card is measured first, so the rows take only what it leaves: in
         // a small window they get shorter rather than run under it.
-        let note = logic::fans_note();
+        let note = if app.start_stop { super::start_stop::HELP.to_owned() } else { logic::fans_note() };
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
         let headers = app.headers();
         if !headers.is_empty() {
             if !app.organizing {
+                let offset = if app.start_stop { 104.0 } else { 346.0 };
+                self.start_stop = Rect::new(self.right - offset, self.head.y + 14.0, 104.0, 28.0);
+            }
+            if !app.organizing && !app.start_stop {
                 self.find_fans = Rect::new(self.right - 122.0, self.head.y + 14.0, 122.0, 28.0);
             }
-            self.organize = Rect::new(self.right - if app.organizing {104.0} else {234.0}, self.head.y + 14.0, 104.0, 28.0);
+            if !app.start_stop {
+                self.organize = Rect::new(self.right - if app.organizing {104.0} else {234.0}, self.head.y + 14.0, 104.0, 28.0);
+            }
         }
         let row_space = (max_h - 52.0 - note_h).max(0.0);
         let row_h = (row_space / headers.len().max(1) as f32).floor().clamp(34.0, 52.0);
@@ -686,6 +696,11 @@ impl Layout {
             let row_cy = row_top + row_h / 2.0;
             let first = pos == self.f_visible.start || app.edit.fan_group(i as u8)
                 .is_none_or(|g| g.members.first() == Some(&(i as u8)));
+            if app.start_stop {
+                self.thresholds[i] = super::start_stop::fields(self, row_cy);
+                self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
+                continue;
+            }
             if app.organizing {
                 let x = left + width * 0.29;
                 let group_x = left + width * 0.51;
@@ -758,6 +773,10 @@ impl Layout {
             T::BannerAction => self.banner_action.unwrap_or_default(),
             T::FindFans => self.find_fans,
             T::OrganizeFans => self.organize,
+            T::StartStop => self.start_stop,
+            T::StartDuty(i) => self.thresholds[usize::from(i)][0],
+            T::StartDuration(i) => self.thresholds[usize::from(i)][1],
+            T::StopDuty(i) => self.thresholds[usize::from(i)][2],
             T::MoveFan(i) => self.handle[i as usize],
             T::GroupColor(i) => self.swatch[i as usize],
             T::FanGroup(i) => self.c_group[i as usize],

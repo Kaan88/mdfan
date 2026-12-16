@@ -196,7 +196,7 @@ fn replay_v288_virtual_controls() {
             name: names[i].into(),
             profile: Some(p.name.clone()),
             min_duty: 0,
-            start_duty: 0, stop_duty: 0, case_fan: false,
+            start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false,
             tach: false,
         });
     }

@@ -20,19 +20,36 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
         return;
     }
     let used_count = app.edit.channels.iter().filter(|c| usize::from(c.index) < count && app.edit.profile_for(c).is_some()).count();
-    let sub = if l.f_visible.len() < count {
+    let sub = if !app.organizing && !app.start_stop && l.width < 700.0 {
+        if l.f_visible.len() < count {
+            format!("Headers {}–{} of {count}", l.f_visible.start + 1, l.f_visible.end)
+        } else {
+            format!("{used_count} of {count} driven by mdfan")
+        }
+    } else if l.f_visible.len() < count {
         format!("Headers {}–{} of {count} · {used_count} driven by mdfan", l.f_visible.start + 1, l.f_visible.end)
     } else {
         format!("{count} headers · {used_count} driven by mdfan")
     };
-    ui::heading(p, &pal, l.left, l.head.y + 28.0, "Fans", &sub, l.organize.x - 10.0);
-    button::draw(p,&pal,l.organize,if app.organizing {"Done"} else {"Organize"},Kind::Secondary,
-        app.button_look(T::OrganizeFans,l,window_focused));
-    if !app.organizing { super::setup::draw_entry(app, p, l, window_focused); }
-
+    let edge = if app.organizing { l.organize.x } else { l.start_stop.x };
+    let title = if app.start_stop { "Start / Stop" } else { "Fans" };
+    ui::heading(p, &pal, l.left, l.head.y + 28.0, title, &sub, edge - 10.0);
+    if !app.organizing {
+        button::draw(p, &pal, l.start_stop, if app.start_stop { "Done" } else { "Start / Stop" },
+            Kind::Secondary, app.button_look(T::StartStop, l, window_focused));
+    }
+    if !app.start_stop {
+        button::draw(p, &pal, l.organize, if app.organizing { "Done" } else { "Organize" },
+            Kind::Secondary, app.button_look(T::OrganizeFans, l, window_focused));
+        if !app.organizing { super::setup::draw_entry(app, p, l, window_focused); }
+    }
     let cols = l.f_cols;
     ui::card(p, &pal, l.f_card);
     let head_cy = l.f_card.y + 22.0;
+    if app.start_stop {
+        super::start_stop::draw(app, p, l, caret_on, window_focused);
+        return;
+    }
     // A single band spans the visible members, including a partially scrolled group.
     for pos in l.f_visible.clone() {
         let i = l.order[pos];

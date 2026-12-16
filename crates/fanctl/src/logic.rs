@@ -1526,7 +1526,14 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
         };
         let (saved_name, saved_profile, saved_min, saved_tach, saved_case) = cell(saved);
         let (edit_name, edit_profile, edit_min, edit_tach, edit_case) = cell(edit);
+        let start_stop = |cfg: &Config| channel_of(cfg, index)
+            .map_or((0, 0, 0), |c| (c.start_duty, c.start_duration_ms, c.stop_duty));
+        let (start, duration, stop) = start_stop(saved);
+        let (new_start, new_duration, new_stop) = start_stop(edit);
         let count = u32::from(saved_name != edit_name)
+            + u32::from(start != new_start)
+            + u32::from(duration != new_duration)
+            + u32::from(stop != new_stop)
             + u32::from(saved_profile != edit_profile)
             + u32::from(saved_min != edit_min)
             + u32::from(saved_tach != edit_tach)
@@ -2074,7 +2081,7 @@ pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescripti
         for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
             if channels.iter().all(|channel| channel.index != index) {
-                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true });
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, start_duration_ms: 0, stop_duty: 0, case_fan: false, tach: true });
             }
         }
     }

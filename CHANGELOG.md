@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-17
+
 - Keep motherboard fans running through NVIDIA driver updates. GPU monitoring now recovers independently of motherboard control.
 - Restart a crashed controller up to three times independently of Task Scheduler. Elevated child processes require an administrator-protected installation.
 - Try motherboard hand-back first on pause, sleep and exit. Report unconfirmed NVIDIA hand-back while paused and block engine maintenance while GPU recovery is pending.

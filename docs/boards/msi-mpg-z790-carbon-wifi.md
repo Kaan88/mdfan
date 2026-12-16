@@ -75,13 +75,15 @@ The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to le
 | Chip detection, temperatures, RPM, PWM and mode reads (`fanctl-poc --once`) | Compared with HWiNFO on this board |
 | Single-header write and restore (`fanctl-poc set`, `release`) | Built and unit-tested, not run on hardware |
 | Engine control, pause, resume and tray Exit | Owner verified on #26 build `fbe17a8`: six motherboard headers returned to BIOS on pause and normal exit, zero unconfirmed hand-backs |
+| NVIDIA display driver reinstall (2026-12-17) | Owner verified monitoring on `e036b3f`: 189 consecutive ticks, two missing GPU samples, automatic recovery 2.266 s after the first miss, no controller or worker restart. Manual GPU control was off. |
+| Applying a curve edit to a running fan (2026-12-16) | Owner verified on `0370382` that the edit did not reapply the startup boost. Physical stop and timed restart still need verification on a fan that supports zero RPM. |
 | Identify and stall alerts | Built and unit-tested against a fake board, not run on hardware |
 | Startup hand-back of recorded headers and the **Header recovery needed** state | Built and unit-tested, not run on hardware |
 | Recovery handshake after a failed PWM command write | Built and unit-tested, not run on hardware |
 | 250 ms snapshot deadline with a busy EC | Built and unit-tested, not run on hardware |
 | Suspend hand-back (1.5 s, CPU and pump first) and wake | Built and unit-tested, not run on hardware |
 | Fan Control recheck under the bus lock before taking a header | Built and unit-tested, not run on hardware |
-| Setup and Uninstall (fresh, upgrade, cancelled and aborted uninstall, absent task), unelevated `stop`/`install`/`uninstall`, failed standalone update | Script and unit tests only; needs a disposable Windows install |
+| Setup and Uninstall (fresh, upgrade, cancelled and aborted uninstall, absent task), unelevated `stop`/`install`/`uninstall`, failed standalone update | Owner upgraded between test builds on 2026-12-17 with confirmed motherboard hand-back and automatic startup. Other paths still need a disposable Windows install. |
 | PawnIO DLL permission check | A unit test passes the policy on an installed PawnIO folder when one is present; not run inside an installed engine |
 | Task Scheduler restarting the engine after a nonzero exit | Not verified |
 

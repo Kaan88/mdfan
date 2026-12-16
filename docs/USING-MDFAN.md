@@ -58,6 +58,8 @@ In **Fans → Start / Stop**, set each assigned header independently, including 
 - **Duration** holds that starting floor for up to 10,000 ms, checked at each poll. Zero keeps the original one-poll behavior. A higher curve request takes effect immediately.
 - **Stop** requests zero below the specified duty. The channel minimum and pump protection still apply. Whether the fan stops at 0% depends on the fan and board.
 
+Applying a curve edit while a fan is running does not restart the boost or the stall grace period. An active boost keeps its original deadline. Changing Start or Duration cancels the current boost; the new settings apply on the next start.
+
 If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion.
 
 ## Stall alerts

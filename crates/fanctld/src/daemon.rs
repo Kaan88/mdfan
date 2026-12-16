@@ -1594,6 +1594,27 @@ mod tests {
     }
 
     #[test]
+    fn reload_running_header_does_not_postpone_a_stall() {
+        let mut cfg = Config::example();
+        cfg.profiles[0].sensor = "cpu_package".into();
+        cfg.profiles[0].curve = fanctl_core::config::Curve::Flat;
+        cfg.profiles[0].speed_profile = vec![(0., 35)];
+        cfg.profiles[0].function = Default::default();
+        cfg.channels[0].start_duty = 75;
+        cfg.channels[0].start_duration_ms = 10_000;
+        let mut run = Run::with_config(cfg.clone(), warm());
+        run.ticks(30);
+        run.board().stopped = 1;
+        run.ticks(5);
+        cfg.profiles[0].speed_profile[0].1 = 36;
+        run.daemon.apply_config(Ok((cfg, 1, Name::default())));
+        run.ticks(4);
+        assert_eq!(run.tick().channels[0].stalled, 0);
+        assert_eq!(run.tick().channels[0].stalled, 1);
+        assert!(run.daemon.take_stall_alerts()[0].is_some());
+    }
+
+    #[test]
     fn a_delayed_restart_excludes_the_start_pulse_from_stall_timing() {
         let mut cfg = Config::example();
         cfg.profiles[0].sensor = "cpu_package".into();

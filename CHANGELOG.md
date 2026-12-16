@@ -4,6 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Keep a running fan at its requested duty when applying curve edits, without restarting spin-up or postponing a stall warning (#29).
 - Edit start duty, spin-up duration and stop threshold per header in Fans → Start / Stop. Existing profiles keep the one-poll startup pulse.
 - Clear the stalled indicator on an intentional stop and exclude timed spin-up from the zero-RPM alert timer.
 

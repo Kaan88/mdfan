@@ -156,6 +156,8 @@ struct ChannelState {
     start_duty: u8,
     stop_duty: u8,
     start_duration_ms: u32,
+    /// Header output survives curve resets independently of step-limiter history.
+    commanded_on: bool,
     /// Deadline on the tick clock. The unboosted duty stays separate from the write.
     start_until: f64,
     after_start: Option<u8>,
@@ -190,6 +192,7 @@ impl ChannelState {
             start_duty,
             stop_duty,
             start_duration_ms,
+            commanded_on: false,
             start_until: 0.,
             after_start: None,
             standard,
@@ -499,10 +502,15 @@ impl Engine {
                 && self.poll_rate == next.poll_rate
                 && self.profiles[old_channel.profile_index].config
                     == next.profiles[new_channel.profile_index].config;
-            if same_profile && new_channel.start_duty == old_channel.start_duty
-                && new_channel.start_duration_ms == old_channel.start_duration_ms
-                && new_channel.stop_duty == old_channel.stop_duty {
+            // Applying edits is not a stop. Keep the original deadline for an unchanged
+            // boost, but never extend it or reuse the old curve's pending demand.
+            new_channel.commanded_on = old_channel.commanded_on;
+            let same_start = new_channel.start_duty == old_channel.start_duty
+                && new_channel.start_duration_ms == old_channel.start_duration_ms;
+            if same_start {
                 new_channel.start_until = old_channel.start_until;
+            }
+            if same_profile && same_start && new_channel.stop_duty == old_channel.stop_duty {
                 new_channel.after_start = old_channel.after_start;
                 new_channel.standard = old_channel.standard.clone();
                 new_channel.threshold = old_channel.threshold.clone();
@@ -627,7 +635,8 @@ impl Engine {
         // pre-floor duty, so these behave like write-time clamps, not like function inputs.
         let requested = if duty < channel.stop_duty { 0 } else { duty };
         let mut floored = requested.max(channel.min_duty);
-        let starting = channel.last_written.unwrap_or_default() == 0 && floored > 0;
+        let starting = !channel.commanded_on && floored > 0;
+        channel.commanded_on = floored > 0;
         if starting {
             channel.start_until = now_secs + f64::from(channel.start_duration_ms) / 1000.;
         }
@@ -654,6 +663,7 @@ impl Engine {
         let write = channel.last_written != Some(MAX_DUTY_VALUE);
         channel.after_start = None;
         channel.start_until = 0.;
+        channel.commanded_on = true;
         channel.last_written = Some(MAX_DUTY_VALUE);
         ChannelCommand {
             controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
@@ -847,6 +857,39 @@ mod tests {
         assert_eq!(engine.tick(2., &Inputs::default()).channels[0].applied_duty, Some(100));
         cfg.sensors[0].kind = SensorKind::File { slot: 17 };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn reload_running_header_preserves_only_the_original_spin_up_window() {
+        for duration in [0, 10_000] {
+            let mut cfg = typed(Curve::Flat, &[(0., 35)]);
+            cfg.channels[0].start_duty = 75;
+            cfg.channels[0].start_duration_ms = duration;
+            let mut engine = Engine::new(&cfg);
+            let tick = |e: &mut Engine, now| {
+                e.tick(now, &Inputs { cpu_package: Some(40.), gpu_core: None }).channels[0].applied_duty
+            };
+            assert_eq!(tick(&mut engine, 0.), Some(75));
+            cfg.profiles[0].speed_profile[0].1 = 37;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 5.), Some(if duration == 0 { 37 } else { 75 }));
+            assert_eq!(tick(&mut engine, 10.), Some(37));
+            cfg.profiles[0].speed_profile[0].1 = 36;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 32.), Some(36));
+            assert!(!engine.starting(0, 32.));
+            cfg.channels[0].start_duty = 80;
+            cfg.channels[0].stop_duty = 40;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 33.), Some(0));
+            cfg.channels[0].stop_duty = 30;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 34.), Some(80));
+            cfg.channels[0].start_duration_ms = 5000;
+            engine.reconfigure(&cfg);
+            assert_eq!(tick(&mut engine, 35.), Some(36));
+            assert!(!engine.starting(0, 35.));
+        }
     }
 
     #[test]

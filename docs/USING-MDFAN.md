@@ -18,6 +18,26 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 
 ## Fans and Find my fans
 
+On the [Gigabyte B650 GAMING X AX V2](boards/gigabyte-b650-gaming-x-ax-v2.md),
+Default assigns both CPU_OPT and SYS_FAN3_PUMP to Pump with a 60% minimum.
+Leave pump protection enabled unless you have confirmed a fan is connected.
+The optional Board T1, T2 and T5 sensors are chip inputs; their physical locations
+have not been established.
+
+Select **Organize** on Fans. Drag a fan name or its grip to reorder the
+rows on Fans and Overview. A group moves together. With a grip focused,
+the Up and Down arrow keys also move the row.
+
+Choose **New group** for one fan, then choose that group for each additional
+member. The suggested name is selected immediately. Type to replace it or edit **Group name** later. A new group gets an unused color.
+Click the color dot to customize it. Dragging lifts a card, and the line
+shows where it will land. Escape cancels the drag.
+Use the group's single profile selector to set the curve for every
+member. Choose **Independent** to leave with the current profile.
+Select **Done**, then **Apply**. Each fan keeps its own minimum, start/stop
+values, RPM and alerts.
+An individual assignment in Find my fans unlinks a member if its profile changes.
+
 Each row corresponds to a physical header. Assign a profile to enable control, enter a descriptive name and choose a minimum duty the connected fan can sustain. Choose **BIOS control** and Apply to release a previously assigned header. A controlled pump always has at least a 50% floor. Check **No tach** for a connected fan without an RPM signal. It can still follow PWM changes. A dash means RPM is unavailable. **0 RPM** means the header reported zero; this alone cannot distinguish a stopped fan from an empty connector. **No tach** means speed monitoring is disabled. A 0% command can still leave a fan spinning at its minimum speed. Overview reports unconfirmed ownership when manual or BIOS ownership cannot be verified.
 
 **Identify** requests full duty on one header for about five seconds. The engine must be controlling. It saves the header before its first write and, after the test, returns to the profile or restores BIOS control for a previously unassigned header. Pause cancels the test. Observe the actual fan and speed response.
@@ -64,14 +84,16 @@ In **Settings → Configuration → Import from Fan Control…**, select a JSON 
 
 | In the export | What mdfan does |
 |---|---|
-| Intel package / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum/subtract mixes and absolute or proportional offsets. File paths, unsupported sources, cycles and dependent curves are reported |
+| Intel package / AMD Tctl/Tdie / first NVIDIA core, time averages, supported temperature mixes | Maps recognized IDs, resolves custom sensor dependencies, imports average/max/min/sum/subtract mixes and absolute or proportional offsets. File paths, unsupported sources, cycles and dependent curves are reported |
 | Graph, Linear, Flat, Trigger, Auto | Imports recognizable percentage fields. Trigger preserves separate up and down delays. Auto uses mdfan feedback. Flat with explicit hysteresis stays a graph. Fractional duties round to whole percentages. Flat uses CPU package and rises to 100% at the critical temperature |
 | Directional hysteresis, delays, ignore at limits | Imports supported response fields and uses mdfan’s sustained-window behavior |
 | Per-control step rates and minimum | Imports whole-point rates with a 1,000 ms poll and reports rounding. May create a profile variant when two controls use different rates |
 | Follow/sync | Resolves an enabled percent-duty leader to a shared profile. Followers share the leader’s step limits and take the highest minimum in the chain, rounded up. Whole-point or proportional Follow offsets become Sync curves before floors. Reassigning the original header later does not retarget the Sync |
 | Motherboard control assignments | Matches chip identifier and channel index against the detected board. Duplicate controls, unknown chip/header, disabled/manual controls, unusable curves and an assigned pump minimum below 50% after rounding leave the affected header on BIOS control |
 | Curve mixes | Imports V288 Maximum, Sum, Average, Minimum and Subtract (IDs 0–4), including nested mixes. Subtract keeps the listed order. [Sensor IDs differ](FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Unknown IDs, cycles and unresolved inputs are reported and skipped. RPM curves require calibration and are unsupported |
-| Start/stop boosts, a maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. The window keeps saved tach settings by physical header. New headers default to tach enabled |
+| Dual-purpose fan/pump connector | Defaults to pump protection. For a confirmed case fan, use **Find my fans**, check **Case fan only (allows fan stop)**, select a profile and review the minimum on Fans before applying |
+| Start and Stop | Imports per-header percentages rounded up. Start lasts one poll. Minimum duty and pump floors still apply |
+| A maximum below 100%, optional missing-sensor handling | Omitted with review notes where recognized. Check that the fan can start and sustain its imported minimum. The window keeps saved tach settings by physical header. New headers default to tach enabled |
 
 ## Engine, tray and recovery
 
@@ -159,7 +181,7 @@ These commands accept `--quiet`: no message box, the result goes to the engine l
 
 **Engine → Start at sign-in** reads the installed Windows task each time you open Settings. Choose **Off**, **Immediately** (the default), **10 s**, **30 s** or **60 s**, or enter 1–3600 seconds under **Custom** and press **Set (s)**. Approve the Windows administrator prompt to change the trigger. The window reads the task back after the attempt. If it cannot verify the installed task for this account, the controls are unavailable.
 
-Task Scheduler can start the engine at sign-in without waiting for Windows to process the Startup folder. The delay applies only to sign-in. **Off** leaves the task available for manual starts and does not stop an engine already running. Setup preserves the trigger choice on upgrades but starts the engine immediately to verify installation. To start only on request, turn off both sign-in and window-open startup.
+Task Scheduler can start the engine at sign-in without waiting for Windows to process the Startup folder. The delay applies only to sign-in. **Off** leaves the task available for manual starts and does not stop an engine already running. Setup migrates an older disabled mdfan task to **Off** with on-demand starts available. It preserves the trigger choice on upgrades but starts the engine immediately to verify installation. To start only on request, turn off both sign-in and window-open startup.
 
 Choose Acrylic (default), Mica or Off in **Appearance**. **Engine** has **Start the engine when this window opens** (default on): when the window opens and finds no running engine, it runs the engine's logon task once, as Overview's **Start the engine** does, and shows "Starting the engine…" or why the start failed. It decides once, right after its first look at the engine's status, and leaves the engine alone when:
 

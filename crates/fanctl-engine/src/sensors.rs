@@ -163,6 +163,7 @@ pub(crate) fn resolve_sensor_slot(name: &str, sensors: &[SensorState]) -> Option
 enum SensorExec {
     File(usize),
     Offset(Option<usize>, f64, bool),
+    Board(Option<usize>),
     Windowed {
         source_slot: Option<usize>,
         sample_count: usize,
@@ -195,6 +196,9 @@ impl SensorState {
         let exec = match &kind {
             SensorKind::File { slot } => SensorExec::File(usize::from(*slot).wrapping_sub(1)),
             SensorKind::Offset { source, degrees, proportional } => SensorExec::Offset(resolve_sensor_slot(source, earlier), *degrees, *proportional),
+            SensorKind::BoardTemperature { input } => SensorExec::Board(
+                fanctl_core::config::BOARD_INPUTS.iter().position(|v| v == input)
+            ),
             SensorKind::TimeAverage {
                 source,
                 time_window_seconds,
@@ -238,7 +242,7 @@ impl SensorState {
 
     /// Preserve missing inputs through the graph. Only the display layer substitutes 100 °C.
     /// Each mix reuses the same scratch buffer.
-    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>, files: &[Option<f32>; 16]) -> Option<f64> {
+    pub(crate) fn evaluate(&mut self, values: &[Option<f64>], scratch: &mut Vec<f64>, files: &[Option<f32>; 16], board: &[Option<u8>; 3]) -> Option<f64> {
         match &mut self.exec {
             SensorExec::File(slot) => files.get(*slot).copied().flatten()
                 .filter(|v| (0.0..=150.0).contains(v)).map(f64::from),
@@ -248,6 +252,7 @@ impl SensorState {
                 let adjustment = if *proportional { *temp * *degrees / 100.0 } else { *degrees };
                 Some(if *temp >= TEMP_FAILSAFE { *temp } else { (*temp + adjustment).clamp(0.0, 150.0) })
             }
+            SensorExec::Board(slot) => slot.and_then(|i| board[i]).map(f64::from),
             SensorExec::Windowed {
                 source_slot,
                 sample_count: _,

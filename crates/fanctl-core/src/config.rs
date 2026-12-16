@@ -43,6 +43,49 @@ pub struct Config {
     /// Channels not listed are left to the BIOS.
     #[serde(rename = "channel")]
     pub channels: Vec<Channel>,
+    /// Display order in groups of physical header IDs. A group shares its profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "read_layout")]
+    pub fan_layout: Vec<FanGroup>,
+}
+
+/// A named group owns one curve. An unnamed row orders a single independent fan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanGroup {
+    pub members: Vec<u8>,
+    pub name: Option<String>,
+    pub profile: Option<String>,
+    pub color: Option<String>,
+}
+
+const GROUP_COLORS: [[u8; 3]; CHANNEL_COUNT] = [
+    [34, 184, 176], [249, 117, 104], [172, 132, 242], [240, 177, 57],
+    [85, 152, 242], [137, 202, 91], [233, 111, 169], [66, 198, 235],
+    [243, 142, 66], [129, 134, 242], [67, 196, 135], [222, 95, 110],
+    [206, 189, 82], [184, 107, 204], [98, 169, 196], [209, 147, 135],
+];
+
+fn parse_group_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
+impl FanGroup {
+    pub fn single(index: u8) -> Self {
+        Self { members: vec![index], name: None, profile: None, color: None }
+    }
+}
+
+fn read_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FanGroup>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Row { Group(FanGroup), Legacy(Vec<u8>) }
+    Ok(Vec::<Row>::deserialize(d)?.into_iter().map(|row| match row {
+        Row::Group(group) => group,
+        Row::Legacy(members) => FanGroup { members, name: None, profile: None, color: None },
+    }).collect())
 }
 
 fn default_poll_interval_ms() -> u32 {
@@ -63,6 +106,8 @@ pub struct CustomSensor {
 pub enum SensorKind {
     Offset { source: String, degrees: f64, #[serde(default)] proportional: bool },
     File { slot: u8 },
+    /// One-based IT8689E temperature input. Never a fan header index.
+    BoardTemperature { input: u8 },
     TimeAverage {
         source: String,
         time_window_seconds: u16,
@@ -77,10 +122,14 @@ pub enum SensorKind {
     },
 }
 
+/// Inputs in the same order as the three channels in the driver snapshot.
+pub const BOARD_INPUTS: [u8; 3] = [1, 2, 5];
+
 impl SensorKind {
     /// The sources this sensor reads.
     pub fn sources(&self) -> Vec<&str> {
         match self {
+            SensorKind::BoardTemperature { .. } => Vec::new(),
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => {
                 vec![source.as_str()]
             }
@@ -264,9 +313,26 @@ pub struct Channel {
     /// Floor for the duty written, in percent.
     #[serde(default)]
     pub min_duty: u8,
+    /// One-tick boost when leaving zero, before enforcing the header floor.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_duty: u8,
+    /// Positive commands below this value request a stop.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stop_duty: u8,
+    /// Explicit hardware declaration for a dual-purpose fan/pump connector only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub case_fan: bool,
     /// Whether the connected fan provides a speed signal. Omitted means true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub tach: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 fn is_true(value: &bool) -> bool {
@@ -315,6 +381,71 @@ pub fn named_revision(revision: u32, name: &str) -> u32 {
 }
 
 impl Config {
+    pub fn fan_group(&self, index: u8) -> Option<&FanGroup> {
+        self.fan_layout.iter().find(|g| g.name.is_some() && g.members.contains(&index))
+    }
+
+    pub fn profile_for<'a>(&'a self, channel: &'a Channel) -> Option<&'a String> {
+        match self.fan_group(channel.index) {
+            Some(group) => group.profile.as_ref(),
+            None => channel.profile.as_ref(),
+        }
+    }
+
+    pub fn ungroup(&mut self, index: u8) {
+        if let Some(pos) = self.fan_layout.iter().position(|g| g.name.is_some() && g.members.contains(&index)) {
+            let group = &mut self.fan_layout[pos];
+            if let Some(ch) = self.channels.iter_mut().find(|c| c.index == index) {
+                ch.profile.clone_from(&group.profile);
+            }
+            group.members.retain(|&i| i != index);
+            if group.members.is_empty() {
+                self.fan_layout[pos] = FanGroup::single(index);
+            } else {
+                self.fan_layout.insert(pos + 1, FanGroup::single(index));
+            }
+        }
+    }
+
+    /// Resolve by physical header so moving a group never changes its color.
+    pub fn group_color(&self, id: u8) -> [u8; 3] {
+        self.fan_group(id).and_then(|g| g.color.as_deref())
+            .and_then(parse_group_color).unwrap_or(GROUP_COLORS[0])
+    }
+
+    /// Reserve even later custom colors before assigning any defaults.
+    pub fn assign_group_colors(&mut self) {
+        let mut used: HashSet<_> = self.fan_layout.iter()
+            .filter_map(|g| g.color.as_deref().and_then(parse_group_color)).collect();
+        for group in &mut self.fan_layout {
+            if group.name.is_none() || group.color.is_some() { continue; }
+            if let Some([r, g, b]) = GROUP_COLORS.into_iter().find(|rgb| used.insert(*rgb)) {
+                group.color = Some(format!("#{r:02X}{g:02X}{b:02X}"));
+            }
+        }
+    }
+
+    fn migrate_groups(&mut self) -> Result<(), String> {
+        for (pos, group) in self.fan_layout.iter_mut().enumerate() {
+            if group.name.is_some() || group.members.len() < 2 { continue; }
+            if group.profile.is_some() || group.color.is_some() || group.members.len() > CHANNEL_COUNT {
+                return Err("Invalid unnamed fan group".into());
+            }
+            let mut shared = None;
+            for id in &group.members {
+                let ch = self.channels.iter_mut().find(|c| c.index == *id).ok_or("Missing grouped header")?;
+                if *shared.get_or_insert_with(|| ch.profile.clone()) != ch.profile {
+                    return Err("Legacy fan group has different profiles".into());
+                }
+                ch.profile = None;
+            }
+            group.profile = shared.flatten();
+            group.name = Some(format!("Group {}", pos + 1));
+        }
+        self.assign_group_colors();
+        Ok(())
+    }
+
     /// Stable fingerprint of the settings alone. Zero means unknown.
     pub fn revision(&self) -> u32 {
         fnv1a(2166136261, self.to_toml().bytes()).max(1)
@@ -325,7 +456,8 @@ impl Config {
     }
 
     pub fn from_toml_for_board(text: &str, board: Option<&BoardDescription>) -> Result<Self, String> {
-        let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.migrate_groups()?;
         config.validate_for_board(board).map_err(|errors| errors.join("\n"))?;
         Ok(config)
     }
@@ -360,6 +492,11 @@ impl Config {
             if known.contains(sensor.name.as_str()) {
                 errors.push(format!("sensor name \"{}\" is used twice or is a built-in source", sensor.name));
             }
+            if let SensorKind::BoardTemperature { input } = sensor.kind
+                && (!BOARD_INPUTS.contains(&input) || board.is_some_and(|b| b.chip != "IT8689E"))
+            {
+                errors.push(format!("Unsupported board temperature input T{input}"));
+            }
             let sources = sensor.kind.sources();
             if sources.len() > 128 {
                 errors.push(format!("sensor \"{}\": at most 128 inputs are supported", sensor.name));
@@ -372,7 +509,9 @@ impl Config {
                     errors.push(format!("{}: file slot must be 1..16", sensor.name)),
                 _ => {}
             }
-            if sources.is_empty() && !matches!(sensor.kind, SensorKind::File { .. }) {
+            if sources.is_empty()
+                && !matches!(sensor.kind, SensorKind::File { .. } | SensorKind::BoardTemperature { .. })
+            {
                 errors.push(format!("sensor \"{}\" has no sources", sensor.name));
             }
             for source in sources {
@@ -529,20 +668,72 @@ impl Config {
             if std::mem::replace(&mut seen[index], true) {
                 errors.push(format!("channel index {} is listed twice", channel.index));
             }
+            let header = board.and_then(|b| b.headers.get(index));
+            if channel.case_fan && header.is_some_and(|h| h.role != HeaderRole::FanOrPump) {
+                errors.push(format!("channel {name}: case_fan requires a dual-purpose fan/pump header"));
+            }
+            if channel.start_duty > 100 || channel.stop_duty > 100 {
+                errors.push(format!("channel {name}: start_duty and stop_duty must be in 0-100"));
+            }
             if channel.min_duty > 100 {
                 errors.push(format!("channel \"{}\": min_duty {} is above 100", name, channel.min_duty));
             }
-            if let Some(profile) = &channel.profile {
+            if let Some(profile) = self.profile_for(channel) {
                 if !profiles.contains_key(profile.as_str()) {
                     errors.push(format!("channel \"{}\" uses unknown profile \"{}\"", name, shown(profile)));
                 }
-                let floor = board.and_then(|board| board.headers.get(index)).map_or(0, |header| header.min_duty());
+                let floor = header.map_or(0, |h| h.configured(Some(channel)).min_duty());
                 if channel.min_duty < floor {
                     errors.push(format!("the pump channel needs min_duty of at least {floor}"));
                 }
             }
         }
 
+        let mut listed = [false; CHANNEL_COUNT];
+        let mut names = HashSet::new();
+        for group in &self.fan_layout {
+            if let Some(name) = &group.name {
+                if check_name(&mut errors, "fan group", name) {
+                    let key = name.trim().to_lowercase();
+                    if matches!(key.as_str(), "independent" | "new group") {
+                        errors.push("Reserved fan group name".into());
+                    } else if !names.insert(key) {
+                        errors.push("Duplicate fan group name".into());
+                    }
+                }
+                if group.color.as_deref().is_some_and(|s| parse_group_color(s).is_none()) {
+                    errors.push("Fan group color must use #RRGGBB".into());
+                }
+            } else if group.members.len() != 1 || group.profile.is_some() || group.color.is_some() {
+                errors.push("Unnamed rows must contain one independent fan".into());
+            }
+            if group.members.is_empty() || group.members.len() > CHANNEL_COUNT {
+                errors.push("fan_layout requires nonempty groups of physical headers".into());
+                break;
+            }
+            for &index in &group.members {
+                let Some(slot) = listed.get_mut(usize::from(index)) else {
+                    errors.push("fan_layout contains an invalid header".into());
+                    break;
+                };
+                if std::mem::replace(slot, true) || board.is_some_and(|b| usize::from(index) >= b.headers.len()) {
+                    errors.push("fan_layout contains a duplicate or unavailable header".into());
+                    break;
+                }
+                if group.name.is_some() {
+                    let Some(ch) = self.channels.iter().find(|c| c.index == index) else {
+                        errors.push("grouped headers must be configured".into());
+                        break;
+                    };
+                    if board.and_then(|b| b.headers.get(usize::from(index))).is_some_and(|h| h.configured(Some(ch)).min_duty() > 0) {
+                        errors.push("Keep pump headers independent".into());
+                    }
+                    if ch.profile.is_some() {
+                        errors.push("Set the profile on the group, not on a member".into());
+                    }
+                }
+            }
+        }
         errors.finish()
     }
 
@@ -557,6 +748,7 @@ impl Config {
             name: name.to_string(),
             profile: profile.map(str::to_string),
             min_duty,
+            start_duty: 0, stop_duty: 0, case_fan: false,
             tach: true,
         };
         let profile = |name: &str, sensor: &str, points: &[(f64, u8)]| Profile {
@@ -601,6 +793,7 @@ impl Config {
                 channel(6, "SYS_FAN5", None, 0),
                 channel(7, "SYS_FAN6", None, 0),
             ],
+            fan_layout: Vec::new(),
         }
     }
 
@@ -634,7 +827,7 @@ impl Config {
             channels: board.headers.iter().take(CHANNEL_COUNT).enumerate().map(|(index, header)| {
                 let (profile, min_duty) = match header.role {
                     HeaderRole::Cpu => (Some("CPU"), 30),
-                    HeaderRole::Pump => (Some("Pump"), 60),
+                    HeaderRole::Pump | HeaderRole::FanOrPump => (Some("Pump"), 60),
                     HeaderRole::System => (None, 0),
                 };
                 Channel {
@@ -642,9 +835,11 @@ impl Config {
                     name: header.name.into(),
                     profile: profile.map(str::to_owned),
                     min_duty,
+                    start_duty: 0, stop_duty: 0, case_fan: false,
                     tach: true,
                 }
             }).collect(),
+            fan_layout: Vec::new(),
         }
     }
 
@@ -792,6 +987,50 @@ mod tests {
             let error = Config::from_toml(&invalid).unwrap_err();
             assert!(error.contains("CPU") && error.contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn fan_group_colors_follow_members_and_respect_custom_choices() {
+        let mut cfg = Config::from_toml(&format!("fan_layout = [[2,3],[5,6]]\n{}", Config::example().to_toml())).unwrap();
+        assert_eq!(cfg.group_color(3), [34, 184, 176]);
+        assert_eq!(cfg.group_color(5), GROUP_COLORS[1]);
+        cfg.fan_layout.swap(0, 1);
+        cfg.fan_layout[0].color = None;
+        cfg.fan_layout[1].color = Some("#f97568".into());
+        cfg.assign_group_colors();
+        assert_eq!(cfg.group_color(5), GROUP_COLORS[0]);
+        assert_eq!(cfg.group_color(2), GROUP_COLORS[1]);
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        for name in [" ", " Independent", "new GROUP", "group 1 "] {
+            cfg.fan_layout[0].name = Some(name.into());
+            assert!(cfg.validate().is_err());
+        }
+        cfg.fan_layout[0].name = Some("Fans".into());
+        for invalid in ["#ff", "#+12345", "123456", "#FFXX00", "#🎯ab"] {
+            cfg.fan_layout[0].color = Some(invalid.into());
+            assert!(Config::from_toml(&cfg.to_toml()).is_err());
+        }
+    }
+
+    #[test]
+    fn fan_group_migrates_legacy_layout_without_changing_control() {
+        let example = Config::example();
+        let mut cfg = Config::from_toml(&format!("fan_layout = [[2,3,4],[0]]\n{}", example.to_toml())).unwrap();
+        for ch in &cfg.channels {
+            assert_eq!(cfg.profile_for(ch), example.channels[ch.index as usize].profile.as_ref());
+        }
+        assert!(cfg.channels[2..5].iter().all(|ch| ch.profile.is_none()));
+        assert_eq!(cfg.fan_layout[0].profile.as_deref(), Some("Case"));
+        cfg.fan_layout[0].profile = Some("CPU".into());
+        cfg.ungroup(3);
+        assert_eq!(cfg.channels[3].profile.as_deref(), Some("CPU"));
+        assert_eq!(cfg.fan_layout[0].members, [2, 4]);
+        cfg.fan_layout[0].profile = None;
+        assert_eq!(cfg.profile_for(&cfg.channels[4]), None);
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        cfg.channels[2].profile = Some("CPU".into());
+        assert!(cfg.validate().is_err());
+        assert!(Config::from_toml(&format!("fan_layout = [[0,2]]\n{}", example.to_toml())).is_err());
     }
 
     #[test]
@@ -985,6 +1224,35 @@ mod tests {
         let mut config = Config::example();
         config.profiles[0].speed_profile = vec![(50.0, 30), (40.0, 40)];
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_board_temperature_file_and_offset_sensors_together() {
+        let gigabyte = crate::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let mut cfg = Config::generic_for(gigabyte);
+        cfg.sensors.extend([
+            CustomSensor { name: "Board T1".into(), kind: SensorKind::BoardTemperature { input: 1 } },
+            CustomSensor { name: "Board Adj".into(), kind: SensorKind::Offset { source: "Board T1".into(), degrees: -2.5, proportional: false } },
+            CustomSensor { name: "External".into(), kind: SensorKind::File { slot: 3 } },
+        ]);
+        cfg.validate_for_board(Some(gigabyte)).unwrap();
+        assert_eq!(Config::from_toml_for_board(&cfg.to_toml(), Some(gigabyte)).unwrap(), cfg);
+        assert!(cfg.validate_for_board(Some(MSI_MPG_Z790_CARBON_WIFI)).is_err());
+
+        let mut bad_file = cfg.clone();
+        bad_file.sensors[3].kind = SensorKind::File { slot: 0 };
+        assert!(bad_file.validate_for_board(Some(gigabyte)).is_err());
+
+        let mut bad_offset = cfg.clone();
+        bad_offset.sensors[2].kind = SensorKind::Offset { source: "Board T1".into(), degrees: 101.0, proportional: false };
+        assert!(bad_offset.validate_for_board(Some(gigabyte)).is_err());
+
+        let mut empty_mix = cfg;
+        empty_mix.sensors.push(CustomSensor {
+            name: "Empty".into(),
+            kind: SensorKind::Mix { mix_function: MixFunction::Max, sources: vec![] },
+        });
+        assert!(empty_mix.validate_for_board(Some(gigabyte)).unwrap_err().iter().any(|e| e.contains("no sources")));
     }
 
     #[test]

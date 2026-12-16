@@ -35,9 +35,15 @@ below; line numbers refer to 0.9.6.
 
 MPL-2.0 allows this combination with the GPL (MPL-2.0 §3.3).
 
+The IT8689E diagnostic and AMD temperature ports use LibreHardwareMonitor
+[920c7823](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/920c78236589abfe7431eb077495ffc7603424bd/LibreHardwareMonitorLib)
+(MPL-2.0), specifically `Hardware/Motherboard/Lpc/{LpcIO,IT87XX}.cs`,
+`KernelDriver/RawSuperIoRegister.cs`, `KernelDriver/PawnIo/{LpcPort,AmdFamily17}.cs`,
+`Hardware/Cpu/Amd17Cpu.cs` and `Hardware/Mutexes.cs`.
+
 ## PawnIO modules (LGPL-2.1)
 
-`crates/fanctl-hw/modules/LpcIO.bin` and `IntelMSR.bin` are the signed modules from
+`crates/fanctl-hw/modules/LpcIO.bin`, `IntelMSR.bin` and `AMDFamily17.bin` are the signed modules from
 <https://github.com/namazso/PawnIO.Modules>, unmodified, as shipped with LibreHardwareMonitor. Their source is in that
 repository.
 

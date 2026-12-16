@@ -50,5 +50,9 @@ before any fresh manual takeover. Do not publish the GPU UUID.
 
 Synthetic devices cover multiple fans, range clamping, external ownership,
 partial failure and restoration retries. The daemon tests cover cooling,
-missing samples, pause, sleep, Fan Control takeover and exit. Actual NVML
-write support, tachometer behavior and native stop remain unverified on hardware.
+missing samples, pause, sleep, Fan Control takeover and exit. On the MSI Z790 system the owner confirmed both fans entered manual policy at
+60%, responded audibly and returned to automatic on pause and normal exit.
+A separate combined build recorded automatic policy and zero RPM on a modified-VBIOS
+RTX 4060. This does not verify a manual-to-stop transition. Hardware checks of
+interrupted recovery and sleep/wake remain outstanding. Control is experimental
+and disabled by default.

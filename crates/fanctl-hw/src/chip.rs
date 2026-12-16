@@ -22,6 +22,8 @@ pub struct Snapshot {
     pub channels: [ChannelReading; CHANNEL_COUNT],
     /// First read error of the batch, if any.
     pub error: Option<String>,
+    /// Optional integer temperatures in °C, ordered by config::BOARD_INPUTS.
+    pub board_temps: [Option<u8>; 3],
 }
 
 /// The driver's saved state for a header. Retain it until restore succeeds.
@@ -73,8 +75,16 @@ pub fn detect(dll: &PawnDll) -> Result<Box<dyn Chip + '_>, DetectError> {
     Err(absent)
 }
 
+pub fn probe_for_board<'a>(dll: &'a PawnDll, board: &BoardDescription) -> Result<Box<dyn Chip + 'a>, DetectError> {
+    // Never send another vendor's unlock sequence to a known ITE board.
+    match board.chip {
+        "IT8689E" => crate::it8689e::It8689e::detect(dll),
+        _ => detect(dll),
+    }
+}
+
 pub fn detect_for_board<'a>(dll: &'a PawnDll, board: &BoardDescription) -> Result<Box<dyn Chip + 'a>, String> {
-    let chip = detect(dll).map_err(|error| board.unsupported(&error.to_string()))?;
+    let chip = probe_for_board(dll, board).map_err(|error| board.unsupported(&error.to_string()))?;
     board.check_chip(chip.name(), chip.channel_count())?;
     Ok(chip)
 }

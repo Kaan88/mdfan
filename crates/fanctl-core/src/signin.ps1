@@ -13,7 +13,7 @@ try {
     throw
 }
 $d = $task.Definition
-if (!$task.Enabled -or $d.Triggers.Count -ne 1 -or $d.Actions.Count -ne 1) { throw 'Unexpected task layout' }
+if ($d.Triggers.Count -ne 1 -or $d.Actions.Count -ne 1) { throw 'Unexpected task layout' }
 $t = $d.Triggers.Item(1)
 $a = $d.Actions.Item(1)
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -23,6 +23,8 @@ if ($t.Type -ne 9 -or (Resolve-TaskSid $t.UserId) -ne $me -or
     $d.Principal.RunLevel -ne 1 -or $a.Type -ne 0 -or $a.Path.Trim('"') -ne $exe -or $a.Arguments) {
     throw 'Unexpected task owner or action'
 }
-if (!$t.Enabled) { 'off' }
+# Older installs had no sign-in toggle. Recognize a disabled task only after
+# validating the same account and protected action; Setup migrates it to Off.
+if (!$task.Enabled -or !$t.Enabled) { 'off' }
 elseif (!$t.Delay) { '0' }
 else { [Xml.XmlConvert]::ToTimeSpan($t.Delay).TotalSeconds.ToString([Globalization.CultureInfo]::InvariantCulture) }

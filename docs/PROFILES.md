@@ -4,13 +4,13 @@ A profile answers three questions. Which temperature matters? What duty should t
 
 ![Input, curve points and directional response controls](../crates/fanctl/screenshots/curves-dark.png)
 
-## From temperature to fan duty
+## From temperature to fan duty on a Graph curve
 
 1. Read CPU package and GPU core, then evaluate derived sensors in file order. A profile reads one of those values.
 2. **Direct** uses the current input each tick. **Smoothed** first decides which temperature has held long enough to use.
 3. Interpolate between curve points and round to the nearest whole percent. Below the first point, use its duty. The engine makes falling duty segments level, adds a 100 °C / 100% point, and never reduces duty farther along the curve.
 4. Apply the directional duty step rules. The first computed duty can go straight to its target. Later ticks can move partway, skip a small change or hold.
-5. Clamp the result to the individual fan’s minimum and the board’s pump minimum. Response state belongs to each assigned header. These floors affect the written duty, while the step calculation remembers the duty **before** the floor.
+5. Below the optional Stop threshold, request zero. Clamp the result to the individual fan’s minimum and the board’s pump minimum. When starting from zero, the optional Start setting can boost the first poll. Response state belongs to each assigned header. These floors affect the written duty, while the step calculation remembers the duty **before** the floor.
 
 For example, two system fans share a profile with points at 60 °C / 40% and 70 °C / 60%. At an accepted 65 °C the target is 50%. Once the response settles, a fan with a 30% minimum receives 50%, and one with a 55% minimum receives 55%. A header assigned **BIOS control** takes its duty from the motherboard. On the reference board the default CPU minimum is 30%, the configured pump minimum is 60%, and the independent pump safety floor is 50%.
 

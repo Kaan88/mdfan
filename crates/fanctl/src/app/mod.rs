@@ -15,10 +15,12 @@
 //! Deliberately not here: the engine (it is another process: `engine` names its window and its
 //! task), the rules of what is shown (`logic`), and a tray icon (the engine's own).
 
+mod color_edit;
 mod configurations;
 mod curves;
 mod curve_types;
 mod fans;
+mod fan_order;
 mod history;
 mod icon;
 mod import;
@@ -161,12 +163,17 @@ pub enum T {
     NoTach(u8),
     Identify(u8),
     FindFans,
+    OrganizeFans,
+    MoveFan(u8),
+    FanGroup(u8),
+    GroupColor(u8),
     SetupPrimary,
     SetupNo,
     SetupCancel,
     SetupName,
     SetupProfile,
     SetupTach,
+    SetupCaseFan,
     ConfigList,
     ConfigName,
     ConfigNew,
@@ -240,7 +247,8 @@ const HISTORY_METRIC_SLOT: usize = PROFILE_PICKER_SLOT + 1;
 const HISTORY_RANGE_SLOT: usize = HISTORY_METRIC_SLOT + 1;
 const SETUP_PROFILE_SLOT: usize = HISTORY_RANGE_SLOT + 1;
 const CONFIG_LIST_SLOT: usize = SETUP_PROFILE_SLOT + 1;
-const DROPDOWNS: [T; CONFIG_LIST_SLOT + 7] = {
+const GROUP_SLOT: usize = CONFIG_LIST_SLOT + 7;
+const DROPDOWNS: [T; GROUP_SLOT + CHANNEL_COUNT] = {
     let fixed = [
         T::InputDd,
         T::ResponseKind,
@@ -249,7 +257,7 @@ const DROPDOWNS: [T; CONFIG_LIST_SLOT + 7] = {
         T::MixFn,
         T::AddSource,
     ];
-    let mut targets = [T::ChanProfile(0); CONFIG_LIST_SLOT + 7];
+    let mut targets = [T::ChanProfile(0); GROUP_SLOT + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
@@ -270,6 +278,11 @@ const DROPDOWNS: [T; CONFIG_LIST_SLOT + 7] = {
     targets[CONFIG_LIST_SLOT + 4] = T::CurveSecond;
     targets[CONFIG_LIST_SLOT + 5] = T::CurveOperation;
     targets[CONFIG_LIST_SLOT + 6] = T::CurveExtra;
+    i = 0;
+    while i < CHANNEL_COUNT {
+        targets[GROUP_SLOT + i] = T::FanGroup(i as u8);
+        i += 1;
+    }
     targets
 };
 /// Text fields in slot order.
@@ -393,8 +406,8 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
-            T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
+            T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
@@ -432,6 +445,7 @@ impl T {
             T::SensorSource => 3,
             T::MixFn => 4,
             T::AddSource => 5,
+            T::FanGroup(i) => GROUP_SLOT + usize::from(i),
             T::ChanProfile(i) => 6 + usize::from(i),
             T::SetupProfile => SETUP_PROFILE_SLOT,
             T::ConfigList => CONFIG_LIST_SLOT,
@@ -485,11 +499,12 @@ impl T {
                 | T::RemoveSensor
                 | T::NoTach(_)
                 | T::Identify(_)
+                | T::OrganizeFans | T::GroupColor(_) | T::MoveFan(..)
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
                 | T::SetupCancel
-                | T::SetupTach
+                | T::SetupTach | T::SetupCaseFan
                 | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
                 | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
@@ -544,6 +559,10 @@ pub struct FanApp {
     board: BoardIdentity,
     pub status: Option<StatusBlock>,
     fan_scroll: usize,
+    organizing: bool,
+    fan_drag: Option<u8>,
+    fan_motion: Option<(u8, Instant, f32, f32)>,
+    group_color: Option<color_edit::ColorEdit<u8>>,
     overview_scroll: usize,
     view: EngineView,
     watch: [Watch; 2],
@@ -632,7 +651,7 @@ impl FanApp {
         let mut dds: Vec<Dropdown<usize>> =
             (0..DROPDOWNS.len()).map(|_| Dropdown::new(Vec::<(usize, String)>::new(), 0)).collect();
         dds[1] = Dropdown::new(vec![(0, "Smoothed"), (1, "Direct")], 0);
-        dds[2] = Dropdown::new(curve_types::SENSOR_TYPES, 0);
+        dds[2] = Dropdown::new(Self::sensor_kinds(board.description), 0);
         dds[4] = Dropdown::new(vec![(0, "Minimum"), (1, "Maximum"), (2, "Delta"), (3, "Average"), (4, "Sum"), (5, "Subtract")], 3);
         dds[T::HistoryMetric.dd_slot().unwrap()] = Dropdown::new([(0, "Duty %"), (1, "RPM")], 0);
         dds[T::HistoryRange.dd_slot().unwrap()] = Dropdown::new(history::RANGES, 0);
@@ -660,6 +679,10 @@ impl FanApp {
             board,
             status: None,
             fan_scroll: 0,
+            organizing: false,
+            fan_drag: None,
+            fan_motion: None,
+            group_color: None,
             overview_scroll: 0,
             view: EngineView::Off,
             watch: [Watch::default(); 2],
@@ -862,23 +885,40 @@ impl FanApp {
         }
         for i in 0..CHANNEL_COUNT {
             let (name, profile, min_duty) = match logic::channel_of(&self.edit, i) {
-                Some(channel) => (channel.name.clone(), channel.profile.clone(), f64::from(channel.min_duty)),
+                Some(channel) => (channel.name.clone(), self.edit.profile_for(channel).cloned(), f64::from(channel.min_duty)),
                 None => (logic::spare_name(i), None, 0.0),
             };
-            self.texts[1 + i].field.field_mut().set_text(&name);
+            let label = if self.organizing {
+                self.edit.fan_group(i as u8).and_then(|g| g.name.as_deref()).unwrap_or_default()
+            } else { &name };
+            self.texts[1 + i].field.field_mut().set_text(label);
             let selected = profile
                 .as_deref()
                 .and_then(|name| self.edit.profiles.iter().position(|p| p.name == name))
                 .map_or(0, |k| k + 1);
             self.dds[6 + i] = Dropdown::new(options.clone(), selected);
-            let floor = f64::from(self.headers().get(i).map_or(0, |header| header.min_duty()));
+            self.dds[GROUP_SLOT + i] = self.group_picker(i);
+            let floor = f64::from(self.headers().get(i).map_or(0, |header| header.configured(logic::channel_of(&self.edit, i)).min_duty()));
             self.nums[11 + i].nf = NumberField::new(floor, 100.0, 1.0, min_duty.max(floor));
         }
     }
 
+    fn sensor_kinds(description: Option<&BoardDescription>) -> Vec<(usize, &'static str)> {
+        let mut kinds = curve_types::SENSOR_TYPES.to_vec();
+        if description.is_some_and(|b| b.chip == "IT8689E") {
+            let base = curve_types::SENSOR_TYPES.len();
+            kinds.extend([(base, "Board T1"), (base + 1, "Board T2"), (base + 2, "Board T5")]);
+        }
+        kinds
+    }
+
     /// The sensor editor's widgets from `edit.sensors[cur_sensor]`.
     fn sync_sensor_editor(&mut self) {
-        self.dds[T::AddSensor.dd_slot().unwrap()] = Dropdown::new(curve_types::SENSOR_TYPES, 0).with_placeholder("Add sensor");
+        let kinds = Self::sensor_kinds(self.description());
+        if self.dds[2].options().len() != kinds.len() {
+            self.dds[2] = Dropdown::new(kinds.clone(), 0);
+        }
+        self.dds[T::AddSensor.dd_slot().unwrap()] = Dropdown::new(kinds, 0).with_placeholder("Add sensor");
         let Some(sensor) = self.cur_sensor.and_then(|i| self.edit.sensors.get(i)).cloned() else {
             self.texts[0].field.field_mut().set_text("");
             self.dds[2].select(0);
@@ -899,6 +939,10 @@ impl FanApp {
             SensorKind::File { slot } => {
                 window = f64::from(*slot);
                 4
+            }
+            SensorKind::BoardTemperature { input } => {
+                curve_types::SENSOR_TYPES.len()
+                    + fanctl_core::config::BOARD_INPUTS.iter().position(|i| i == input).unwrap_or(0)
             }
             SensorKind::TimeAverage { source, time_window_seconds } => {
                 window = f64::from(*time_window_seconds);
@@ -929,7 +973,7 @@ impl FanApp {
                 self.missing_source(source)
             }
             SensorKind::Offset { source, .. } => self.missing_source(source),
-            SensorKind::File { .. } | SensorKind::Mix { .. } => None,
+            SensorKind::File { .. } | SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => None,
         };
         let options = self.sensor_options(missing.as_deref());
         let selected = source_index.or(missing.map(|_| options.len() - 1)).unwrap_or(0);
@@ -1021,6 +1065,11 @@ impl FanApp {
     }
 
     /// Whether the selected sensor is a mix (its editor shows the function and the chips).
+    pub fn sensor_is_board(&self) -> bool {
+        self.cur_sensor.and_then(|i| self.edit.sensors.get(i))
+            .is_some_and(|s| matches!(s.kind, SensorKind::BoardTemperature { .. }))
+    }
+
     pub fn sensor_is_mix(&self) -> bool {
         self.dds[2].selected() == Some(2)
     }
@@ -1049,7 +1098,7 @@ impl FanApp {
                         | SensorKind::ExponentialMovingAvg { time_window_seconds, .. } => *time_window_seconds = v as u16,
                         SensorKind::Offset { degrees, .. } => *degrees = v,
                         SensorKind::File { slot } => *slot = v as u8,
-                        SensorKind::Mix { .. } => {}
+                        SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => {}
                     }
                 }
             }
@@ -1110,6 +1159,15 @@ impl FanApp {
                 // sensor and the mixes that take it follow the new name.
                 if let Some(index) = self.cur_sensor {
                     logic::rename_sensor(&mut self.edit, index, &name);
+                }
+            }
+            T::ChanName(i) if self.organizing => {
+                let name = self.texts[1 + usize::from(i)].field.text().to_string();
+                if let Some(group) = self.edit.fan_layout.iter_mut().find(|g| g.name.is_some() && g.members.contains(&i)) {
+                    group.name = Some(name);
+                    for j in 0..CHANNEL_COUNT {
+                        self.dds[GROUP_SLOT + j] = self.group_picker(j);
+                    }
                 }
             }
             T::ChanName(i) => {
@@ -1180,14 +1238,14 @@ impl FanApp {
                 }
                 self.sync_response();
             }
-            T::ChanProfile(i) => {
-                let index = i;
-                if let Some(channel) = self.edit.channels.iter_mut().find(|c| c.index == index) {
-                    channel.profile = if choice == 0 {
-                        None
-                    } else {
-                        self.edit.profiles.get(choice - 1).map(|p| p.name.clone())
-                    };
+            T::ChanProfile(i) => self.assign_fan_profile(i,choice),
+            T::FanGroup(i) => {
+                if let Some(&value) = self.dds[GROUP_SLOT + usize::from(i)].value(choice) {
+                    self.group_with(i, value);
+                    if value == usize::MAX && self.edit.fan_group(i).is_some() {
+                        self.focus.focus(T::ChanName(i));
+                        self.texts[1 + usize::from(i)].field.field_mut().select_all();
+                    }
                 }
             }
             T::SensorKind | T::SensorSource | T::MixFn | T::AddSource => self.choose_sensor(t, choice),
@@ -1219,6 +1277,7 @@ impl FanApp {
                     | SensorKind::ExponentialMovingAvg { source, time_window_seconds } => {
                         (source.clone(), *time_window_seconds)
                     }
+                    SensorKind::BoardTemperature { .. } => (SOURCE_CPU_PACKAGE.to_string(),20),
                     SensorKind::Mix { sources, .. } => {
                         (sources.first().cloned().unwrap_or_else(|| SOURCE_CPU_PACKAGE.to_string()), 20)
                     }
@@ -1228,6 +1287,9 @@ impl FanApp {
                     1 => SensorKind::ExponentialMovingAvg { source, time_window_seconds: window },
                     3 | 5 => SensorKind::Offset { source, degrees: 0.0, proportional: choice == 5 },
                     4 => SensorKind::File { slot: 1 },
+                    6..=8 => SensorKind::BoardTemperature {
+                        input: fanctl_core::config::BOARD_INPUTS[choice - curve_types::SENSOR_TYPES.len()],
+                    },
                     _ => SensorKind::Mix { mix_function: MixFunction::Avg, sources: vec![source] },
                 };
             }
@@ -1252,7 +1314,7 @@ impl FanApp {
                         *source = source_value;
                     }
                 }
-                SensorKind::Mix { .. } => {}
+                SensorKind::BoardTemperature { .. } | SensorKind::Mix { .. } => {}
             },
             T::AddSource => {
                 if let Some(value) = add_value
@@ -1400,6 +1462,13 @@ impl FanApp {
             return;
         }
         self.deletion_block = None;
+        if self.organizing {
+            self.organizing = false;
+            self.group_color = None;
+            self.fan_drag = None;
+            self.fan_motion = None;
+            self.sync_channels();
+        }
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1431,10 +1500,8 @@ impl FanApp {
 
     /// The row of a driven fan opens that fan's profile: the one the engine runs it with.
     fn open_fan_profile(&mut self, channel: usize) {
-        let profile = [self.saved.channels.as_slice(), self.edit.channels.as_slice()]
-            .into_iter()
-            .filter_map(|channels| channels.iter().find(|c| usize::from(c.index) == channel))
-            .find_map(|c| c.profile.clone());
+        let profile = [&self.saved, &self.edit].into_iter()
+            .find_map(|cfg| cfg.profile_for(logic::channel_of(cfg, channel)?).cloned());
         if let Some(k) = profile.and_then(|name| self.edit.profiles.iter().position(|p| p.name == name)) {
             self.show_profile(k);
         }
@@ -1482,7 +1549,8 @@ impl FanApp {
             }
             BannerAction::ShowStalled(index) => {
                 self.go_to_page(Page::Fans);
-                self.fan_scroll = index;
+                self.fan_scroll = fan_order::order(&self.edit, self.headers().len()).iter()
+                    .position(|&i|i==index).unwrap_or(0);
                 Effect::None
             }
         }
@@ -1638,7 +1706,7 @@ impl FanApp {
         let name = self.profile()?.name.clone();
         let block = self.status.as_ref().filter(|_| self.view.controlling())?;
         let channel = (0..block.channel_count()).find(|&i| {
-            logic::channel_of(&self.saved, i).is_some_and(|c| c.profile.as_deref() == Some(name.as_str()))
+            logic::channel_of(&self.saved, i).is_some_and(|c| self.saved.profile_for(c).map(String::as_str) == Some(name.as_str()))
         })?;
         let status = &block.channels[channel];
         (status.controlled == 1 && status.applied_duty.is_finite()).then_some(status.applied_duty)
@@ -1657,7 +1725,7 @@ impl FanApp {
         (0..self.headers().len())
             .map(|i| match self.status.as_ref().filter(|_| self.view.alive()) {
                 Some(block) => block.channels[i].controlled == 1,
-                None => logic::channel_of(&self.saved, i).is_some_and(|c| c.profile.is_some()),
+                None => logic::channel_of(&self.saved, i).is_some_and(|c| self.saved.profile_for(c).is_some()),
             })
             .collect()
     }
@@ -1764,6 +1832,8 @@ impl FanApp {
 
     /// Lets go of every press the window holds, without acting (rule 2).
     fn let_go(&mut self) {
+        self.fan_drag = None;
+        self.fan_motion = None;
         self.drag = None;
         self.text_press = None;
         self.wheel_rem = 0.0;
@@ -1808,8 +1878,9 @@ impl FanApp {
             T::RemoveSensor => self.cur_sensor.is_some(),
             T::AddSource => !self.dds[5].options().is_empty()
                 && r.y >= layout.s_body.y && r.bottom() <= layout.s_body.bottom(),
+            T::ChanName(i) if self.organizing => self.edit.fan_group(i).is_some(),
             T::ChanName(i) | T::ChanMin(i) => {
-                logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| c.profile.is_some())
+                logic::channel_of(&self.edit, usize::from(i)).is_some_and(|c| self.edit.profile_for(c).is_some())
             }
             T::NoTach(i) => self.headers().get(usize::from(i)).is_some_and(|header| header.has_tach),
             T::Identify(i) => {
@@ -1819,6 +1890,7 @@ impl FanApp {
             }
             T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
                 || (self.identify_enabled() && !self.identify_busy()),
+            T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
             T::Apply | T::Revert => !self.pending.is_empty(),
@@ -1839,9 +1911,33 @@ impl FanApp {
         if self.page == Page::Sensors && self.history.menu.is_some() {
             return history::series_event(self, cx, layout, e);
         }
+        if let Some(picker) = &mut self.group_color {
+            use mdshared_ui::colour_picker::Confirmation;
+            let id = picker.source;
+            let (w,h) = cx.size();
+            let answer = picker.event(layout.swatch[id as usize], Rect::new(0.,0.,w,h), e);
+            if let Confirmation::Applied([r,g,b]) = answer
+                && let Some(group) = self.edit.fan_layout.iter_mut().find(|g| g.name.is_some() && g.members.contains(&id)) {
+                group.color = Some(format!("#{r:02X}{g:02X}{b:02X}"));
+                self.after_edit();
+            }
+            if !matches!(answer, Confirmation::Open) {
+                self.group_color = None;
+                cx.forget_click();
+            }
+            cx.request_redraw_all();
+            return !matches!(e, Event::Focus(_) | Event::Scale(_) | Event::PressLost { .. });
+        }
         // An open drop-down takes the event before anything else, so a press or wheel over its
         // list never reaches a control under it (rule 5).
-        for t in DROPDOWNS {
+        // A group menu can extend over earlier rows. Give it first refusal.
+        let mut targets = DROPDOWNS;
+        if self.page == Page::Fans
+            && let Some(open) = self.dds.iter().position(Dropdown::is_open)
+        {
+            targets.swap(0, open);
+        }
+        for t in targets {
             if !self.widget_on_page(t) {
                 continue;
             }
@@ -1865,6 +1961,15 @@ impl FanApp {
                 InputOutcome::Chosen(choice) => {
                     self.set_focus(cx, Some(t));
                     self.choose(t, choice);
+                    if let T::FanGroup(id) = t
+                        && self.focus.is_focused(T::ChanName(id)) {
+                        let count = self.headers().len();
+                        let order = fan_order::order(&self.edit, count);
+                        if let Some(pos) = order[..count].iter().position(|&i| i == usize::from(id)) {
+                            let visible = layout.f_visible.len().max(1);
+                            self.fan_scroll = self.fan_scroll.min(pos).max((pos+1).saturating_sub(visible));
+                        }
+                    }
                     cx.request_redraw_all();
                     return true;
                 }
@@ -2209,9 +2314,9 @@ impl FanApp {
             return configurations::BUTTONS.into_iter().find_map(check);
         }
         if self.page == Page::Fans && self.wizard.is_some() {
-            return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach].into_iter().find_map(check);
+            return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
-        if let Some(hit) = check(T::FindFans) {
+        if let Some(hit) = check(T::OrganizeFans).or_else(|| check(T::FindFans)) {
             return Some(hit);
         }
         if self.page.edits() {
@@ -2228,7 +2333,7 @@ impl FanApp {
                         return Some(hit);
                     }
                 }
-                for i in layout.overview_visible.clone() {
+                for i in layout.overview_visible.clone().map(|pos|layout.order[pos]) {
                     if let Some(hit) = check(T::FanRow(i)) {
                         return Some(hit);
                     }
@@ -2264,7 +2369,10 @@ impl FanApp {
                 }
             }
             Page::Fans => {
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
+                    if let Some(hit) = check(T::MoveFan(i as u8)).or_else(|| check(T::GroupColor(i as u8))) {
+                        return Some(hit);
+                    }
                     if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
                         return Some(hit);
                     }
@@ -2398,7 +2506,20 @@ impl FanApp {
                     cx.request_redraw_all();
                 }
             }
-            T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach => {
+            T::GroupColor(id) => {
+                if let Some(color) = self.edit.fan_group(id).and_then(|g| g.color.as_deref()) {
+                    self.group_color = Some(color_edit::ColorEdit::new(id, color));
+                    cx.request_redraw_all();
+                }
+            }
+            T::OrganizeFans => {
+                self.fan_motion = None;
+                self.commit_numbers(|_| true);
+                self.organizing = !self.organizing;
+                self.sync_channels();
+                cx.request_redraw_all();
+            }
+            T::FindFans | T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupTach | T::SetupCaseFan => {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
@@ -2468,6 +2589,7 @@ impl FanApp {
             self.fan_scroll = 0;
             self.overview_scroll = 0;
             self.sync_channels();
+            self.sync_sensor_editor();
         }
         let continuous = self.last_poll.is_some_and(|t| now_ms.saturating_sub(t) <= 5000)
             && old_reading.0;
@@ -2539,7 +2661,7 @@ impl FanApp {
             }
             for (i, (a, b)) in old_overview.rows.iter().zip(&self.overview.rows).enumerate() {
                 if a != b
-                    && layout.overview_visible.contains(&i)
+                    && layout.overview_visible.clone().any(|pos|layout.order[pos]==i)
                     && let Some(&r) = layout.fan_rows.get(i)
                 {
                     cx.request_redraw(r);
@@ -2575,7 +2697,7 @@ impl FanApp {
             }
             Page::Fans => {
                 let identify_changed = identify_busy != self.identify_busy();
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let changed = channel_changed(old_status.as_ref(), self.status.as_ref(), i);
                     if changed {
                         cx.request_redraw(layout.c_reading[i]);
@@ -2723,6 +2845,9 @@ impl FanApp {
             menu.set_high_contrast(self.high_contrast);
             menu.draw_in(p, &self.pal, page);
         }
+        if let Some(picker) = &mut self.group_color {
+            picker.draw(p, &self.pal, layout.swatch[picker.source as usize], page, self.high_contrast);
+        }
         if let Some(mut dialog) = self.import_dialog.take() {
             dialog.draw(p, self, page, window_focused);
             self.import_dialog = Some(dialog);
@@ -2745,19 +2870,19 @@ impl FanApp {
             return;
         }
         if self.page == Page::Fans && self.wizard.is_some() {
-            for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
+            for t in [T::SetupName, T::SetupProfile, T::SetupTach, T::SetupCaseFan, T::SetupCancel, T::SetupNo, T::SetupPrimary] {
                 if self.enabled(t, layout) {
                     self.focus.add(t);
                 }
             }
             return;
         }
-        stops.push(T::FindFans);
+        stops.extend([T::FindFans,T::OrganizeFans]);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
                 stops.push(T::BannerAction);
-                for i in layout.overview_visible.clone() {
+                for i in layout.overview_visible.clone().map(|pos|layout.order[pos]) {
                     stops.push(T::FanRow(i));
                 }
             }
@@ -2794,9 +2919,9 @@ impl FanApp {
                 stops.push(T::AddSource);
             }
             Page::Fans => {
-                for i in layout.f_visible.clone() {
+                for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
-                    stops.extend([T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
+                    stops.extend([T::MoveFan(index),T::FanGroup(index),T::GroupColor(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
                 }
             }
             Page::Settings => stops.extend(settings::TARGETS),
@@ -3057,6 +3182,7 @@ impl App for FanApp {
                     }
                 }
             }
+            "fan-motion" => self.animate_fan(cx),
             "close" => cx.exit(),
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
@@ -3111,6 +3237,9 @@ impl App for FanApp {
             cx.timer_at("charts", next);
         }
         self.draw_all(p, (w, h), caret_on, cx.focused(), |p, r| cx.frost(p, r));
+        if self.organizing && matches!(self.focus.focused(), Some(T::ChanName(_))) {
+            self.update_ime(cx);
+        }
         // Windows 11's snap layouts over the maximize button, clear of the resize band.
         if !chrome::NATIVE_FRAME {
             let mut max = ui::caption_rects(w)[1];
@@ -3126,6 +3255,9 @@ impl App for FanApp {
 impl FanApp {
     fn handle_event(&mut self, cx: &mut Cx<'_, Message>, e: Event, layout: &mut Option<Layout>) {
         if self.import_event(cx, &e) {
+            return;
+        }
+        if self.fan_drag.is_some() && self.drag_event(cx, layout.as_ref(), &e) {
             return;
         }
         if press::is_lost(&e) {
@@ -3231,6 +3363,13 @@ impl FanApp {
                 if let Some(t) = target
                     && button == MouseButton::Left
                 {
+                    if let T::MoveFan(id) = t {
+                        self.set_focus(cx, Some(t));
+                        self.lift_fan(cx,id,x,y);
+                        self.pointer = Some((x,y));
+                        cx.request_redraw_all();
+                        return;
+                    }
                     self.pressed.press(t);
                     self.redraw_hover(cx, layout, t);
                     if !matches!(t, T::Caption(_)) {
@@ -3379,6 +3518,10 @@ impl FanApp {
                 let Some(t) = self.focus.focused() else { return };
                 let Some(name) = k.name.as_ref() else { return };
                 match t {
+                    T::MoveFan(id) if self.organizing && matches!(name,KeyName::Up | KeyName::Down) => {
+                        self.move_fan(id, *name == KeyName::Down);
+                        cx.request_redraw_all();
+                    }
                     T::Rail => match self.rail.key(name) {
                         rail::Outcome::Chose(id) => {
                             self.choose_rail(id);
@@ -3771,6 +3914,31 @@ mod tests {
         app.settings.scroll = l.window_settings.max_scroll;
         let l = Layout::compute(p, &app, logic::MIN_W, SHORT_H);
         (app, l)
+    }
+
+    #[test]
+    fn dual_header_device_choice_is_visible_and_resets_profile() {
+        let board = fanctl_core::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let cfg = Config::generic_for(board);
+        let mut app = FanApp::new(cfg.clone(), false, None, Box::new(DemoStatus::new(cfg.clone())), None);
+        app.go_to_page(Page::Fans);
+        let mut wizard = crate::wizard::Wizard::new(board.headers, cfg);
+        wizard.index = 3;
+        wizard.step = crate::wizard::Step::Answer { tach: true };
+        app.wizard = Some(wizard);
+        let now = Instant::now();
+        app.setup_press_for_test(T::SetupPrimary, now);
+        let mut bmp = Bitmap::new(logic::MIN_W as u32, logic::MIN_H as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let l = Layout::compute(&mut p, &app, logic::MIN_W, logic::MIN_H);
+        assert!(app.enabled(T::SetupCaseFan, &l));
+        let check = l.rect_of(T::SetupCaseFan).unwrap();
+        assert!(check.x >= l.setup.tach.right() && check.right() <= l.setup.body.right());
+        app.setup_press_for_test(T::SetupCaseFan, now);
+        assert!(app.wizard.as_ref().unwrap().draft.channels[3].case_fan);
+        assert_eq!(app.dds[T::SetupProfile.dd_slot().unwrap()].selected_value(), Some(&0));
+        app.draw_all(&mut p, (logic::MIN_W, logic::MIN_H), false, true, |_, _| {});
     }
 
     #[test]

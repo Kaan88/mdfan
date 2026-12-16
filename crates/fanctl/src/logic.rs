@@ -346,7 +346,7 @@ pub fn rename_sensor(config: &mut Config, index: usize, to: &str) {
     }
     for sensor in &mut config.sensors {
         let sources: &mut [String] = match &mut sensor.kind {
-            SensorKind::File { .. } => continue,
+            SensorKind::File { .. } | SensorKind::BoardTemperature { .. } => continue,
             SensorKind::Offset { source, .. } => std::slice::from_mut(source),
             SensorKind::Mix { sources, .. } => sources,
             SensorKind::TimeAverage { source, .. } | SensorKind::ExponentialMovingAvg { source, .. } => std::slice::from_mut(source),
@@ -383,7 +383,7 @@ pub fn profiles_in_use(config: &Config) -> Vec<usize> {
     let mut used: Vec<usize> = Vec::new();
     for index in 0..CHANNEL_COUNT {
         let profile = channel_of(config, index)
-            .and_then(|channel| channel.profile.as_deref())
+            .and_then(|channel| config.profile_for(channel).map(String::as_str))
             .and_then(|name| config.profiles.iter().position(|p| p.name == name));
         if let Some(k) = profile
             && !used.contains(&k)
@@ -684,7 +684,7 @@ pub fn fan_rows(
     headers.iter().take(count).enumerate()
         .map(|(i, header)| {
             let channel = channel_of(config, i);
-            let profile = channel.and_then(|c| c.profile.as_deref());
+            let profile = channel.and_then(|c| config.profile_for(c).map(String::as_str));
             let live = || status.map(|s| &s.channels[i]);
             let taken = driven && live().is_some_and(|c| c.controlled == 1 && c.applied_duty.is_finite());
             let lost = profile
@@ -1112,7 +1112,7 @@ fn stall_banner(live: &Live, rows: &[FanRow]) -> Option<Banner> {
     for (index, row) in rows.iter().enumerate() {
         if status.channels[index].stalled == 1 {
             first.get_or_insert(index);
-            pump |= live.headers[index].role == HeaderRole::Pump;
+            pump |= live.headers[index].configured(channel_of(live.config, index)).role == HeaderRole::Pump;
             names.push(row.name.as_str());
         }
     }
@@ -1132,6 +1132,7 @@ pub fn sensor_kind_text(kind: &SensorKind) -> String {
     match kind {
         SensorKind::Offset { degrees, proportional, .. } => format!("Offset · {degrees:+} {}", if *proportional { "%" } else { "°C" }),
         SensorKind::File { slot } => format!("File · slot {slot}"),
+        SensorKind::BoardTemperature { input } => format!("IT8689E · T{input}"),
         SensorKind::TimeAverage { time_window_seconds, .. } => {
             format!("Time average \u{b7} {time_window_seconds} s")
         }
@@ -1209,7 +1210,7 @@ pub fn curve_users(config: &Config, name: &str) -> Vec<String> {
 pub fn fans_of(config: &Config, profile: &str) -> Vec<String> {
     (0..CHANNEL_COUNT)
         .filter_map(|i| channel_of(config, i))
-        .filter(|c| c.profile.as_deref() == Some(profile))
+        .filter(|c| config.profile_for(c).map(String::as_str) == Some(profile))
         .map(|c| c.name.clone())
         .chain((config.nvidia_profile.as_deref() == Some(profile)).then(|| "NVIDIA GPU 0".into()))
         .collect()
@@ -1253,6 +1254,7 @@ pub fn sensor_note(config: &Config, index: usize) -> Option<String> {
     text.push_str(match &sensor.kind {
         SensorKind::File { .. } => unreachable!(),
         SensorKind::Offset { .. } => "Adds a signed temperature correction. Missing and critical inputs stay protected.",
+        SensorKind::BoardTemperature { .. } => "Direct motherboard reading in °C. The input number identifies the chip channel.",
         SensorKind::TimeAverage { .. } => {
             "A time average trails its input, so the fans stay quiet through short spikes."
         }
@@ -1415,6 +1417,7 @@ fn function_changes(a: &Function, b: &Function) -> u32 {
 fn sensor_changes(a: &CustomSensor, b: &CustomSensor) -> u32 {
     let mut count = u32::from(a.name != b.name);
     count += match (&a.kind, &b.kind) {
+        (SensorKind::BoardTemperature { input: a }, SensorKind::BoardTemperature { input: b }) => u32::from(a != b),
         (
             SensorKind::TimeAverage { source: a_source, time_window_seconds: a_window },
             SensorKind::TimeAverage { source: b_source, time_window_seconds: b_window },
@@ -1459,6 +1462,9 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
                 fans: Some(fans_of(edit, &b.name).len()),
             });
         }
+    }
+    if saved.fan_layout != edit.fan_layout {
+        edits.push(PendingEdit { page: Page::Fans, phrase: "to fan order and groups".into(), changes: 1, fans: None });
     }
     for added in edit.profiles.iter().filter(|b| !saved.profiles.iter().any(|a| a.name == b.name)) {
         edits.push(PendingEdit {
@@ -1508,16 +1514,17 @@ pub fn pending(saved: &Config, edit: &Config) -> Pending {
     for index in 0..CHANNEL_COUNT {
         let cell = |config: &Config| {
             channel_of(config, index).map_or(
-                (spare_name(index), None, 0, true),
-                |c| (c.name.clone(), c.profile.clone(), c.min_duty, c.tach),
+                (spare_name(index), None, 0, true, false),
+                |c| (c.name.clone(), config.profile_for(c).cloned(), c.min_duty, c.tach, c.case_fan),
             )
         };
-        let (saved_name, saved_profile, saved_min, saved_tach) = cell(saved);
-        let (edit_name, edit_profile, edit_min, edit_tach) = cell(edit);
+        let (saved_name, saved_profile, saved_min, saved_tach, saved_case) = cell(saved);
+        let (edit_name, edit_profile, edit_min, edit_tach, edit_case) = cell(edit);
         let count = u32::from(saved_name != edit_name)
             + u32::from(saved_profile != edit_profile)
             + u32::from(saved_min != edit_min)
-            + u32::from(saved_tach != edit_tach);
+            + u32::from(saved_tach != edit_tach)
+            + u32::from(saved_case != edit_case);
         if count > 0 {
             let name = if edit_name.is_empty() { spare_name(index) } else { edit_name };
             edits.push(PendingEdit { page: Page::Fans, phrase: format!("to {name}"), changes: count, fans: None });
@@ -2061,7 +2068,7 @@ pub fn expand_channels(mut channels: Vec<Channel>, board: Option<&BoardDescripti
         for i in 0..board.headers.len().min(CHANNEL_COUNT) {
             let index = i as u8;
             if channels.iter().all(|channel| channel.index != index) {
-                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, tach: true });
+                channels.push(Channel { index, name: spare_name(i), profile: None, min_duty: 0, start_duty: 0, stop_duty: 0, case_fan: false, tach: true });
             }
         }
     }

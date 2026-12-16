@@ -10,7 +10,7 @@ The board mdfan was written for. Use this page as the template for a new board's
 | CPU temperature | Intel package temperature from MSRs `0x1A2` (TjMax) and `0x1B1` (package thermal status), via the PawnIO `IntelMSR` module. The read checks used a 14th-generation Intel Core CPU |
 | GPU temperature | NVIDIA device 0 core temperature from the NVIDIA driver’s user-mode NVML library |
 | Access | PawnIO `LpcIO` module; every access holds `Global\Access_ISABUS.HTP.Method` |
-| Status | Diagnostic reads verified against HWiNFO. Manual writes, restoration and the controlling engine are built and unit-tested, not run on hardware. See [Verification](#verification) |
+| Status | Diagnostic reads verified against HWiNFO. The owner verified engine control and hand-back on pause and normal exit. See [Verification](#verification) |
 
 Firmware identity, read with `reg query` from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`:
 
@@ -51,7 +51,7 @@ The sequences (save the default, set manual, restore) are in `crates/fanctl-hw/s
 
 ## Evidence
 
-Fan readings from a historical `fanctl-poc --once` snapshot while Fan Control was running. Manual mode in this capture reflects the other controller. The first mdfan write and restore checks remain pending.
+Fan readings from a historical `fanctl-poc --once` snapshot while Fan Control was running. Manual mode in this capture reflects the other controller. Later engine tests are recorded below.
 
 ```
 Detected NCT6687D (chip ID 0xD592, revision 0x92) at 0x4E/0x4F, HWM base 0x0A20
@@ -74,7 +74,8 @@ The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to le
 |---|---|
 | Chip detection, temperatures, RPM, PWM and mode reads (`fanctl-poc --once`) | Compared with HWiNFO on this board |
 | Single-header write and restore (`fanctl-poc set`, `release`) | Built and unit-tested, not run on hardware |
-| Engine control, pause, resume, tray Exit, Identify, stall alerts | Built and unit-tested against a fake board, not run on hardware |
+| Engine control, pause, resume and tray Exit | Owner verified on #26 build `fbe17a8`: six motherboard headers returned to BIOS on pause and normal exit, zero unconfirmed hand-backs |
+| Identify and stall alerts | Built and unit-tested against a fake board, not run on hardware |
 | Startup hand-back of recorded headers and the **Header recovery needed** state | Built and unit-tested, not run on hardware |
 | Recovery handshake after a failed PWM command write | Built and unit-tested, not run on hardware |
 | 250 ms snapshot deadline with a busy EC | Built and unit-tested, not run on hardware |

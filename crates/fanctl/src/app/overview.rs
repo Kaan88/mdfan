@@ -108,10 +108,21 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
         // A card too short for its rows loses the bottom of the last ones, not its frame.
         let body = Rect::new(l.fan_card.x, l.fan_head.bottom(), l.fan_card.w, l.fan_card.bottom() - l.fan_head.bottom());
         let clip = p.clip(body);
-        for i in l.overview_visible.clone() {
+        for pos in l.overview_visible.clone() {
+            let i = l.order[pos];
             let row = &ov.rows[i];
             let r = l.fan_rows[i];
-            if i > l.overview_visible.start {
+            if let Some(group) = app.edit.fan_group(i as u8) {
+                let color = if app.high_contrast { pal.accent } else { app.edit.group_color(i as u8) };
+                let first = pos == l.overview_visible.start || group.members.first() == Some(&(i as u8));
+                let last = pos+1 == l.overview_visible.end || group.members.last() == Some(&(i as u8));
+                let top = if first { 3.0 } else { 0.0 };
+                let h = r.h - top - if last { 3.0 } else { 0.0 };
+                p.fill(Rect::new(r.x-11.0,r.y+top,3.0,h),color);
+                if !app.high_contrast {
+                    p.fill_a(Rect::new(r.x-8.0,r.y+top,r.w+16.0,h),color,0.07);
+                }
+            } else if pos > l.overview_visible.start && app.edit.fan_group(l.order[pos-1] as u8).is_none() {
                 ui::divider(p, &pal, r.x, r.y, r.w);
             }
             let hovered = row.clickable && hover == Some(T::FanRow(i));

@@ -380,11 +380,21 @@ pub fn run_release(
     selection: ChannelSelection,
 ) -> Result<ExitCode, String> {
     let _writer = fanctl_core::ownership::acquire_writer().map_err(|e| e.to_string())?;
-    let channels: Vec<usize> = match selection {
+    let mut channels: Vec<usize> = match selection {
         ChannelSelection::All => (0..board.headers.len()).collect(),
         ChannelSelection::One(index) => vec![index],
     };
 
+    // A manual IT8689E mode byte does not identify its original temperature
+    // selector. Never create a recovery obligation for someone else's fan.
+    if chip.name() == "IT8689E" {
+        let mask = fanctl_core::ownership::pending().map_err(|e| e.to_string())?;
+        channels.retain(|i| mask & (1 << i) != 0);
+        if channels.is_empty() {
+            println!("No recorded IT8689E headers to restore. No changes made.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     let mut with_bus = |run: &mut dyn FnMut()| -> Result<(), String> {
         let _lock = isa_mutex
             .lock(UPDATE_MUTEX_TIMEOUT_MS)

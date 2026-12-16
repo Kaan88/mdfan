@@ -52,6 +52,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disabled_legacy_tasks_migrate_to_off_only_after_owner_and_action_checks() {
+        // Exercise the production decoder against objects in memory, never Task Scheduler.
+        let script = include_str!("signin.ps1");
+        let helpers = script.split_once("$service =").unwrap().0;
+        let decoder = script.split_once("$d = $task.Definition").unwrap().1;
+        let fixture = r#"$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$exe=[IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'),'mdfan','mdfan-engine.exe')
+function MockList($obj) { $list = [Collections.Generic.Dictionary[int,object]]::new(); $list.Add(1,$obj); return $list }
+$trigger=[pscustomobject]@{Type=9;UserId=$me;Enabled=$true;Delay='PT1M13S'}
+$action=[pscustomobject]@{Type=0;Path=$exe;Arguments=''}
+$d=[pscustomobject]@{Triggers=(MockList $trigger);Actions=(MockList $action);Principal=[pscustomobject]@{UserId=$me;LogonType=3;RunLevel=1}}
+$task=[pscustomobject]@{Enabled=$false;Definition=$d}"#;
+        let checks = r#"
+Read-Mode
+$task.Enabled=$true; Read-Mode
+$trigger.Enabled=$false; Read-Mode
+$task.Enabled=$false; $action.Path='other.exe'
+try { Read-Mode; throw 'unexpected acceptance' } catch {
+    if ($_.Exception.Message -notlike 'Unexpected task owner*') { throw }
+    'rejected'
+}"#;
+        let command = format!("{helpers}\n{fixture}\nfunction Read-Mode {{\n{decoder}\n}}\n{checks}");
+        let out = crate::child_env::powershell_command().unwrap()
+            .args(["-Command", &command]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(),
+            ["off", "73", "off", "rejected"]);
+    }
+
+    #[test]
     fn scheduler_seconds_and_off_are_distinct_and_bounded() {
         for value in [SignIn::Off, SignIn::After(0), SignIn::After(73), SignIn::After(MAX_SECONDS)] {
             assert_eq!(SignIn::parse(&value.argument()), Ok(value));

@@ -19,7 +19,10 @@ use crate::logic;
 pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, window_focused: bool) {
     let pal = app.pal;
     let count = app.edit.sensors.len();
-    let sub = format!("{count} derived \u{b7} from CPU package and GPU core");
+    let board = app.edit.sensors.iter().filter(|s| matches!(s.kind,
+        fanctl_core::config::SensorKind::BoardTemperature { .. })).count();
+    let sub = if board == 0 { format!("{count} derived · from CPU package and GPU core") }
+        else { format!("{} derived · {board} motherboard inputs", count - board) };
     ui::heading(p, &pal, l.left, l.head.y + 28.0, "Sensors", &sub, l.right);
 
     super::history::draw(app, p, l, window_focused);
@@ -33,7 +36,8 @@ fn draw_list(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     let pal = app.pal;
     ui::card(p, &pal, l.list);
     let inner = l.list.inset(10.0);
-    ui::caption(p, inner.x + 6.0, inner.y + 12.0, "DERIVED SENSORS", pal.muted);
+    let board = app.edit.sensors.iter().any(|s| matches!(s.kind, fanctl_core::config::SensorKind::BoardTemperature { .. }));
+    ui::caption(p, inner.x + 6.0, inner.y + 12.0, if board { "TEMPERATURES" } else { "DERIVED SENSORS" }, pal.muted);
 
     let mut rows = Rows::new(layout::SENSOR_ROW_H, l.list_view, app.edit.sensors.len());
     rows.scroll = rows.clamp_scroll(app.list_scroll);
@@ -160,12 +164,12 @@ fn draw_editor(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, wi
             let look = app.dropdown_look(T::AddSource, l.s_add_source, window_focused, disabled);
             draw_dropdown(p, &pal, l.s_add_source, &app.dds[5], look);
         }
-    } else {
+    } else if !app.sensor_is_board() {
         if l.s_source.w > 0.0 {
-        p.text(Face::Ui, 13.0, inner.x, l.s_source.cy(), "Input", pal.muted, 120.0);
-        let look = app.dropdown_look(T::SensorSource, l.s_source, window_focused, false);
-        draw_dropdown(p, &pal, l.s_source, &app.dds[3], look);
-
+            // Input.
+            p.text(Face::Ui, 13.0, inner.x, l.s_source.cy(), "Input", pal.muted, 120.0);
+            let look = app.dropdown_look(T::SensorSource, l.s_source, window_focused, false);
+            draw_dropdown(p, &pal, l.s_source, &app.dds[3], look);
         }
         let (label, unit) = match app.dds[2].selected() {
             Some(3) => ("Offset", "°C"), Some(5) => ("Offset", "%"), Some(4) => ("File slot", ""), _ => ("Window", "s"),

@@ -82,7 +82,7 @@ impl DemoStatus {
                     samples: VecDeque::with_capacity(usize::from(*time_window_seconds).max(1)),
                     len: usize::from(*time_window_seconds).max(1),
                 },
-                SensorKind::Offset { .. } | SensorKind::File { .. } | SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
+                SensorKind::BoardTemperature { .. } | SensorKind::Offset { .. } | SensorKind::File { .. } | SensorKind::Mix { .. } => Window { samples: VecDeque::new(), len: 0 },
             })
             .collect();
         DemoStatus {
@@ -204,6 +204,7 @@ impl DemoStatus {
                     };
                     computed.unwrap_or(FAILSAFE)
                 }
+                SensorKind::BoardTemperature { .. } => f32::NAN,
                 SensorKind::Mix { mix_function, sources } => {
                     scratch.clear();
                     let mut lost = false;
@@ -308,7 +309,7 @@ impl DemoStatus {
             let index = usize::from(channel.index);
             let Some(header) = DEMO_BOARD.headers.get(index) else { continue };
             // BIOS: the engine reports the registers it last saw; keep them quiet.
-            let Some(profile_name) = &channel.profile else {
+            let Some(profile_name) = self.config.profile_for(channel) else {
                 continue;
             };
             let Some(profile) = self.config.profiles.iter().find(|p| &p.name == profile_name) else {
@@ -320,7 +321,7 @@ impl DemoStatus {
                 name => sensors.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
             }
             .unwrap_or(FAILSAFE);
-            let floor = f32::from(channel.min_duty.max(header.min_duty()));
+            let floor = f32::from(channel.min_duty.max(header.configured(Some(channel)).min_duty()));
             let command = preview.as_ref().map(|channels| channels[index]);
             let target = command.and_then(|c| c.target_duty)
                 .unwrap_or_else(|| duty_at(&profile.speed_profile, temp).max(floor).clamp(0.0, 100.0));

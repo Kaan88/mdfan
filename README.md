@@ -10,24 +10,33 @@
 mdfan sets motherboard fan speeds from temperature curves. A small elevated engine, `mdfan-engine.exe`, starts at logon by default, reads the CPU (and optionally GPU) temperature, drives the fan headers you assign and owns the tray icon. The window, `mdfan.exe`, shows the readings and edits the settings; closing it leaves the engine running. Every header you do not assign stays on the motherboard's own (BIOS) fan control.
 
 > [!WARNING]
-> **mdfan is new and has been checked on one board only.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. Manual fan writes, the hand-back to BIOS control and the engine driving fans are **built and unit-tested, not yet run on hardware**. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
+> **mdfan is new and hardware verification is incomplete.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. The board owner also verified engine control, pause/resume and normal exit on the NVIDIA test build. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
 
-## Supported board
+## Supported boards
 
 | Component | Support |
 |---|---|
 | Motherboard | MSI MPG Z790 CARBON WIFI (MS-7D89) with the Nuvoton NCT6687D: CPU_FAN, PUMP_FAN and SYS_FAN1–6 |
-| CPU temperature | Intel CPU package temperature through PawnIO |
+| Motherboard (experimental) | Gigabyte B650 GAMING X AX V2 with IT8689E revision 2: CPU_FAN, SYS_FAN1, SYS_FAN2, SYS_FAN3_PUMP and CPU_OPT |
+| CPU temperature | Intel CPU package or AMD Raphael Tctl/Tdie through PawnIO |
 | GPU temperature | Optional: NVIDIA device 0 through NVML in the NVIDIA driver. The default configuration uses only the CPU |
 
-The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any other board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
+The engine checks the motherboard's firmware identity and the detected chip before it opens the hardware. On any unlisted board, a different chip, or when the hardware cannot be opened, it controls nothing and shows the reason. To add a board, see [Adding a board](docs/ADDING-A-BOARD.md).
+
+### Experimental Gigabyte support
+
+[Gigabyte B650 GAMING X AX V2](docs/boards/gigabyte-b650-gaming-x-ax-v2.md)
+supports fan control on IT8689E revision 2. The board owner verified all five physical
+headers and automatic hand-back on PCB revision 1.0, BIOS F42e. CPU_OPT and SYS_FAN3_PUMP
+have a 50% protection floor by default. Only select **Case fan only** for a confirmed fan, never a pump.
+After a forced exit, the owner verified that the next engine start restored all five headers to automatic mode before resuming control.
 
 ### Experimental NVIDIA fan control
 
 Profiles that read GPU core directly can opt into [NVIDIA fan control](docs/NVIDIA.md).
 After an interruption, restart the same engine build on the same boot to recover recorded fans; check the log for automatic policy confirmation.
 By default the driver controls GPU fans. A zero request returns the fans to
-automatic mode, where the card decides whether to stop. Hardware validation is pending.
+automatic mode, where the card decides whether to stop. The owner verified manual control, pause/resume and normal exit. Crash recovery and sleep/wake still need hardware verification.
 
 ## Requirements
 
@@ -45,7 +54,7 @@ Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a
 ## First run
 
 1. Open **mdfan** from Start or the tray icon. On **Overview**, check that the engine is running and the board is recognised.
-2. The default configuration drives CPU_FAN and PUMP_FAN from a 20-second CPU average (CPU at least 30%, pump at least 60%) and leaves SYS_FAN1–6 on BIOS control.
+2. Default uses a 20-second CPU average. CPU_FAN has a 30% minimum. The Pump profile starts with a 60% minimum on MSI PUMP_FAN or Gigabyte SYS_FAN3_PUMP and CPU_OPT. The remaining system headers stay on BIOS control.
 3. On **Fans**, use **Find my fans** to learn which header drives which fan. Name the fans, choose a profile, a minimum duty and **No tach** where needed, then choose **Apply**.
 4. Check the measured RPM and duty on Overview. A controlled pump never goes below 50%.
 
@@ -95,7 +104,8 @@ All screenshots use demo data, rendered headless by the test suite.
 
 - [Using mdfan](docs/USING-MDFAN.md): configurations, Find my fans, stall alerts, sensors and history, Fan Control import, the engine and tray, recovery, settings and updates.
 - [How profiles work](docs/PROFILES.md): curves, response settings, and what happens when a sensor disappears.
-- [Config reference](docs/CONFIG.md): every TOML field, its default and its limits. The [example TOML](docs/config.example.toml) is the board's default configuration.
+- [Config reference](docs/CONFIG.md): every TOML field, its default and its limits. The [example TOML](docs/config.example.toml) is the MSI default configuration.
+- [Gigabyte B650 GAMING X AX V2](docs/boards/gigabyte-b650-gaming-x-ax-v2.md): header roles and owner verification.
 - [MSI MPG Z790 CARBON WIFI](docs/boards/msi-mpg-z790-carbon-wifi.md): headers, registers and the verification record.
 - [Adding a board](docs/ADDING-A-BOARD.md), [Releasing](docs/RELEASING.md), [Engine CPU per tick](docs/PERFORMANCE.md).
 - Review records: [first review](docs/review/REVIEW-2026-12-12.md), [GPT Pro review](docs/review/GPT-PRO-2026-12-12.md), [round-two to round-four reviews](docs/review/REVIEW-R2-2026-12-12.md) and [items deferred past the first release](docs/review/RELEASE-DEFERRED.md). [Fan Control observations](docs/FANCONTROL-FINDINGS.md) record the earlier comparison.

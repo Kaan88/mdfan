@@ -4,6 +4,14 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+## 0.3.0-rc.1 - 2026-12-16
+
+- Add experimental Gigabyte B650 GAMING X AX V2 control on IT8689E revision 2, AMD Raphael Tctl/Tdie and optional board temperature inputs T1, T2 and T5 (#25).
+- Verify saved BIOS state on hand-back. The board owner confirmed all five header mappings and individual automatic restoration, plus startup recovery after forced termination (#25).
+- Keep CPU_OPT and SYS_FAN3_PUMP at a 50% minimum by default. Find my fans can mark a confirmed fan on a dual-purpose connector as fan-only (#25).
+- Drag fans into order and organize them into named, colored groups with a shared profile and individual minimums and start/stop thresholds (#25).
+- Import Fan Control AMD Tctl/Tdie and NVAPI device 0 core sources and per-header Start and Stop percentages (#25).
+
 - Show valid zero RPM readings in Overview and Fans instead of treating them as unavailable.
 
 - Scroll Sensors history and Overview sparklines between readings, respecting Windows reduced motion.

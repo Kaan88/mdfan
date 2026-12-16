@@ -43,6 +43,7 @@ mod render {
         if app.page != page {
             app.go_to_page(page);
         }
+        if page == Page::Settings { app.show_signin_for_test(); }
         app.set_theme_for_test(dark);
         let (w, h) = size;
         let mut bmp = Bitmap::new((w * 1.5) as u32, (h * 1.5) as u32);

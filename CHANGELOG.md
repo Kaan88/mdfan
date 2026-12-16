@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Choose immediate, delayed or disabled engine startup at Windows sign-in in Settings. Upgrades keep the sign-in choice.
+
 - Import Fan Control V288 Sum, Average, Minimum and Subtract curve mixes, preserving the order of nested inputs.
 - Filter small temperature fluctuations on idle/load Auto curves with a nonzero deadband below the load zone.
 

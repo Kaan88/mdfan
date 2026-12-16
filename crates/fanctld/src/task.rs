@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 
 use fanctl_core::control::TASK_NAME;
+use fanctl_core::signin::{self, SignIn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -24,7 +25,12 @@ fn xml_escape(text: &str) -> String {
 /// `PendingHeaders` record carries that failure. Only failures return 1: a failed timer, a
 /// panic, or a start that could not get the writer lease or create its window. A second task instance is
 /// never started while one runs (IgnoreNew).
-pub fn task_xml(user: &str, exe: &str) -> String {
+fn task_xml(user: &str, exe: &str, mode: SignIn) -> String {
+    let enabled = mode != SignIn::Off;
+    let delay = match mode {
+        SignIn::Off | SignIn::After(0) => String::new(),
+        SignIn::After(s) => format!("\n      <Delay>PT{s}S</Delay>"),
+    };
     let user = xml_escape(user);
     let exe = xml_escape(exe);
     format!(
@@ -35,8 +41,8 @@ pub fn task_xml(user: &str, exe: &str) -> String {
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
+      <Enabled>{enabled}</Enabled>
+      <UserId>{user}</UserId>{delay}
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -118,11 +124,10 @@ fn protected_principal(exe: &std::path::Path) -> Result<String, String> {
     lines.next().filter(|sid| sid.starts_with("S-1-")).map(str::to_owned).ok_or("missing task owner SID".into())
 }
 
-/// Registers the task for this exe and starts it. Needs elevation; a running engine is stopped
-/// by the caller first, so the one started is this one.
-pub fn install() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("cannot find this program's path: {error}"))?;
-    let xml = task_xml(&protected_principal(&exe)?, &exe.to_string_lossy());
+// Always build a fresh definition from the protected executable and current SID.
+// Never copy an action or arguments from the task being replaced.
+fn register(exe: &std::path::Path, mode: SignIn) -> Result<(), String> {
+    let xml = task_xml(&protected_principal(exe)?, &exe.to_string_lossy(), mode);
     // Keep the definition in the verified installation directory through scheduler registration.
     let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
     let file = exe.with_file_name(format!("mdfan-task-{random:016x}.xml"));
@@ -138,6 +143,36 @@ pub fn install() -> Result<String, String> {
     let created = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&file);
     created?;
+    if signin::read()? != Some(mode) {
+        return Err("Task Scheduler did not confirm the sign-in setting.".into());
+    }
+    Ok(())
+}
+
+/// Only replace the task definition. Never stop, start or take ownership of hardware here.
+pub fn change_signin(mode: SignIn) -> Result<String, String> {
+    use fanctl_core::object_security::{Created, create_mutex};
+    let Created::New(_guard) = create_mutex(fanctl_core::ownership::MAINTENANCE_BARRIER)
+        .map_err(|e| e.to_string())? else {
+        return Err("Another maintenance operation is in progress.".into());
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let old = signin::read()?.ok_or("The mdfan task is not installed.")?;
+    if old != mode {
+        register(&exe, mode)?;
+    }
+    Ok("Updated the sign-in trigger.".into())
+}
+
+fn install_mode(existing: Result<Option<SignIn>, String>) -> Result<SignIn, String> {
+    Ok(existing?.unwrap_or(SignIn::After(0)))
+}
+
+/// First installation defaults to immediate. Setup also calls this on upgrades.
+pub fn install() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mode = install_mode(signin::read())?;
+    register(&exe, mode)?;
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
     let old_pid = crate::shm::Section::latest().map(|block| block.pid);
     schtasks(&["/Run", "/TN", TASK_NAME])?;
@@ -158,7 +193,7 @@ pub fn install() -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     Ok(format!(
-        "mdfan now starts at every logon, and it is running now.\n\nTask: \"{TASK_NAME}\"\nProgram: {}\n\nKeep the programs in this folder: the task starts them from here. The task runs elevated, so the safest place is a folder only administrators can change, such as one under Program Files.",
+        "The mdfan task is installed and the engine is running.\n\nTask: \"{TASK_NAME}\"\nProgram: {}\n\nKeep the programs in this folder: the task starts them from here. The task runs elevated, so the safest place is a folder only administrators can change, such as one under Program Files.",
         exe.display()
     ))
 }
@@ -237,8 +272,23 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_preserves_the_trigger_without_disabling_on_demand_starts() {
+        assert_eq!(install_mode(Ok(None)), Ok(SignIn::After(0)));
+        assert!(install_mode(Err("access denied".into())).is_err());
+        for mode in [SignIn::Off, SignIn::After(0), SignIn::After(73)] {
+            let xml = task_xml("user", "engine", install_mode(Ok(Some(mode))).unwrap());
+            let (trigger, task) = xml.split_once("</LogonTrigger>").unwrap();
+            assert_eq!(trigger.contains("<Enabled>false</Enabled>"), mode == SignIn::Off);
+            assert_eq!(trigger.contains("<Delay>PT73S</Delay>"), mode == SignIn::After(73));
+            assert!(task.contains("<Enabled>true</Enabled>"));
+            assert!(task.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        }
+    }
+
+    #[test]
     fn the_task_has_no_time_limit_and_runs_elevated_at_logon() {
-        let xml = task_xml("PC\\user", "C:\\Tools\\mdfan & co\\mdfan-engine.exe");
+        let xml = task_xml("PC\\user", "C:\\Tools\\mdfan & co\\mdfan-engine.exe", SignIn::After(0));
+        assert!(!xml.contains("<Delay>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));

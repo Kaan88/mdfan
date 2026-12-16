@@ -7,7 +7,7 @@
 
 # mdfan for Windows
 
-mdfan sets motherboard fan speeds from temperature curves. A small elevated engine, `mdfan-engine.exe`, starts at logon, reads the CPU (and optionally GPU) temperature, drives the fan headers you assign and owns the tray icon. The window, `mdfan.exe`, shows the readings and edits the settings; closing it leaves the engine running. Every header you do not assign stays on the motherboard's own (BIOS) fan control.
+mdfan sets motherboard fan speeds from temperature curves. A small elevated engine, `mdfan-engine.exe`, starts at logon by default, reads the CPU (and optionally GPU) temperature, drives the fan headers you assign and owns the tray icon. The window, `mdfan.exe`, shows the readings and edits the settings; closing it leaves the engine running. Every header you do not assign stays on the motherboard's own (BIOS) fan control.
 
 > [!WARNING]
 > **mdfan is new and has been checked on one board only.** On the MSI MPG Z790 CARBON WIFI, its read-only temperature, RPM, PWM and mode readings have been compared with HWiNFO. Manual fan writes, the hand-back to BIOS control and the engine driving fans are **built and unit-tested, not yet run on hardware**. Keep the [recovery steps](#give-the-fans-back-to-the-bios) at hand, watch the fans the first time, and see the [board page](docs/boards/msi-mpg-z790-carbon-wifi.md) for what is verified.
@@ -54,7 +54,7 @@ Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a
 ## Give the fans back to the BIOS
 
 - **For a while:** **Pause** on Overview, or **Pause control (fans back to BIOS)** in the tray menu, hands every header back to BIOS control until you resume.
-- **For this session:** **Exit (fans back to BIOS)** in the engine's tray menu hands back every header and ends the engine. A window that is already open leaves it stopped. It starts again at your next logon, when you choose **Start the engine** in the window, or when you next open the window, unless Settings → Engine → **Start the engine when this window opens** is off. If a header could not be handed back, the engine says so in its log and in the window and still exits; run the recovery command below.
+- **For this session:** **Exit (fans back to BIOS)** in the engine's tray menu hands back every header and ends the engine. A window that is already open leaves it stopped. In **Settings → Engine**, **Start at sign-in** can be immediate (default), delayed or off. **Start the engine when this window opens** is independent. You can always choose **Start the engine** on Overview with the task installed. If a header could not be handed back, the engine says so in its log and in the window and still exits; run the recovery command below.
 - **Uninstall:** remove **mdfan** in Windows **Installed apps**. After you confirm, the uninstaller stops the engine, checks that every header was handed back and removes the logon task. If it cannot confirm that, it stops and deletes no file, so the recovery tool stays installed. Run the recovery command, then uninstall again. If a hand-back is still unconfirmed (for example because PawnIO was removed), run the mdfan setup once instead: it installs PawnIO and hands the fans back. Then uninstall. Your configurations are kept.
 
 The engine also hands the headers back when Windows suspends, when Fan Control starts and when the session ends.

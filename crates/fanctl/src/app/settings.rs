@@ -1,6 +1,7 @@
 //! Appearance, updates, configuration import and application links.
 
 use std::path::PathBuf;
+use fanctl_core::signin::{self, SignIn};
 
 use mdshared_app::{backdrop::Backdrop, updater};
 use mdshared_ui::controls::button::{self, Kind, Look};
@@ -12,12 +13,52 @@ use super::{FanApp, Layout, Message, T, ui};
 use crate::pawnio::{self, Decision, Installed};
 use crate::{update, window_settings};
 
+const PRESETS: [(SignIn, &str); 5] = [
+    (SignIn::Off, "Off"),
+    (SignIn::After(0), "Immediately"),
+    (SignIn::After(10), "10 s"),
+    (SignIn::After(30), "30 s"),
+    (SignIn::After(60), "60 s"),
+];
+
+fn write_signin(mode: SignIn) -> Result<(), String> {
+    let _guard = update::update_guard("mdfan-update")?;
+    update::ensure_setup_idle()?;
+    let installed = update::protected_window()?;
+    if std::env::current_exe().ok().as_ref() != Some(&installed) {
+        return Err("Use the installed window to change sign-in.".into());
+    }
+    let engine = installed.with_file_name("mdfan-engine.exe");
+    // The installed maintenance command handles UAC and waits for the result.
+    let result = fanctl_core::child_env::system_command(&engine)
+        .and_then(|mut cmd| cmd.args(["signin", &mode.argument(), "--quiet"]).status())
+        .map_err(|e| e.to_string())?;
+    if !result.success() {
+        return Err("Sign-in change cancelled or failed.".into());
+    }
+    Ok(())
+}
+
+fn signin_status(state: &State) -> String {
+    if state.demo { return "Unavailable in demo mode".into(); }
+    if state.signin_busy { return "Checking Task Scheduler…".into(); }
+    let current = match state.signin {
+        Some(SignIn::After(0)) => "Immediately".into(),
+        Some(SignIn::After(s)) => format!("After {s} s"),
+        Some(SignIn::Off) => "Off".into(),
+        None => "Unavailable".into(),
+    };
+    if state.signin_failed { format!("Change failed or cancelled · {current}") } else { current }
+}
+
 const APPEARANCE_OPTIONS: [Backdrop; 3] = [Backdrop::Acrylic, Backdrop::Mica, Backdrop::Off];
-pub(super) const TARGETS: [T; 12] = [
+pub(super) const TARGETS: [T; 19] = [
     T::Backdrop(Backdrop::Acrylic),
     T::Backdrop(Backdrop::Mica),
     T::Backdrop(Backdrop::Off),
     T::StartEngineOnOpen,
+    T::SignIn(0), T::SignIn(1), T::SignIn(2), T::SignIn(3), T::SignIn(4),
+    T::SignInSeconds, T::SetSignIn,
     T::AutoUpdates,
     T::InstallUpdate,
     T::CheckUpdates,
@@ -35,7 +76,7 @@ const STATUS_TOP: f32 = 85.0;
 const STATUS_TOP_FIXED: f32 = 53.0;
 const STATUS_BOTTOM: f32 = 14.0;
 /// The Engine card: its height and its toggle row's centre inside it.
-const ENGINE_H: f32 = 92.0;
+const ENGINE_H: f32 = 181.0;
 const ENGINE_ROW: f32 = 62.0;
 const ENGINE_TITLE: &str = "Start the engine when this window opens";
 const ENGINE_HELP: &str = "If it is not running. An Exit from the tray stays in effect while the window is open.";
@@ -116,6 +157,11 @@ pub(super) struct State {
     pub path: Option<PathBuf>,
     pub prefs: window_settings::Preferences,
     pub demo: bool,
+    pub(super) signin_refresh: bool,
+    pub(super) seconds: u16,
+    signin: Option<SignIn>,
+    signin_busy: bool,
+    signin_failed: bool,
     managed: bool,
     busy: bool,
     offer: Option<update::Offer>,
@@ -165,6 +211,9 @@ pub(super) struct Areas {
     pub about: Rect,
     choices: [Rect; 3],
     start_engine: Rect,
+    signin: [Rect; 5],
+    seconds: Rect,
+    set_signin: Rect,
     automatic: Rect,
     check: Rect,
     install: Rect,
@@ -219,6 +268,12 @@ impl Areas {
         let mut out = Self {
             appearance,
             engine,
+            signin: std::array::from_fn(|i| {
+                let dx = [0., 54., 165., 223., 281.][i];
+                Rect::new(engine.x + 16. + dx, engine.y + 118., [48., 105., 52., 52., 52.][i], button::HEIGHT)
+            }),
+            seconds: Rect::new(right - 165., engine.y + 118., 92., button::HEIGHT),
+            set_signin: Rect::new(right - 67., engine.y + 118., 67., button::HEIGHT),
             start_engine: Rect::new(
                 right - toggle::TOGGLE_W,
                 engine.y + ENGINE_ROW - toggle::TOGGLE_H / 2.0,
@@ -283,10 +338,10 @@ impl Areas {
     fn shifted(mut self, dy: f32) -> Self {
         let rects = [
             &mut self.appearance, &mut self.engine, &mut self.updates, &mut self.configuration, &mut self.about,
-            &mut self.start_engine, &mut self.automatic, &mut self.check, &mut self.install, &mut self.pawnio_row,
+            &mut self.seconds, &mut self.set_signin, &mut self.start_engine, &mut self.automatic, &mut self.check, &mut self.install, &mut self.pawnio_row,
             &mut self.pawnio_install, &mut self.import,
         ];
-        for r in rects.into_iter().chain(self.choices.iter_mut()).chain(self.links.iter_mut()) {
+        for r in rects.into_iter().chain(self.choices.iter_mut()).chain(self.links.iter_mut()).chain(self.signin.iter_mut()) {
             r.y += dy;
         }
         self
@@ -301,6 +356,9 @@ impl Areas {
         Some(match t {
             T::Backdrop(choice) => self.choices[2 - choice.index()],
             T::StartEngineOnOpen => self.start_engine,
+            T::SignIn(i) => self.signin[i],
+            T::SignInSeconds => self.seconds,
+            T::SetSignIn => self.set_signin,
             T::AutoUpdates => self.automatic,
             T::CheckUpdates => self.check,
             T::InstallUpdate => self.install,
@@ -324,7 +382,7 @@ fn update_label(offer: &update::Offer) -> String {
     format!("Update to {}", offer.version)
 }
 
-pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
+pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, focused: bool, caret_on: bool) {
     let pal = &app.pal;
     let a = &l.window_settings;
     let state = &app.settings;
@@ -403,6 +461,26 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
         &toggle::Toggle::new(state.prefs.start_engine_on_open),
         toggle::Look { hovered, pressed, focused: toggle_focused, disabled },
     );
+
+    let label_y = a.engine.y + 108.0;
+    p.text(Face::Ui, 13.0, x, label_y, "Start at sign-in", pal.text, 125.0);
+    let status = signin_status(state);
+    let color = if state.signin_failed { pal.danger } else { pal.muted };
+    p.text(Face::Ui, 12.0, x + 130.0, label_y, &status, color, width - 130.0);
+    for (i, (mode, label)) in PRESETS.iter().enumerate() {
+        let kind = if state.signin == Some(*mode) { Kind::Primary } else { Kind::Secondary };
+        button::draw(p, pal, a.signin[i], label, kind, app.button_look(T::SignIn(i), l, focused));
+    }
+    let custom = state.signin.is_some_and(|mode| !PRESETS.iter().any(|p| p.0 == mode));
+    p.text(Face::Ui, 12.0, a.seconds.x - 54.0, a.seconds.cy() + 4.0, "Custom", pal.text, 60.0);
+    button::draw(p, pal, a.set_signin, "Set (s)", if custom { Kind::Primary } else { Kind::Secondary },
+        app.button_look(T::SetSignIn, l, focused));
+    let hint = if state.signin.is_none() && !state.signin_busy && !state.demo {
+        "Cannot read the installed task. Reopen Settings to retry."
+    } else {
+        "Custom delay: 1–3600 seconds. Changes require administrator approval."
+    };
+    p.text(Face::Ui, 12.0, x, a.engine.bottom() - 12.0, hint, pal.muted, width);
 
     if state.can_update() {
         let label_width = a.automatic.x - x - 12.0;
@@ -530,10 +608,36 @@ pub(super) fn draw(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
     if let Some(err) = &state.link_error {
         p.text(Face::Ui, 12.0, x, a.about.y + 96.0, err, pal.danger, width);
     }
+    app.draw_number(p, T::SignInSeconds, a.seconds, caret_on, focused, !app.settings_enabled(T::SignInSeconds));
     p.restore(page_clip);
 }
 
 impl FanApp {
+    pub(super) fn query_signin(&mut self, cx: &mut Cx<'_, Message>, change: Option<SignIn>) {
+        if self.settings.demo || self.settings.signin_busy { return; }
+        self.settings.signin_busy = true;
+        self.settings.signin_refresh = false;
+        let proxy = cx.proxy();
+        if std::thread::Builder::new().name("mdfan-signin".into()).spawn(move || {
+            let failed = change.is_some_and(|mode| write_signin(mode).is_err());
+            let actual = signin::read().ok().flatten();
+            proxy.send(Message::SignIn(actual, failed || (change.is_some() && actual != change)));
+        }).is_err() {
+            self.signin_finished(None, change.is_some());
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn signin_finished(&mut self, actual: Option<SignIn>, failed: bool) {
+        self.settings.signin_busy = false;
+        self.settings.signin = actual;
+        self.settings.signin_failed = failed;
+        if let Some(SignIn::After(s @ 1..)) = actual {
+            self.store_number(T::SignInSeconds, s.into());
+            self.nums[T::SignInSeconds.num_slot().unwrap()].nf.set_value(s.into());
+        }
+    }
+
     pub(super) fn apply_backdrop(&self, cx: &mut Cx<'_, Message>) {
         cx.set_backdrop(
             tokens::allowed_backdrop(self.settings.prefs.backdrop, self.high_contrast),
@@ -550,6 +654,9 @@ impl FanApp {
                 && !self.settings.busy && !self.settings.pawnio_busy
                 && self.settings.pawnio.as_ref().and_then(pawnio::Check::offer).is_some(),
             T::AutoUpdates => self.settings.can_update(),
+            T::SignIn(_) | T::SignInSeconds | T::SetSignIn => !self.settings.demo
+                && !self.settings.signin_busy && self.settings.signin.is_some()
+                && self.settings.pawnio_installing.is_none(),
             T::StartEngineOnOpen => !self.settings.demo,
             _ => true,
         }
@@ -665,6 +772,15 @@ impl FanApp {
                 self.settings.prefs.backdrop = choice;
                 self.save_window_settings(|prefs| prefs.backdrop = choice);
                 self.apply_backdrop(cx);
+            }
+            T::SignIn(i) => {
+                if self.settings.signin != Some(PRESETS[i].0) {
+                    self.query_signin(cx, Some(PRESETS[i].0));
+                }
+            }
+            T::SetSignIn => {
+                self.apply_number_target(T::SignInSeconds);
+                self.query_signin(cx, Some(SignIn::After(self.settings.seconds.max(1))));
             }
             T::StartEngineOnOpen => {
                 let next = !self.settings.prefs.start_engine_on_open;
@@ -832,6 +948,10 @@ impl FanApp {
 
 #[cfg(test)]
 impl FanApp {
+    pub fn show_signin_for_test(&mut self) {
+        self.signin_finished(Some(SignIn::After(0)), false);
+    }
+
     /// What `check_updates_at_start` shows when `update-result.txt` holds `record`.
     pub fn show_update_record_for_test(&mut self, record: &str) {
         self.show_update_failure(update::failed_update_for_test(record).expect("a failed-update record"));
@@ -849,6 +969,25 @@ mod tests {
     use super::*;
     use crate::demo::DemoStatus;
     use fanctl_core::config::Config;
+
+    #[test]
+    fn signin_readback_is_independent_of_window_open_and_configuration_edits() {
+        let mut app = live_app();
+        let open = app.settings.prefs.start_engine_on_open;
+        assert!(!app.settings_enabled(T::SetSignIn));
+        app.signin_finished(Some(SignIn::After(73)), false);
+        assert_eq!(app.settings.seconds, 73);
+        assert!(app.settings_enabled(T::SetSignIn));
+        app.store_number(T::SignInSeconds, 81.);
+        assert_eq!(signin_status(&app.settings), "After 73 s");
+        assert!(app.pending.is_empty());
+        app.signin_finished(Some(SignIn::Off), true);
+        assert!(signin_status(&app.settings).ends_with("Off"));
+        assert_eq!(app.settings.prefs.start_engine_on_open, open);
+        app.settings.demo = true;
+        assert!(!app.settings_enabled(T::SignIn(1)));
+        assert!(!app.settings_enabled(T::SetSignIn));
+    }
 
     #[test]
     fn a_failed_update_opens_settings_through_the_navigation() {

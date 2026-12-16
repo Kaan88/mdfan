@@ -73,6 +73,7 @@ const HAND_BACK_EVERY: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 pub enum Message {
     Started(Result<(), String>),
+    SignIn(Option<fanctl_core::signin::SignIn>, bool),
     Update(update::Event),
     PawnIo(crate::pawnio::Event),
     ImportReady(Result<fanctl_core::fancontrol_import::Import, String>),
@@ -178,6 +179,9 @@ pub enum T {
     // Settings
     Backdrop(Backdrop),
     StartEngineOnOpen,
+    SignIn(usize),
+    SignInSeconds,
+    SetSignIn,
     AutoUpdates,
     CheckUpdates,
     InstallUpdate,
@@ -199,7 +203,7 @@ const RESPONSE: [T; 8] =
     [T::DevUp, T::DelayUp, T::StepUp, T::DevDown, T::DelayDown, T::StepDown, T::SkipUp, T::SkipDown];
 /// Every number field: the point editor's two, the response's eight, the sensor's window, and
 /// each header's minimum.
-const NUMBERS: [T; 18 + CHANNEL_COUNT] = {
+const NUMBERS: [T; 19 + CHANNEL_COUNT] = {
     let fixed = [
         T::PointTemp,
         T::PointDuty,
@@ -213,7 +217,7 @@ const NUMBERS: [T; 18 + CHANNEL_COUNT] = {
         T::SkipDown,
         T::SensorWindow,
     ];
-    let mut targets = [T::ChanMin(0); 18 + CHANNEL_COUNT];
+    let mut targets = [T::ChanMin(0); 19 + CHANNEL_COUNT];
     let mut i = 0;
     while i < fixed.len() {
         targets[i] = fixed[i];
@@ -223,10 +227,11 @@ const NUMBERS: [T; 18 + CHANNEL_COUNT] = {
         targets[i] = T::ChanMin((i - fixed.len()) as u8);
         i += 1;
     }
-    while i < targets.len() {
+    while i + 1 < targets.len() {
         targets[i] = T::CurveValue(i - 11 - CHANNEL_COUNT);
         i += 1;
     }
+    targets[i] = T::SignInSeconds;
     targets
 };
 /// Every drop-down, including the profile picker and each header's profile.
@@ -288,7 +293,7 @@ const TEXTS: [T; 4 + CHANNEL_COUNT] = {
     targets
 };
 /// One timer per field input (the toolkit shares one name by default).
-const NUM_TIMERS: [&str; 18 + CHANNEL_COUNT] = [
+const NUM_TIMERS: [&str; 19 + CHANNEL_COUNT] = [
     "curve-point-temp",
     "curve-point-duty",
     "resp-dev-up",
@@ -317,6 +322,7 @@ const NUM_TIMERS: [&str; 18 + CHANNEL_COUNT] = [
     "chan-min-14",
     "chan-min-15",
     "curve-low", "curve-low-duty", "curve-high", "curve-high-duty", "curve-response", "curve-step", "curve-deadband",
+    "sign-in-seconds",
 ];
 const TXT_TIMERS: [&str; 4 + CHANNEL_COUNT] = [
     "sensor-name",
@@ -389,7 +395,7 @@ impl T {
             | T::ChipSource(_) => Page::Sensors,
             T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach => Page::Fans,
-            T::Backdrop(_) | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
+            T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
             | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
@@ -410,6 +416,7 @@ impl T {
             T::StepDown => 7,
             T::SkipUp => 8,
             T::SkipDown => 9,
+            T::SignInSeconds => 18 + CHANNEL_COUNT,
             T::SensorWindow => 10,
             T::CurveValue(i) => 11 + CHANNEL_COUNT + i,
             T::ChanMin(i) => 11 + usize::from(i),
@@ -463,7 +470,7 @@ impl T {
 
     /// A target armed by a press on it and taken by the release, or by Enter or Space.
     fn is_button(self) -> bool {
-        self.page() == Some(Page::Settings) || matches!(
+        (self.page() == Some(Page::Settings) && !self.is_number()) || matches!(
             self,
             T::Caption(_)
                 | T::Pause
@@ -609,6 +616,7 @@ impl FanApp {
                 1 => (0.0, 100.0, 1.0, 0),   // the point's duty
                 2 | 5 => (0.0, 20.0, 0.5, 1), // a hysteresis band
                 3 | 6 => (0.0, 60.0, 1.0, 0), // a response delay
+                i if i == 18 + CHANNEL_COUNT => (1., f64::from(fanctl_core::signin::MAX_SECONDS), 1., 0),
                 10 => (1.0, 300.0, 1.0, 0),  // a sensor's window
                 _ => (0.0, 100.0, 1.0, 0),
             };
@@ -1022,6 +1030,7 @@ impl FanApp {
     /// A committed number value into the edit config, by its target.
     fn store_number(&mut self, t: T, v: f64) {
         match t {
+            T::SignInSeconds => { self.settings.seconds = v as u16; return; }
             T::PointTemp | T::PointDuty => self.move_point(t, v),
             T::CurveValue(i) => self.store_curve_value(i, v),
             T::DevUp => self.edit_response(|f| logic::set_deviance_up(f, v as f32)),
@@ -1395,6 +1404,7 @@ impl FanApp {
         self.wizard = None;
         self.dds[T::SetupProfile.dd_slot().unwrap()].close();
         self.page = page;
+        if page == Page::Settings { self.settings.signin_refresh = true; }
         if leaving == Page::Sensors {
             self.history.cancel_press();
             self.source.poll_history(None, &mut self.history.data);
@@ -2258,7 +2268,7 @@ impl FanApp {
                     }
                 }
             }
-            Page::Settings => return settings::TARGETS.into_iter().find_map(check),
+            Page::Settings => return settings::TARGETS.into_iter().filter(|t| t.is_button()).find_map(check),
         }
         None
     }
@@ -2677,7 +2687,7 @@ impl FanApp {
                 Page::Sensors => sensors::draw(self, p, &layout, caret_on, window_focused),
                 Page::Fans if self.wizard.is_some() => setup::draw(self, p, &layout, caret_on, window_focused),
                 Page::Fans => fans::draw(self, p, &layout, caret_on, window_focused),
-                Page::Settings => settings::draw(self, p, &layout, window_focused),
+                Page::Settings => settings::draw(self, p, &layout, window_focused, caret_on),
             }
             if self.page.edits() && self.wizard.is_none() {
                 self.draw_footer(p, &layout, window_focused);
@@ -2983,6 +2993,10 @@ impl App for FanApp {
                 self.rebuild_overview();
                 cx.request_redraw_all();
             }
+            Message::SignIn(actual, failed) => {
+                self.signin_finished(actual, failed);
+                cx.request_redraw_all();
+            }
             Message::Update(event) => self.update_finished(cx, event),
             Message::PawnIo(event) => self.pawnio_finished(cx, event),
             Message::ImportReady(result) => {
@@ -3032,6 +3046,9 @@ impl App for FanApp {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Message>, p: &mut Painter, _damage: Rect) {
+        if self.page == Page::Settings && self.settings.signin_refresh && !self.settings.demo {
+            self.query_signin(cx, None);
+        }
         let (w, h) = cx.size();
         self.maximized = cx.maximized();
         let mut caret_on = false;
@@ -3983,6 +4000,12 @@ mod tests {
                         assert!(l.window_settings.engine.bottom() <= l.window_settings.updates.y);
                         let start = l.rect_of(T::StartEngineOnOpen).unwrap();
                         assert!(l.window_settings.engine.contains(start.cx(), start.cy()));
+                        let last = l.rect_of(T::SignIn(4)).unwrap();
+                        let seconds = l.rect_of(T::SignInSeconds).unwrap();
+                        let set = l.rect_of(T::SetSignIn).unwrap();
+                        assert!(last.right() + 62. <= seconds.x && seconds.right() < set.x, "{w}x{h}");
+                        assert!(set.bottom() < s.engine.bottom() && set.right() == start.right());
+                        assert!(start.bottom() < seconds.y);
                         assert_eq!(start.right(), l.rect_of(T::CheckUpdates).unwrap().right());
                         assert!(l.window_settings.appearance.bottom() <= l.window_settings.updates.y);
                         assert!(l.window_settings.updates.bottom() <= l.window_settings.configuration.y);

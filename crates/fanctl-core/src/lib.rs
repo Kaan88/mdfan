@@ -18,3 +18,5 @@ pub mod status;
 pub mod board;
 #[cfg(windows)]
 pub mod child_env;
+#[cfg(windows)]
+pub mod signin;

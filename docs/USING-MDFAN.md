@@ -109,7 +109,7 @@ If the CPU temperature source cannot be opened at start on a supported CPU, the 
 
 ### Logon task and exit codes
 
-The **mdfan engine** scheduled task starts `mdfan-engine.exe` elevated at the installing user’s interactive logon. The task allows battery operation, has no execution time limit and never starts a second instance. If a run fails, Task Scheduler restarts it after one minute, at most three times; the restarted engine first hands back any header its predecessor left recorded.
+By default, the **mdfan engine** scheduled task starts `mdfan-engine.exe` elevated at the installing user’s interactive logon. The task allows battery operation, has no execution time limit and never starts a second instance. If a run fails, Task Scheduler restarts it after one minute, at most three times; the restarted engine first hands back any header its predecessor left recorded.
 
 Tray Exit, `stop`, `uninstall`, Setup and the end of the session are deliberate stops: the engine exits with code 0 even when a header could not be handed back, so the task does not restart it while you run the recovery command. The log, the status block and the `PendingHeaders` record carry the failure instead. If the hand-back itself panics, the engine logs the panic and retries once for every header in `PendingHeaders`, clearing a record only after an automatic-mode readback. A deliberate stop keeps exit code 0 when that retry confirms every header and exits 1 when it does not. Exit code 1 means the control timer failed, the engine panicked, its message loop ended without a request, or it could not start (for example another mdfan writer or Setup held the writer lease, or the status block or its window could not be created). Whether Task Scheduler counts a nonzero exit code as a failed run, rather than only a failed launch, has not been verified on a live install.
 
@@ -156,6 +156,10 @@ For a manual installation, put all three release executables together in `%Progr
 These commands accept `--quiet`: no message box, the result goes to the engine log, and the exit code is 0 on success and 1 on failure. From a non-administrator prompt they request elevation, wait for the elevated command and return its exit code; a declined prompt returns 1.
 
 ## Settings and updates
+
+**Engine → Start at sign-in** reads the installed Windows task each time you open Settings. Choose **Off**, **Immediately** (the default), **10 s**, **30 s** or **60 s**, or enter 1–3600 seconds under **Custom** and press **Set (s)**. Approve the Windows administrator prompt to change the trigger. The window reads the task back after the attempt. If it cannot verify the installed task for this account, the controls are unavailable.
+
+Task Scheduler can start the engine at sign-in without waiting for Windows to process the Startup folder. The delay applies only to sign-in. **Off** leaves the task available for manual starts and does not stop an engine already running. Setup preserves the trigger choice on upgrades but starts the engine immediately to verify installation. To start only on request, turn off both sign-in and window-open startup.
 
 Choose Acrylic (default), Mica or Off in **Appearance**. **Engine** has **Start the engine when this window opens** (default on): when the window opens and finds no running engine, it runs the engine's logon task once, as Overview's **Start the engine** does, and shows "Starting the engine…" or why the start failed. It decides once, right after its first look at the engine's status, and leaves the engine alone when:
 

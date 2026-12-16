@@ -35,7 +35,8 @@ use fanctl_core::control::ENGINE_WINDOW_CLASS;
 const HELP: &str = "mdfan-engine: the engine of mdfan.
 
 mdfan-engine            run the engine (normally started at logon)
-mdfan-engine install    start it at every logon, elevated, and start it now
+mdfan-engine install    register or refresh the task, preserving sign-in settings, and start now
+mdfan-engine signin off|0..3600 --quiet    change only the logon trigger (seconds)
 mdfan-engine stop       ask a running engine to stop (the fans go back to BIOS control)
 mdfan-engine uninstall  stop it, hand the fans back to the BIOS, and remove the logon task
 mdfan-engine --help     this text
@@ -53,6 +54,7 @@ Keep mdfan-engine.exe and mdfan.exe together in one folder. PawnIO must be insta
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Run,
+    SignIn(fanctl_core::signin::SignIn),
     Install { quiet: bool },
     Stop { quiet: bool },
     Uninstall { quiet: bool },
@@ -61,7 +63,7 @@ enum Command {
 
 impl Command {
     fn quiet(self) -> bool {
-        matches!(self, Command::Install { quiet: true } | Command::Stop { quiet: true } | Command::Uninstall { quiet: true })
+        matches!(self, Command::SignIn(_) | Command::Install { quiet: true } | Command::Stop { quiet: true } | Command::Uninstall { quiet: true })
     }
 }
 
@@ -79,6 +81,9 @@ fn relaunch_exit(command: Command, outcome: &win::Relaunch) -> u8 {
 fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
         [] => Ok(Command::Run),
+        [cmd, value, flag] if cmd == "signin" && flag == "--quiet" => {
+            fanctl_core::signin::SignIn::parse(value).map(Command::SignIn)
+        }
         [one] => match one.as_str() {
             "install" => Ok(Command::Install { quiet: false }),
             "stop" => Ok(Command::Stop { quiet: false }),
@@ -180,6 +185,10 @@ fn main() -> ExitCode {
             Ok(code) => code,
             Err(_) => ExitCode::FAILURE,
         },
+        Command::SignIn(mode) => match task::change_signin(mode) {
+            Ok(text) => report(&text, true, false),
+            Err(error) => report(&error, true, true),
+        },
         Command::Install { quiet } => {
             if let Err(error) = stop_running_engine() {
                 return report(&error, quiet, true);
@@ -218,6 +227,9 @@ mod tests {
 
     #[test]
     fn parses_the_commands() {
+        assert_eq!(parse_args(&args(&["signin", "60", "--quiet"])),
+            Ok(Command::SignIn(fanctl_core::signin::SignIn::After(60))));
+        assert!(parse_args(&args(&["signin", "3601", "--quiet"])).is_err());
         assert_eq!(parse_args(&args(&[])), Ok(Command::Run));
         assert_eq!(parse_args(&args(&["install"])), Ok(Command::Install { quiet: false }));
         assert_eq!(parse_args(&args(&["stop"])), Ok(Command::Stop { quiet: false }));

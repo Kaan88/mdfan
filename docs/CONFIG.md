@@ -1,12 +1,15 @@
 # Engine configuration reference
 
-One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the MSI default. The defaults below apply when **individual TOML keys are omitted**. A complete document includes its channel list. To release all assigned headers, use `channel = []`.
+One UTF-8 TOML document describes sensors, profiles and fan assignments. Put it in `%APPDATA%\mdfan\configs\<name>.toml`. Select its name in Configurations or in the engine tray. The [complete example](config.example.toml) is the MSI default. The defaults below apply when **individual TOML keys are omitted**. A complete document includes its channel list. To release all assigned motherboard headers, remove `fan_layout` and the `[[channel]]` tables and put `channel = []` before the first table. Remove `nvidia_profile` too if you want the driver to control GPU fans.
 
 ## Top level
 
 | Key | Type and default | Meaning |
 |---|---|---|
 | `poll_interval_ms` | Integer, 1000 | Normal engine poll period, 500–5000 ms inclusive |
+| `nvidia_profile` | String, omitted | Experimental [GPU 0 fan control](NVIDIA.md) using a direct GPU core profile |
+| `[[tray_sensor]]` | Array of tables, empty | Pinned temperature readings and colors |
+| `[[fan_layout]]` | Array of tables, empty | Header order and shared profile groups |
 | `[[sensor]]` | Array of tables, empty | Derived sensors, evaluated in order |
 | `[[profile]]` | Array of tables, empty | Named curves and response functions |
 | `[[channel]]` | Required array of tables | Assignments by zero-based chip channel index. Omitted physical headers use BIOS control |

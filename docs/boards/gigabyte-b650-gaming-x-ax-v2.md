@@ -101,7 +101,7 @@ Restart the computer to recover a manual channel without a usable record.
 
 ## Optional motherboard temperatures
 
-On Sensors, select Add sensor and choose Board T1, Board T2 or Board T5 under Kind.
+On Sensors, choose **Add sensor → Board T1**, **Board T2** or **Board T5**.
 These are one-based IT8689E inputs from registers 29h, 2Ah and 2Dh, read under
 the same ISA lock as the fan snapshot. The driver rejects zero, 127 and negative
 signed-byte readings. Each input can be used independently. Board sensor

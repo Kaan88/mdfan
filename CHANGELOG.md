@@ -4,35 +4,28 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-## 0.3.0-rc.1 - 2026-12-16
+## 0.3.0 - 2026-12-16
 
-- Add experimental Gigabyte B650 GAMING X AX V2 control on IT8689E revision 2, AMD Raphael Tctl/Tdie and optional board temperature inputs T1, T2 and T5 (#25).
-- Verify saved BIOS state on hand-back. The board owner confirmed all five header mappings and individual automatic restoration, plus startup recovery after forced termination (#25).
-- Keep CPU_OPT and SYS_FAN3_PUMP at a 50% minimum by default. Find my fans can mark a confirmed fan on a dual-purpose connector as fan-only (#25).
-- Drag fans into order and organize them into named, colored groups with a shared profile and individual minimums and start/stop thresholds (#25).
-- Import Fan Control AMD Tctl/Tdie and NVAPI device 0 core sources and per-header Start and Stop percentages (#25).
+### Boards and fans
 
-- Show valid zero RPM readings in Overview and Fans instead of treating them as unavailable.
+- Add experimental Gigabyte B650 GAMING X AX V2 support on IT8689E revision 2, AMD Raphael Tctl/Tdie and optional T1, T2 and T5 board temperatures (#25). The owner verified all five headers, BIOS hand-back and recovery after forced termination on the release candidate.
+- Keep CPU_OPT and SYS_FAN3_PUMP protected at a minimum of 50% by default. Only select **Case fan only** for a confirmed fan, never a pump (#25).
+- Organize fans into named, colored groups. Drag to reorder, share a curve and keep individual minimums and start/stop thresholds (#25).
+- Distinguish valid 0 RPM readings from unavailable speed. A 0% command does not guarantee that a fan stops.
+- Add experimental, opt-in NVIDIA GPU 0 fan control for direct GPU curves. Zero returns control to the driver for native Fan Stop. The engine records GPU ownership by UUID for same-boot recovery. Manual control, pause/resume and normal exit were verified on hardware; NVIDIA interrupted recovery and sleep/wake still need hardware verification (#26).
 
-- Scroll Sensors history and Overview sparklines between readings, respecting Windows reduced motion.
+### Curves, sensors and import
 
-- Choose immediate, delayed or disabled engine startup at Windows sign-in in Settings. Upgrades keep the sign-in choice.
+- Add, duplicate, name and delete curves. Delete buttons show which fans, sensors or curves still depend on an item.
+- Choose Graph, Flat, Linear, Trigger with separate delays, Auto with idle/load feedback, Sync with offsets or Mix with multiple inputs. Curve averages round down. Existing Auto configurations keep their original behavior.
+- Add Offset and File sensors, subtraction and proportional offsets. Missing or stale required file inputs trigger full duty.
+- Import older Fan Control `Main` exports and V288 percentage curves, nested mixes, offsets, AMD and NVIDIA temperature sources, start/stop settings and tray colors. Preserve saved tach settings. Review skipped or unresolved items before applying.
 
-- Import Fan Control V288 Sum, Average, Minimum and Subtract curve mixes, preserving the order of nested inputs.
-- Filter small temperature fluctuations on idle/load Auto curves with a nonzero deadband below the load zone.
+### Window and tray
 
-- Read older Fan Control `Main` exports and V288 Auto speed limits, keep saved tach wiring on import, and support independent Trigger delays up and down.
-
-- Add timed Trigger, idle/load Auto, multi-input Mix with Sum and Subtract, proportional Sync and Offset, subtracting sensor mixes and `.sensor` files. Curve averages now round down. Existing Auto profiles keep their original controller.
-- Import recognized Fan Control percentage Trigger, Auto, Max mix, Follow offsets and Offset sensors. Report unsupported or unresolved inputs instead of assigning partial mixes.
-
-- Choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix when adding a curve. Add signed Offset and numbered File sensors, with automatic full duty when a required file is missing or stale.
-- Recover recorded NVIDIA fans by GPU UUID after a same-boot engine restart and log policy transitions (#26).
-- Add opt-in NVIDIA GPU 0 fan control on direct GPU curves. A zero command returns control to the driver for native Fan Stop on supported cards.
-
-- Add, duplicate, name and delete unassigned curves on Curves. Sensors now places Delete next to Add, and blocked deletions name the fans, curves or sensors that still use the selection.
-
-- Pin temperature sensors to the notification area with independent colors using the themed color picker. Import supported Fan Control tray colors. Numeric icons yield to engine status warnings and keep its menu while the editor is closed.
+- Scroll Sensors history and Overview sparklines between readings. Hover tracks samples as they move. Gaps stay visible and Windows reduced motion is respected.
+- Pin temperature readings to the notification area with independent colors. Engine warnings take priority over numeric icons (#28).
+- Choose immediate, delayed or disabled engine startup at Windows sign-in independently of starting the engine when the window opens. Upgrades preserve the sign-in choice.
 
 ## 0.2.2 - 2026-12-13
 

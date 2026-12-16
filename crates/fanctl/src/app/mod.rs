@@ -3787,6 +3787,34 @@ mod tests {
     }
 
     #[test]
+    fn board_temperature_choices_are_distinct_from_files_and_offsets() {
+        let id = BoardIdentity::from_strings("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2");
+        let board = id.description.unwrap();
+        // DemoStatus identifies as the eight-header MSI. Install the five-header
+        // fixture after construction, as in the fan organization test.
+        let mut app = editor(Config::example());
+        app.board = id;
+        app.saved = Config::generic_for(board);
+        app.edit = app.saved.clone();
+        app.sync_all();
+        app.go_to_page(Page::Sensors);
+        app.sync_sensor_editor();
+        let add = T::AddSensor.dd_slot().unwrap();
+        for (index, input) in fanctl_core::config::BOARD_INPUTS.into_iter().enumerate() {
+            let choice = curve_types::SENSOR_TYPES.len() + index;
+            assert_eq!(app.dds[add].value(choice), Some(&choice));
+            app.choose(T::AddSensor, choice);
+            assert_eq!(app.cur_sensor_sensor().unwrap().kind, SensorKind::BoardTemperature { input });
+            assert_eq!(app.dds[2].selected(), Some(choice));
+        }
+        app.choose(T::AddSensor, 4);
+        assert!(matches!(app.cur_sensor_sensor().unwrap().kind, SensorKind::File { .. }));
+        app.choose(T::AddSensor, 5);
+        assert!(matches!(app.cur_sensor_sensor().unwrap().kind, SensorKind::Offset { proportional: true, .. }));
+        app.edit.validate_for_board(Some(board)).unwrap();
+    }
+
+    #[test]
     fn add_menus_create_editable_types_and_protect_curve_dependencies() {
         let mut app = editor(Config::example());
         app.go_to_page(Page::Curves);

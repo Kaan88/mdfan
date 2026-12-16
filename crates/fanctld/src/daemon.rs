@@ -606,7 +606,9 @@ impl<B: Board> Daemon<B> {
             self.block.unix_ms = unix_ms;
             self.block.state = EngineState::Paused as u32;
             let kept: Vec<&str> = (0..CHANNEL_COUNT).filter(|&channel| self.is_taken(channel)).map(|channel| self.header_name(channel)).collect();
-            if kept.is_empty() {
+            if self.gpu_pending {
+                self.block.set_message(&format!("Suspending: NVIDIA automatic control unconfirmed. {} motherboard hand-backs pending.", kept.len()));
+            } else if kept.is_empty() {
                 self.block.set_message("System suspending; mdfan has suspended manual writes.");
             } else {
                 self.block.set_message(&format!("System suspending; {} could not be given back to the BIOS yet; retrying", kept.join(", ")));
@@ -869,7 +871,7 @@ impl<B: Board> Daemon<B> {
             _ => 1,
         });
         loop {
-            let mut remaining = usize::from(!self.set_gpu(None));
+            let mut remaining = 0;
             for &channel in &order {
                 if !self.is_taken(channel) {
                     continue;
@@ -879,6 +881,7 @@ impl<B: Board> Daemon<B> {
                     remaining += 1;
                 }
             }
+            remaining += usize::from(!self.set_gpu(None));
             if remaining == 0 || Instant::now() + Duration::from_millis(50) >= deadline {
                 return remaining;
             }
@@ -934,8 +937,8 @@ impl<B: Board> Daemon<B> {
     /// Gives every taken header back; returns how many failed.
     pub fn release_all(&mut self, now: Instant) -> usize {
         self.identify = None;
-        usize::from(!self.set_gpu(None))
-            + (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
+        let remaining = (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count();
+        remaining + usize::from(!self.set_gpu(None))
     }
 
     /// A write or restore failed: shown in the status for a while; logged only when the header
@@ -1059,8 +1062,11 @@ impl<B: Board> Daemon<B> {
         }
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
-        let confirmed = failure.is_none();
+        // A panic handing back the motherboard can precede the first GPU release.
+        let gpu_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.set_gpu(None))).unwrap_or(false);
+        let confirmed = failure.is_none() && gpu_ok;
         let text = match failure {
+            _ if !gpu_ok => format!("{why}; NVIDIA automatic control unconfirmed after retry. Restart Windows. Unconfirmed motherboard mask: {unconfirmed:#x}"),
             None => format!("{why}; the hand-back panicked, and a retry confirmed every recorded header on BIOS control"),
             Some(error) => format!("{why}; the hand-back panicked and its retry failed ({error}): run `fanctl-poc release all` as administrator"),
         };
@@ -1111,6 +1117,8 @@ impl<B: Board> Daemon<B> {
                 let why = (0..CHANNEL_COUNT).find_map(|channel| self.failing[channel].as_deref()).unwrap_or("unknown error");
                 (EngineState::Paused, format!("{} could not be given back to the BIOS yet ({why}); retrying", stuck.join(", ")))
             }
+            Mode::Paused(_) if self.gpu_pending => (EngineState::Paused,
+                format!("Paused: NVIDIA automatic control unconfirmed; retrying. {bios}")),
             Mode::Paused(Pause::User) => (EngineState::Paused, format!("Paused: mdfan controls no fan until you resume; {bios}")),
             Mode::Paused(Pause::ScanFailed) => (EngineState::Paused, "Process enumeration failed. Waiting to verify Fan Control has exited.".into()),
             Mode::Paused(Pause::FanControl) => {
@@ -1210,6 +1218,8 @@ mod tests {
         gpu: Option<f32>,
         gpu_recovery: Option<Result<Option<u32>, String>>,
         gpu_commands: Vec<Option<u8>>,
+        check_release_order: bool,
+        gpu_offline: bool,
         fan_control: bool,
         scan_fails_after: Option<u32>,
         busy: bool,
@@ -1264,7 +1274,11 @@ mod tests {
             self.gpu_recovery.take().unwrap_or(Ok(None))
         }
         fn gpu_fans(&mut self, duty: Option<u8>) -> Result<(), String> {
+            if duty.is_none() && self.check_release_order {
+                assert_eq!(self.manual, 0, "release the motherboard before waiting on a GPU helper");
+            }
             self.gpu_commands.push(duty);
+            if self.gpu_offline { return Err("worker disconnected".into()); }
             Ok(())
         }
         fn snapshot(&mut self) -> Option<Snapshot> {
@@ -1470,6 +1484,61 @@ mod tests {
         run.tick();
         run.daemon.shutdown("test");
         assert_eq!(run.board().gpu_commands.last(), Some(&None));
+    }
+
+    #[test]
+    fn gpu_hand_back_never_precedes_the_motherboard_on_pause_or_sleep() {
+        for request in [Request::Pause, Request::Suspending] {
+            let mut run = Run::new(warm());
+            run.tick();
+            assert_ne!(run.board().manual, 0);
+            assert!(run.daemon.set_gpu(Some(60)));
+            run.board().check_release_order = true;
+            run.daemon.request(request, run.now());
+            assert_eq!(run.board().gpu_commands.last(), Some(&None));
+        }
+    }
+
+    #[test]
+    fn driver_outage_keeps_cpu_control_and_fails_gpu_dependents_safe_then_recovers() {
+        let mut run = Run::new(warm());
+        run.ticks(6);
+        run.board().gpu = None;
+        run.ticks(5);
+        let lost = run.tick();
+        assert!(lost.gpu_core.is_nan());
+        assert_eq!(lost.channels[2].applied_duty, 100.0);
+        assert!(lost.channels[0].applied_duty < 100.0);
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+        run.board().gpu = Some(45.0);
+        run.ticks(30);
+        let recovered = run.tick();
+        assert_eq!(recovered.gpu_core, 45.0);
+        assert!(recovered.channels[2].applied_duty < 100.0);
+    }
+
+    #[test]
+    fn a_paused_engine_reports_unconfirmed_gpu_release_until_reconnected() {
+        let mut run = Run::new(warm());
+        run.tick();
+        assert!(run.daemon.set_gpu(Some(60)));
+        run.board().gpu_offline = true;
+        run.daemon.request(Request::Pause, run.now());
+        let paused = run.tick();
+        assert!(paused.message().contains("NVIDIA"), "{}", paused.message());
+        assert!(!paused.message().contains("controls no fan"));
+        assert_eq!(run.board().manual, 0);
+        run.board().gpu_offline = false;
+        assert!(run.tick().message().contains("controls no fan"));
+    }
+
+    #[test]
+    fn a_panicked_motherboard_release_still_retries_the_gpu() {
+        let mut run = panicking_stop(warm());
+        assert!(run.daemon.set_gpu(Some(60)));
+        let (outcome, _) = run.daemon.stop("test");
+        assert_eq!(run.board().gpu_commands, [Some(60), None]);
+        assert_eq!(outcome, StopOutcome::PanicRecovered);
     }
 
     fn warm() -> Fake {

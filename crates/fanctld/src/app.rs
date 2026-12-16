@@ -137,6 +137,7 @@ fn any_header_manual(block: &StatusBlock) -> bool {
 /// Ends the message loop. A failure is sticky: a deliberate request after it does not turn
 /// the exit code back to 0, and its reason stays the one logged.
 fn quit(reason: &'static str, stop: Stop) {
+    if stop == Stop::Deliberate { crate::supervise::stopping(); }
     record_quit(reason, stop);
     win::post_quit();
 }
@@ -318,6 +319,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
         WM_QUERYENDSESSION => return Some(1),
         WM_ENDSESSION => {
             if wparam != 0 {
+                crate::supervise::stopping();
                 shutdown("Windows is ending the session");
                 quit("Windows is ending the session", Stop::Deliberate);
             }
@@ -344,6 +346,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
 /// Check the selector independently of the hardware poll interval (which can be five seconds).
 fn on_config_tick(hwnd: HWND) {
     if win::stop_requested() {
+        crate::supervise::stopping();
         shutdown("maintenance requested a stop");
         quit("maintenance requested a stop", Stop::Deliberate);
         return;
@@ -555,6 +558,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    crate::supervise::armed();
     let taskbar_created = win::register_message("TaskbarCreated");
     TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
     // Not MSG_EXIT: only an elevated process may stop the engine that way.
@@ -586,6 +590,7 @@ pub fn run() -> ExitCode {
     if let Some(mut tray) = TRAY.with_borrow_mut(Option::take) {
         tray.remove();
     }
+    DAEMON.with_borrow_mut(Option::take);
     win::destroy_window(hwnd);
     log::flush();
     ExitCode::from(code)

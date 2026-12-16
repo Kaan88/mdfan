@@ -24,6 +24,12 @@ cooling responsibility to the application. Keep other GPU fan utilities closed.
 An abrupt process kill or driver failure can prevent restoration. If control is
 unconfirmed, end the load and restart the system before relying on automatic cooling.
 
+## Driver updates
+
+Only the GPU worker loads NVML. The controller runs it in a Windows job that ends when the controller exits. The worker holds a copy of the hardware writer lease. Each temperature or fan request has an 80 ms reply timeout. Initialization can span several polls. A timeout or broken pipe discards the connection and all its replies. The controller waits for that worker to exit before starting another. It normally retries after two seconds, then ten seconds after a minute of failures. A pending manual command allows an earlier recovery attempt.
+
+Motherboard control continues with the usual missing-sensor protection. GPU fans can remain at their last manual setting while the driver is unavailable. A replacement worker checks the recovery record before polling temperature. It must confirm automatic policy for any recorded fans and get a fresh reading before applying a new manual duty.
+
 ## Interrupted control
 
 Before the first manual command to each fan, the engine records the GPU UUID and
@@ -35,8 +41,7 @@ On a supported board, startup checks the record even without a selected GPU
 profile. Recovery waits for NVML and for Fan Control to be absent. It looks up
 the recorded UUID, not the current GPU 0. An unreadable record, device mismatch
 or unconfirmed policy blocks new GPU commands until recovery succeeds. This
-requires the engine to open the motherboard successfully; it is not a separate
-watchdog. Other GPU utilities must remain closed. A crash can leave the last
+requires the engine to open the motherboard successfully. The supervisor can restart a failed controller, but cannot restore GPU policy itself. Other GPU utilities must remain closed. A crash can leave the last
 speed active until recovery. Stop workloads and restart Windows if in doubt.
 
 For owner verification, capture timestamped temperature, requested duty, policy
@@ -47,6 +52,8 @@ interrupted run, look for **NVIDIA startup recovery: automatic policy confirmed*
 before any fresh manual takeover. Do not publish the GPU UUID.
 
 ## Verification
+
+Windows subprocess tests simulate a native failure exit code, stalled initialization, a hung poll, a wrong reply and a lost manual command. They do not update a driver or exercise NVML. To verify on hardware, record the controller PID and motherboard readings across a driver update with GPU fan control disabled. Check for uninterrupted motherboard ticks, missing GPU readings during the outage and fresh readings after reconnection. Verify manual-policy recovery separately under supervision.
 
 Synthetic devices cover multiple fans, range clamping, external ownership,
 partial failure and restoration retries. The daemon tests cover cooling,

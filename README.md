@@ -68,7 +68,9 @@ Setup copies the window, the engine and the recovery tool `fanctl-poc.exe`. On a
 
 The engine also hands the headers back when Windows suspends, when Fan Control starts and when the session ends.
 
-**After a crash or a forced stop**, a header can stay at its last manual speed. The engine records every header before it first writes to it. At its next start it hands each recorded header back and confirms BIOS control before it controls anything. If it cannot confirm one, the window shows **Header recovery needed** with the header's name, the tray tooltip says "header recovery needed", and the engine makes no manual writes. Then:
+**During an NVIDIA driver update**, GPU readings can disappear. A separate process handles NVIDIA calls. If it crashes or stops responding, the engine retries it and keeps controlling motherboard fans. Fans that need a lost reading go to full duty after the usual three-second grace. If NVIDIA automatic control is unconfirmed, stop GPU workloads and [follow the recovery steps](docs/NVIDIA.md#interrupted-control).
+
+**After a crash or a forced stop**, a header can stay at its last manual speed. A supervisor tries to restart a crashed controller up to three times in quick succession. Ending the whole process tree also ends that protection. The engine records every header before it first writes to it. At its next start it hands each recorded header back and confirms BIOS control before it controls anything. If it cannot confirm one, the window shows **Header recovery needed** with the header's name, the tray tooltip says "header recovery needed", and the engine makes no manual writes. Then:
 
 1. Exit the engine from its tray icon (**Exit (fans back to BIOS)**). This counts as a deliberate stop, so Task Scheduler does not restart it.
 2. Close Fan Control if it is running.
@@ -134,7 +136,7 @@ Setup installs this README too. Its links work on [GitHub](https://github.com/Ka
 
 ## Building and contributing
 
-Build on Windows with the Rust MSVC toolchain and the Windows SDK: `cargo build --release`. `mdfan.exe --demo` runs the window on sample data with in-memory edits and touches no hardware. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request; report security problems privately as described in [SECURITY.md](SECURITY.md).
+Build on Windows with the Rust MSVC toolchain and the Windows SDK: `cargo build --release`. The live engine starts elevated copies of itself and requires an administrator-protected executable and directory tree. Use the installed build for hardware verification. `mdfan.exe --demo` runs the window on sample data with in-memory edits and touches no hardware. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request; report security problems privately as described in [SECURITY.md](SECURITY.md).
 
 ## Licence and attribution
 

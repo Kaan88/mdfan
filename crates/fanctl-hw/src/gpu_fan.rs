@@ -44,6 +44,11 @@ pub struct Fans {
 }
 
 impl Fans {
+    /// Inspect the same-boot obligation without loading NVML in the engine.
+    pub fn pending() -> Result<bool, String> {
+        journal::load().map(|entry| entry.is_some())
+    }
+
     /// Recover only the recorded physical card, even if the profile is now disabled.
     pub fn recover(
         gpu: &GpuTemp,

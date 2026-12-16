@@ -4,13 +4,15 @@
 //!
 //! It runs elevated (PawnIO needs it), started at logon by a Task Scheduler task that
 //! `mdfan-engine install` registers. Every fan goes back to BIOS control when it exits from the
-//! tray, is uninstalled, pauses, sees Fan Control start, panics, or the session ends. What it
-//! cannot cover: being killed (Task Manager, "End task" in Task Scheduler). Then the fans stay
-//! on their last speed until the next start or `fanctl-poc release all`.
+//! tray, is uninstalled, pauses, sees Fan Control start, panics, or the session ends. A supervisor
+//! monitors the controller and the controller runs NVML in a separate job. Killing the entire
+//! process tree can leave fans manual until the next start or recovery.
 
 #![windows_subsystem = "windows"]
 
 mod app;
+mod gpu;
+mod supervise;
 mod board;
 mod config_file;
 mod config_worker;
@@ -117,6 +119,9 @@ fn stop_running_engine() -> Result<&'static str, String> {
                     let headers: Vec<_> = (0..32).filter(|i| mask & (1 << i) != 0).collect();
                     return Err(format!("Unconfirmed hand-back for header indices {headers:?}. Run fanctl-poc release all before maintenance."));
                 }
+                if fanctl_hw::gpu_fan::Fans::pending()? {
+                    return Err("NVIDIA automatic control is unconfirmed. Restart Windows before maintenance.".into());
+                }
                 return Ok(if requested { "Engine stopped. All recorded hand-backs are complete." }
                     else { "Engine absent. There are no recorded outstanding hand-backs." });
             }
@@ -155,6 +160,15 @@ fn report(text: &str, quiet: bool, failed: bool) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Private children never request elevation on behalf of a caller.
+    if let [mode] = args.as_slice() {
+        match mode.as_str() {
+            "--gpu-worker" if win::is_elevated() => return gpu::worker(),
+            "--control" if win::is_elevated() => return supervise::control(),
+            "--gpu-worker" | "--control" => return ExitCode::FAILURE,
+            _ => {}
+        }
+    }
     let command = match parse_args(&args) {
         Ok(command) => command,
         Err(error) => {
@@ -181,10 +195,7 @@ fn main() -> ExitCode {
         return ExitCode::from(relaunch_exit(command, &outcome));
     }
     match command {
-        Command::Run => match std::panic::catch_unwind(app::run) {
-            Ok(code) => code,
-            Err(_) => ExitCode::FAILURE,
-        },
+        Command::Run => supervise::run(),
         Command::SignIn(mode) => match task::change_signin(mode) {
             Ok(text) => report(&text, true, false),
             Err(error) => report(&error, true, true),

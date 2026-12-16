@@ -105,9 +105,9 @@ fn draw_editor(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool, wi
     p.text(Face::Semibold, 17.0, inner.x, inner.y + 12.0, &sensor.name, pal.text, (inner.w - strip_w - 110.0).max(40.0));
     let head_strip = Rect::new(inner.right() - strip_w, inner.y + 2.0, strip_w, 24.0);
     if let Some(history) = app.hist.get(slot)
-        && let Some((lo, hi)) = history.span()
+        && let Some(span) = history.span()
     {
-        ui::sparkline(p, &pal, head_strip, history, lo, hi, pal.accent);
+        ui::sparkline(p, &pal, head_strip, history, span, pal.accent, app.history.spark_offset);
     }
     match live {
         Some(value) => {

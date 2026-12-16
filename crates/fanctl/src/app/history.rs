@@ -1,5 +1,8 @@
 //! The Sensors page's history controls, chart and hover readout.
 
+use std::time::{Duration, Instant};
+use mdshared_ui::live_chart::{self, Scroll};
+use fanctl_core::history::SECONDS;
 use std::collections::BTreeSet;
 
 use fanctl_core::history::{History, RAW_SENSORS, SENSORS, SERIES};
@@ -33,6 +36,11 @@ pub(super) struct Chart {
     pub button: MenuButton,
     pub menu: Option<Menu<usize>>,
     plot: Option<Plot>,
+    scroll: Option<Scroll>,
+    spark: Option<Scroll>,
+    offset: f64,
+    pub spark_offset: f64,
+    outgoing: [f32; SERIES],
 }
 
 impl Default for Chart {
@@ -49,11 +57,52 @@ impl Default for Chart {
             button: MenuButton::new("Series", Kind::Secondary),
             menu: None,
             plot: None,
+            scroll: None,
+            spark: None,
+            offset: 0.,
+            spark_offset: 0.,
+            outgoing: [f32::NAN; SERIES],
         }
     }
 }
 
 impl Chart {
+    pub fn frame(&mut self, now: Instant, reduced: bool, spacing: f64) -> Option<Instant> {
+        fn advance(scroll: &mut Option<Scroll>, now: Instant, reduced: bool) -> f64 {
+            let offset = scroll.map_or(0., |s| s.offset(now, reduced));
+            if offset == 0. { *scroll = None; }
+            offset
+        }
+        self.spark_offset = advance(&mut self.spark, now, reduced);
+        self.offset = advance(&mut self.scroll, now, reduced);
+        [self.spark, self.scroll].into_iter().flatten()
+            .filter_map(|s| s.next_frame(now, spacing, reduced)).min()
+    }
+
+    pub fn sample(&mut self, now: Instant, continuous: bool, history_advanced: bool) {
+        // Settle before the next one-second poll. Backfills and resets snap into place.
+        let movement = Scroll::new(now, Duration::from_millis(750), 1.);
+        self.spark = if continuous { movement } else { None };
+        self.scroll = if history_advanced && self.series_count() > 0 { movement } else { None };
+    }
+
+    pub fn reset_motion(&mut self) {
+        self.scroll = None;
+        self.spark = None;
+        self.offset = 0.;
+        self.spark_offset = 0.;
+    }
+
+    pub fn capture_edge(&mut self) {
+        // Only the full hour overwrites the outgoing column in the reader's ring.
+        self.outgoing = std::array::from_fn(|i| self.data.value(i, SECONDS - 1, self.rpm));
+    }
+
+    fn reading(&self, index: usize, age: usize) -> f32 {
+        if age == SECONDS && self.offset > 0. { self.outgoing[index] }
+        else { self.data.value(index, age, self.rpm) }
+    }
+
     fn selected(&self, index: usize, name: &str) -> bool {
         match index {
             0..RAW_SENSORS => self.raw[index],
@@ -114,7 +163,8 @@ impl Chart {
             .take()
             .filter(|plot| plot.bitmap.width == w && plot.bitmap.height == h)
             .unwrap_or_else(|| Plot::new(w, h, p.scale, pal));
-        if plot.dirty || plot.palette != pal || plot.scale != p.scale || plot.high_contrast != high_contrast {
+        if plot.offset != self.offset || plot.dirty || plot.palette != pal || plot.scale != p.scale || plot.high_contrast != high_contrast {
+            plot.offset = self.offset;
             plot.high_contrast = high_contrast;
             plot.palette = pal;
             plot.scale = p.scale;
@@ -303,9 +353,7 @@ fn draw_plot(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     );
     p.text_right(Face::Ui, 10.5, rect.right(), label_y, "Now", pal.muted);
     let age = hover.map_or(0, |x| {
-        let age =
-            (((rect.right() - x) / rect.w).clamp(0.0, 1.0) * (seconds - 1) as f32).round() as usize;
-        let x = rect.right() - rect.w * age as f32 / (seconds - 1) as f32;
+        let (age, x) = cursor(geometry(rect, seconds, chart.offset, Axis {low:0., high:1.}), x);
         p.fill(Rect::new(x, rect.y, 1.0, rect.h), pal.muted);
         let label = if age == 0 {
             "Now".to_owned()
@@ -350,7 +398,7 @@ fn draw_plot(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
             ink,
             dash,
         );
-        let value = chart.data.value(index, age, rpm);
+        let value = chart.reading(index, age);
         let value = if !value.is_finite() {
             "—".to_owned()
         } else if index < SENSORS {
@@ -384,7 +432,7 @@ fn draw_plot(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused: bool
     }
 }
 
-/// The plot layer is rasterized once per new reading or control/size change. Hover only blits
+/// The plot layer is rasterized per scroll frame, reading or control/size change. Hover only blits
 /// the bitmap and updates the cursor/legend. Its cache is bounded by the plot's on-screen size.
 struct Plot {
     bitmap: Bitmap,
@@ -392,6 +440,7 @@ struct Plot {
     palette: Palette,
     high_contrast: bool,
     dirty: bool,
+    offset: f64,
     temp: Option<Axis>,
     fan: Option<Axis>,
     has_points: bool,
@@ -403,10 +452,19 @@ struct Axis {
     high: f32,
 }
 
-impl Axis {
-    fn y(self, value: f32, height: f32) -> f32 {
-        (1.0 - ((value - self.low) / (self.high - self.low)).clamp(0.0, 1.0)) * (height - 1.0)
+fn geometry(area: Rect, seconds: usize, offset: f64, axis: Axis) -> live_chart::Plot {
+    live_chart::Plot {
+        area, intervals: seconds - 1, offset,
+        min: axis.low.into(), max: axis.high.into(),
     }
+}
+
+fn cursor(plot: live_chart::Plot, x: f32) -> (usize, f32) {
+    let r = plot.area;
+    let age = (f64::from(((r.right() - x) / r.w).clamp(0., 1.)) * plot.intervals as f64
+        + plot.offset).round() as usize;
+    let (x, _) = plot.point(age, plot.min).unwrap();
+    (age, x.clamp(r.x, r.right()))
 }
 
 impl Plot {
@@ -417,6 +475,7 @@ impl Plot {
             palette,
             high_contrast: false,
             dirty: true,
+            offset: 0.,
             temp: None,
             fan: None,
             has_points: false,
@@ -425,7 +484,11 @@ impl Plot {
 
     fn update(&mut self, chart: &Chart, p: &mut Painter, high_contrast: bool) {
         let seconds = chart.minutes * 60;
-        let available = chart.data.len().min(seconds);
+        let available = if chart.offset > 0. && seconds == SECONDS && chart.data.len() == SECONDS {
+            SECONDS + 1
+        } else {
+            chart.data.len().min(seconds + usize::from(chart.offset > 0.))
+        };
         let mut temp = (f32::INFINITY, f32::NEG_INFINITY);
         let mut fan_max = f32::NEG_INFINITY;
         let mut has_temp = false;
@@ -434,7 +497,7 @@ impl Plot {
             has_temp |= index < SENSORS;
             has_fan |= index >= SENSORS;
             for age in 0..available {
-                let v = chart.data.value(index, age, chart.rpm);
+                let v = chart.reading(index, age);
                 if v.is_finite() {
                     if index < SENSORS {
                         temp = (temp.0.min(v), temp.1.max(v));
@@ -479,84 +542,34 @@ impl Plot {
             layer.fill(Rect::new(0.0, (h - 1.0) * f, w, 1.0), colors.line);
             layer.fill(Rect::new((w - 1.0) * f, 0.0, 1.0, h), colors.line);
         }
-        let stride = (seconds as f32 / w).ceil().max(1.0) as usize;
+        let bounds = Rect::new(0., 0., w, h);
+        let mut values = Vec::with_capacity(available);
         for (index, _) in chart.series() {
-            let axis = if index < SENSORS {
-                self.temp.unwrap()
-            } else {
-                self.fan.unwrap()
-            };
-            let path = trace(
-                available,
-                stride,
-                |age| chart.data.value(index, age, chart.rpm),
-                |age, value| {
-                    (
-                        (w - 1.0) * (1.0 - age as f32 / (seconds - 1) as f32),
-                        axis.y(value, h),
-                    )
-                },
-            );
+            let axis = if index < SENSORS { self.temp.unwrap() } else { self.fan.unwrap() };
+            let plot = geometry(bounds, seconds, chart.offset, axis);
+            values.clear();
+            values.extend((0..available).rev().map(|age| f64::from(chart.reading(index, age))));
             let (ink, dash) = series_style(&colors, index, high_contrast);
-            draw_line(&mut layer, &path, ink, dash);
-        }
-    }
-}
-
-/// Keeps the first, minimum, maximum and last points per pixel bucket, in time order.
-/// Unavailable values always split a stroke, even if the gap is shorter than one pixel.
-fn trace(
-    available: usize,
-    stride: usize,
-    mut value: impl FnMut(usize) -> f32,
-    point: impl Fn(usize, f32) -> (f32, f32),
-) -> Path {
-    let mut path = Path::new();
-    let mut age = available.checked_sub(1);
-    while let Some(at) = age {
-        let first = value(at);
-        if !first.is_finite() {
-            age = at.checked_sub(1);
-            continue;
-        }
-        let (x, y) = point(at, first);
-        path = path.move_to(x, y).line_to(x + 0.5, y);
-        let mut last_age = at;
-        age = at.checked_sub(1);
-        while let Some(start) = age {
-            let v = value(start);
-            if !v.is_finite() {
-                break;
-            }
-            let mut extrema = [(start, v); 2];
-            let mut last = (start, v);
-            age = start.checked_sub(1);
-            while let Some(next) = age.filter(|age| age / stride == start / stride) {
-                let v = value(next);
-                if !v.is_finite() {
-                    break;
+            if dash == 0 {
+                live_chart::draw_line(&mut layer, bounds, plot, &values, 1.45, ink);
+            } else {
+                // The shared stroke is solid. Keep accessible patterns on the same geometry.
+                let mut path = Path::new();
+                let mut open = false;
+                for (i, &value) in values.iter().enumerate() {
+                    if let Some((x, y)) = plot.point(available - 1 - i, value) {
+                        path = if open { path.line_to(x, y) } else {
+                            path.move_to(x, y).line_to(x + 0.5, y)
+                        };
+                        open = true;
+                    } else {
+                        open = false;
+                    }
                 }
-                if v < extrema[0].1 {
-                    extrema[0] = (next, v);
-                }
-                if v > extrema[1].1 {
-                    extrema[1] = (next, v);
-                }
-                last = (next, v);
-                age = next.checked_sub(1);
-            }
-            let mut points = [(start, v), extrema[0], extrema[1], last];
-            points.sort_unstable_by_key(|(age, _)| std::cmp::Reverse(*age));
-            for (age, value) in points {
-                if age != last_age {
-                    let (x, y) = point(age, value);
-                    path = path.line_to(x, y);
-                    last_age = age;
-                }
+                draw_line(&mut layer, &path, ink, dash);
             }
         }
     }
-    path
 }
 
 fn draw_line(p: &mut Painter, path: &Path, ink: Rgb, dash: usize) {
@@ -612,7 +625,7 @@ fn series_style(pal: &Palette, index: usize, high_contrast: bool) -> (Rgb, usize
         2 => SENSORS,
         _ => index,
     };
-    (if high_contrast { pal.text } else { colors[id % colors.len()] }, id % 4)
+    (if high_contrast { pal.text } else { colors[id % colors.len()] }, if high_contrast || id >= colors.len() { id % 4 } else { 0 })
 }
 
 #[test]
@@ -621,4 +634,45 @@ fn default_history_traces_are_distinct_in_high_contrast() {
     let styles = [0, 1, SENSORS].map(|i| series_style(&pal, i, true));
     assert!(styles.iter().all(|(color, _)| *color == pal.text));
     assert_eq!(styles.map(|(_, dash)| dash), [0, 1, 2]);
+}
+
+#[test]
+fn scrolling_cursor_tracks_samples_gaps_and_the_outgoing_edge() {
+    use fanctl_core::history::{HistoryBlock, Names, Sample};
+    let block = HistoryBlock::boxed();
+    block.reset(1, &Names::new(["CPU"], ["Fan"]));
+    let mut chart = Chart::default();
+    let mut first = Sample::MISSING;
+    first.set_sensor(0, Some(42.));
+    block.push(0, first, None, false);
+    block.push(SECONDS as u32 - 1, Sample::MISSING, None, false);
+    assert!(block.read(1, &mut chart.data));
+    chart.capture_edge();
+    let mut last = Sample::MISSING;
+    last.set_sensor(0, Some(0.));
+    block.push(SECONDS as u32, last, None, false);
+    assert!(block.read(1, &mut chart.data));
+    let now = Instant::now();
+    chart.sample(now, true, true);
+    let halfway = now + Duration::from_millis(375);
+    assert!(chart.frame(halfway, false, 3.).unwrap() > halfway);
+    let plot = geometry(Rect::new(10., 0., 3599., 100.), SECONDS, chart.offset, Axis { low: 0., high: 100. });
+    assert_eq!(cursor(plot, 10.).0, SECONDS);
+    assert_eq!(chart.reading(0, SECONDS), 42.);
+    assert_eq!(cursor(plot, 3608.5), (1, 3608.5));
+    assert!(chart.reading(0, 1).is_nan());
+    assert_eq!(chart.frame(now + Duration::from_secs(1), false, 3.), None);
+    assert_eq!(chart.reading(0, 0), 0.);
+    assert!(chart.reading(0, SECONDS).is_nan());
+}
+
+#[test]
+fn reduced_motion_and_poll_gaps_settle_without_a_timer() {
+    let mut chart = Chart::default();
+    let now = Instant::now();
+    chart.sample(now, true, false);
+    assert_eq!(chart.frame(now, true, 4.), None);
+    assert_eq!(chart.spark_offset, 0.);
+    chart.sample(now, false, false);
+    assert_eq!(chart.frame(now, false, 4.), None);
 }

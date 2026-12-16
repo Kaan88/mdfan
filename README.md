@@ -86,7 +86,7 @@ All screenshots use demo data, rendered headless by the test suite.
 | Curves | Fans |
 |---|---|
 | ![Editing a profile's curve and response](crates/fanctl/screenshots/curves-dark.png) | ![Assigning headers, minimum duties and speed signals](crates/fanctl/screenshots/fans.png) |
-| **Find my fans** | **Sensors and history** |
+| **Find my fans** | **Sensors and scrolling history** |
 | ![Find my fans summary before applying](crates/fanctl/screenshots/find-fans-summary.png) | ![Derived sensors and the history graph](crates/fanctl/screenshots/sensors.png) |
 | **Configurations** | **A missing sensor** |
 | ![Saved configurations](crates/fanctl/screenshots/configurations-dark.png) | ![GPU reading lost: affected fans at full duty](crates/fanctl/screenshots/overview-sensor-missing.png) |

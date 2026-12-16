@@ -1145,6 +1145,7 @@ impl FanApp {
             T::CurveFirst | T::CurveSecond | T::CurveOperation | T::CurveExtra => self.choose_curve_input(t, choice),
             T::ProfilePicker => self.select_profile(choice),
             T::HistoryMetric => {
+                self.history.reset_motion();
                 self.history.rpm = choice == 1;
                 self.history.invalidate();
                 return;
@@ -1404,6 +1405,7 @@ impl FanApp {
         self.wizard = None;
         self.dds[T::SetupProfile.dd_slot().unwrap()].close();
         self.page = page;
+        self.history.reset_motion();
         if page == Page::Settings { self.settings.signin_refresh = true; }
         if leaving == Page::Sensors {
             self.history.cancel_press();
@@ -2467,9 +2469,18 @@ impl FanApp {
             self.overview_scroll = 0;
             self.sync_channels();
         }
+        let continuous = self.last_poll.is_some_and(|t| now_ms.saturating_sub(t) <= 5000)
+            && old_reading.0;
+        let previous = self.history.data.position();
+        if self.page == Page::Sensors { self.history.capture_edge(); }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
+        let continuous = continuous && self.view.alive();
         let history_changed = self.page == Page::Sensors && self.poll_history();
+        let advanced = previous.is_some_and(|(generation, second)| {
+            self.history.data.position() == Some((generation, second.wrapping_add(1)))
+        });
+        self.history.sample(now, continuous, history_changed && advanced && continuous);
 
         if configuration_changed || self.configurations_open() {
             if configuration_changed || old_overview.banner != self.overview.banner {
@@ -2517,7 +2528,7 @@ impl FanApp {
                 cx.request_redraw(layout.head);
             }
             for (i, (a, b)) in old_overview.tiles.iter().zip(&self.overview.tiles).enumerate() {
-                if a != b
+                if (a != b || continuous)
                     && let Some(&r) = layout.tiles.get(i)
                 {
                     cx.request_redraw(r);
@@ -2557,7 +2568,7 @@ impl FanApp {
                         cx.request_redraw(layout.history_card);
                     }
                 }
-                if sensors_changed(old_status.as_ref(), self.status.as_ref()) {
+                if continuous || sensors_changed(old_status.as_ref(), self.status.as_ref()) {
                     cx.request_redraw(layout.list_rows);
                     cx.request_redraw(layout.se_head);
                 }
@@ -3029,6 +3040,23 @@ impl App for FanApp {
                     self.arm_tick(cx);
                 }
             }
+            "charts" => {
+                if let Some(l) = &layout
+                    && !cx.hidden() && cx.window().is_minimized() != Some(true)
+                    && !self.configurations_open()
+                {
+                    match self.page {
+                        Page::Sensors => {
+                            cx.request_redraw(l.history_card);
+                            cx.request_redraw(l.se_head);
+                        }
+                        Page::Overview => {
+                            for &r in &l.tiles { cx.request_redraw(r); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             "close" => cx.exit(),
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
@@ -3065,6 +3093,22 @@ impl App for FanApp {
                 }
                 None => caret_on = true,
             }
+        }
+        let live = matches!(self.page, Page::Overview | Page::Sensors) && !self.configurations_open();
+        let reduced = !live || !cx.anim().animates();
+        // Size the frame cadence to the largest moving sample interval on the page.
+        let spacing = self.layout.as_ref().map_or(0., |l| {
+            let step = if self.page == Page::Sensors {
+                (l.history_plot.w / (self.history.minutes * 60 - 1) as f32)
+                    .max(190. / (logic::HISTORY - 1) as f32)
+            } else {
+                l.tiles.iter().map(|r| r.w).fold(0., f32::max) / (logic::HISTORY - 1) as f32
+            };
+            // Subpixel steps keep even narrow traces moving between polls.
+            f64::from(step * p.scale) * 4.
+        });
+        if let Some(next) = self.history.frame(cx.now(), reduced, spacing) {
+            cx.timer_at("charts", next);
         }
         self.draw_all(p, (w, h), caret_on, cx.focused(), |p, r| cx.frost(p, r));
         // Windows 11's snap layouts over the maximize button, clear of the resize band.
@@ -3464,6 +3508,7 @@ fn channel_changed(old: Option<&StatusBlock>, new: Option<&StatusBlock>, i: usiz
         (Some(a), Some(b)) => {
             let (a, b) = (&a.channels[i], &b.channels[i]);
             a.rpm != b.rpm
+                || a.rpm_valid != b.rpm_valid
                 || a.pwm_raw != b.pwm_raw
                 || a.manual != b.manual
                 || a.controlled != b.controlled

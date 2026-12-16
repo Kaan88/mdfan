@@ -441,27 +441,35 @@ pub fn ago_text(ms: u64) -> String {
 // ---- the histories ----------------------------------------------------------------------------
 
 /// The last [`HISTORY`] readings of one sensor, oldest first. A missing reading is a NaN: the
-/// sparkline breaks there instead of joining across a gap.
+/// sparkline breaks there instead of joining across a gap. Once full, the reading that just left
+/// the left edge is kept for one slide in `outgoing`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct History {
     samples: VecDeque<f32>,
     cap: usize,
+    outgoing: Option<f32>,
 }
 
 impl History {
     pub fn new(cap: usize) -> History {
-        History { samples: VecDeque::with_capacity(cap), cap: cap.max(2) }
+        History { samples: VecDeque::with_capacity(cap), cap: cap.max(2), outgoing: None }
     }
 
     pub fn push(&mut self, value: f32) {
         while self.samples.len() >= self.cap {
-            self.samples.pop_front();
+            self.outgoing = self.samples.pop_front();
         }
         self.samples.push_back(value);
     }
 
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+
+    /// The reading that most recently left the left edge when the history was already full,
+    /// kept so a scrolling sparkline stays continuous at its left edge while sliding.
+    pub fn outgoing(&self) -> Option<f32> {
+        self.outgoing
     }
 
     /// The reading at `i` from the oldest (0), whether or not it is a number.
@@ -581,7 +589,7 @@ pub enum Speed {
     Rpm(u16),
     /// The header or its connected fan has no speed signal.
     NoTach,
-    /// Nothing to show: no engine that reads the hardware is publishing.
+    /// No valid RPM reading is available.
     None,
 }
 
@@ -652,7 +660,7 @@ pub fn fan_speed(header: &Header, channel: Option<&Channel>, rpm: Option<u16>) -
     if !header.has_speed_signal(channel) {
         Speed::NoTach
     } else {
-        rpm.filter(|&rpm| rpm > 0).map_or(Speed::None, Speed::Rpm)
+        rpm.map_or(Speed::None, Speed::Rpm)
     }
 }
 
@@ -2206,3 +2214,57 @@ pub fn reading_rect(cols: &FansCols, row: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_is_retained_only_after_overflow_without_changing_window_stats() {
+        let mut history = History::new(4);
+        assert_eq!(history.outgoing(), None);
+        for value in [10.0, 51.0, 52.0, 53.0] {
+            history.push(value);
+            assert_eq!(history.outgoing(), None);
+        }
+        assert_eq!(history.len(), 4);
+
+        // Overflowing retains the evicted outlier for the left-edge slide while keeping
+        // len, ago, drift and span strictly over the active window.
+        history.push(54.0);
+        assert_eq!(history.outgoing(), Some(10.0));
+        assert_eq!(history.len(), 4);
+        assert_eq!(history.at(0), Some(51.0));
+        assert_eq!(history.ago(3), Some(51.0));
+        assert_eq!(history.ago(4), None);
+        assert_eq!(history.drift(3), Some(3.0));
+        assert_eq!(history.span(), Some((50.0, 55.0)));
+
+        // A NaN evicted from the left overwrites the previous finite outgoing value.
+        let mut gapped = History::new(3);
+        for value in [40.0, f32::NAN, 50.0, 51.0] {
+            gapped.push(value);
+        }
+        assert_eq!(gapped.outgoing(), Some(40.0));
+        gapped.push(52.0);
+        assert!(gapped.outgoing().is_some_and(f32::is_nan));
+        assert_eq!(gapped.len(), 3);
+        assert_eq!(gapped.span(), Some((49.0, 53.0)));
+    }
+
+    #[test]
+    fn full_capacity_history_keeps_one_outgoing_reading() {
+        let mut history = History::new(HISTORY);
+        for i in 0..HISTORY {
+            history.push(40.0 + i as f32 * 0.1);
+        }
+        assert_eq!(history.len(), HISTORY);
+        assert_eq!(history.outgoing(), None);
+
+        history.push(60.0);
+        assert_eq!(history.len(), HISTORY);
+        assert_eq!(history.outgoing(), Some(40.0));
+        assert_eq!(history.at(0), Some(40.1));
+        assert_eq!(history.ago(0), Some(60.0));
+    }
+}

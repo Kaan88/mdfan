@@ -1208,7 +1208,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2ef854e1cec97acbab63d2937487d4c03226003d#2ef854e1cec97acbab63d2937487d4c03226003d"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd26abfcf073c3daf0dc5523f9dde40397c33404#cd26abfcf073c3daf0dc5523f9dde40397c33404"
 dependencies = [
  "libc",
  "notify",
@@ -1218,7 +1218,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2ef854e1cec97acbab63d2937487d4c03226003d#2ef854e1cec97acbab63d2937487d4c03226003d"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd26abfcf073c3daf0dc5523f9dde40397c33404#cd26abfcf073c3daf0dc5523f9dde40397c33404"
 dependencies = [
  "parley",
  "png",
@@ -1232,7 +1232,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2ef854e1cec97acbab63d2937487d4c03226003d#2ef854e1cec97acbab63d2937487d4c03226003d"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd26abfcf073c3daf0dc5523f9dde40397c33404#cd26abfcf073c3daf0dc5523f9dde40397c33404"
 dependencies = [
  "arboard",
  "icu_properties",

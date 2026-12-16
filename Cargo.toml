@@ -11,10 +11,10 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 libloading = "0.9"
 nvml-wrapper = "0.13"
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
-mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d" }
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2ef854e1cec97acbab63d2937487d4c03226003d", features = ["host"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd26abfcf073c3daf0dc5523f9dde40397c33404" }
+mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd26abfcf073c3daf0dc5523f9dde40397c33404" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd26abfcf073c3daf0dc5523f9dde40397c33404" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd26abfcf073c3daf0dc5523f9dde40397c33404", features = ["host"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",

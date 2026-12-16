@@ -86,13 +86,14 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
 
     // The tiles: the two hardware readings big, the derived sensors smaller.
     let plan = l.plan;
+    let offset = app.history.spark_offset;
     for (i, tile) in ov.tiles.iter().enumerate() {
         let Some(&r) = l.tiles.get(i) else { break };
         let history = app.hist.get(tile.slot);
         if i < logic::BuiltIn::BOTH.len() {
-            big_tile(p, &pal, tile, history, r, &plan);
+            big_tile(p, &pal, tile, history, r, &plan, offset);
         } else {
-            small_tile(p, &pal, tile, history, r);
+            small_tile(p, &pal, tile, history, r, offset);
         }
     }
 
@@ -149,7 +150,7 @@ fn drift_text(p: &mut Painter, history: &History, compact: bool) -> Option<(Stri
 
 /// One of the two big hardware-temperature tiles. `value` of `None` with a loss is a reading
 /// that stopped; without one, an engine that is not reporting (yet).
-fn big_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, history: Option<&History>, r: Rect, plan: &TilePlan) {
+fn big_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, history: Option<&History>, r: Rect, plan: &TilePlan, offset: f64) {
     if let Some(loss) = tile.lost {
         lost_tile(p, pal, r, &tile.label, loss);
         return;
@@ -187,7 +188,7 @@ fn big_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, his
         } else {
             Rect::new(strip_x, inner.y + 12.0, strip_w, inner.h - 22.0)
         };
-        ui::sparkline(p, pal, strip, history, span.0, span.1, pal.accent);
+        ui::sparkline(p, pal, strip, history, span, pal.accent, offset);
     }
 }
 
@@ -225,7 +226,7 @@ fn lost_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, r: Rect, label:
 
 /// One derived-sensor tile: name, kind, live value and its history. One on the failsafe says
 /// so and shows 100 °C, because the engine counts its missing input as 100 °C.
-fn small_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, history: Option<&History>, r: Rect) {
+fn small_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, history: Option<&History>, r: Rect, offset: f64) {
     let roomy = r.h >= 80.0;
     let narrow = r.w < 170.0;
     let inner = r.inset(if roomy { 12.0 } else { 10.0 });
@@ -269,7 +270,7 @@ fn small_tile(p: &mut Painter, pal: &mdshared_ui::theme::Palette, tile: &Tile, h
         Rect::new(inner.x, inner.bottom() - 12.0, inner.w, 12.0)
     };
     match history.and_then(|h| h.span().map(|span| (h, span))) {
-        Some((history, span)) => ui::sparkline(p, pal, strip, history, span.0, span.1, pal.accent),
+        Some((history, span)) => ui::sparkline(p, pal, strip, history, span, pal.accent, offset),
         None => {
             if roomy {
                 let text = if tile.value.is_some() { "waiting for readings" } else { "no data yet" };

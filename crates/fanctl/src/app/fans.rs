@@ -51,7 +51,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
             CheckState::Checked
         };
         let rpm = app.status.as_ref().filter(|_| controlling)
-            .map(|block| &block.channels[i]).filter(|status| status.controlled == 1)
+            .map(|block| &block.channels[i]).filter(|status| status.controlled == 1 && status.rpm_valid == 1)
             .map(|status| status.rpm);
         let speed = logic::fan_speed(&headers[i], channel, rpm);
         let row_cy = l.c_name[i].cy();

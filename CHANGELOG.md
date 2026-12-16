@@ -4,6 +4,10 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Show valid zero RPM readings in Overview and Fans instead of treating them as unavailable.
+
+- Scroll Sensors history and Overview sparklines between readings, respecting Windows reduced motion.
+
 - Choose immediate, delayed or disabled engine startup at Windows sign-in in Settings. Upgrades keep the sign-in choice.
 
 - Import Fan Control V288 Sum, Average, Minimum and Subtract curve mixes, preserving the order of nested inputs.

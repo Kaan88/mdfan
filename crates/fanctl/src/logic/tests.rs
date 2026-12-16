@@ -901,7 +901,7 @@ fn the_rows_come_from_the_config_the_engine_runs_and_its_status() {
     let spare = &rows[4];
     assert_eq!(spare.chip, "BIOS control");
     assert_eq!(spare.tone, RowTone::Outline);
-    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::None, false));
+    assert_eq!((spare.duty, spare.speed, spare.clickable), (Duty::Bios(0.0), Speed::Rpm(0), false));
     assert_eq!(fan_summary(&rows), "4 of 8 on mdfan control");
     // A header the config does not list at all.
     config.channels.retain(|c| c.index != 7);
@@ -1008,10 +1008,10 @@ fn a_paused_engine_shows_the_bios_duty_and_the_live_tach() {
     let register = f32::from(block.channels[0].pwm_raw);
     assert_eq!(rows[0].duty, Duty::Bios(register * 100.0 / 255.0));
     assert_eq!(rows[0].speed, Speed::Rpm(948));
-    // A silent reading on a tach-capable BIOS header leaves its speed empty.
+    // A valid zero remains visible even on a BIOS-controlled header.
     assert_eq!(rows[5].chip, "BIOS control");
     assert_eq!(rows[5].duty, Duty::Bios(0.0));
-    assert_eq!(rows[5].speed, Speed::None);
+    assert_eq!(rows[5].speed, Speed::Rpm(0));
     assert_eq!(fan_summary(&rows), "all 8 on BIOS control");
     block.channels[0].manual = 1;
     block.channels[0].rpm_valid = 0;
@@ -1180,7 +1180,10 @@ fn speed_signal_comes_from_the_header_and_fan_setting() {
     block.channels[4].rpm = 0;
     let rows = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
     assert_eq!(rows[3].speed, Speed::NoTach, "Front is configured without a speed signal");
-    assert_eq!(rows[4].speed, Speed::None, "zero alone does not mean the fan lacks a signal");
+    assert_eq!(rows[4].speed, Speed::Rpm(0), "a valid zero is distinct from a missing reading");
+    block.channels[4].rpm_valid = 0;
+    let missing = fan_rows(&config, Some(&block), &EngineView::Running, &[], TEST_BOARD.headers);
+    assert_eq!(missing[4].speed, Speed::None);
     let header = Header { has_tach: false, ..TEST_BOARD.headers[0] };
     assert_eq!(fan_speed(&header, Some(&config.channels[0]), Some(1200)), Speed::NoTach);
     assert!(fans_note().contains("Check No tach if the connected fan has no speed signal."));

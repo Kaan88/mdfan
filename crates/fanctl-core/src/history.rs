@@ -305,6 +305,11 @@ pub struct History {
 }
 
 impl History {
+    /// Session and latest second for distinguishing a single advance from a reset or backfill.
+    pub fn position(&self) -> Option<(u32, u32)> {
+        (!self.is_empty()).then_some((self.cursor.generation, self.cursor.second))
+    }
+
     pub fn names(&self) -> Option<&Names> {
         self.names.as_ref()
     }

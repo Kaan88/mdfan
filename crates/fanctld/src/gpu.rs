@@ -13,6 +13,8 @@ use transport::Link;
 const TEMP: u8 = 101;
 const AUTO: u8 = 102;
 const READY: u8 = 103;
+// A missing TEMP can announce an unsolicited READY after reinitialization.
+const RELOADING: usize = 6;
 const SIZE: usize = 192;
 type Packet = [u8; SIZE];
 
@@ -36,7 +38,7 @@ pub struct Gpu {
     retiring: Option<Child>,
     retry: Option<(Instant, Instant)>,
     missing: bool,
-    had_temperature: bool,
+    known_card: bool,
     empty_since: Option<Instant>,
     fresh: bool,
     urgent_restore: bool,
@@ -108,7 +110,7 @@ impl Gpu {
                 // machines that have never reported an NVIDIA temperature.
                 if sample.is_none()
                     && self.link.is_some()
-                    && (self.had_temperature || self.owned != 0)
+                    && (self.known_card || self.owned != 0)
                     && now.saturating_duration_since(*self.empty_since.get_or_insert(now))
                         >= GPU_RETRY_EARLY
                 {
@@ -125,7 +127,7 @@ impl Gpu {
             }
         };
         if value.is_some() {
-            self.had_temperature = true;
+            self.known_card = true;
             self.empty_since = None;
             self.retry = None;
             self.fresh = true;
@@ -161,15 +163,25 @@ impl Gpu {
     }
 
     pub fn restore(&mut self) -> Result<Option<u32>, String> {
+        self.restore_with(Fans::pending)
+    }
+
+    fn restore_with(
+        &mut self,
+        pending: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Option<u32>, String> {
         // A dead worker could have written a fan without sending its reply.
         // Only trust an empty journal once the previous writer is gone.
         if !self.stopped() {
             return Err("waiting for the previous GPU worker to exit".into());
         }
-        if self.owned == 0 && !Fans::pending()? {
+        if self.owned == 0 && !pending()? {
             self.urgent_restore = false;
             return Ok(None);
         }
+        // A same-boot journal also proves a GPU was present. A controller
+        // restarted during a driver update may never have seen a good sample.
+        self.known_card = true;
         // A pending hand-back gets one immediate reconnect, including at
         // shutdown. Repeated driver faults still obey the normal backoff.
         if self.link.is_none() && std::mem::take(&mut self.urgent_restore) {
@@ -213,7 +225,7 @@ pub fn worker() -> ExitCode {
 
 /// A replacement must offer recovery before its first temperature query:
 /// that query itself might be the operation crashing the driver. After a failed
-/// restore allow readings (including NVML re-init), but no manual commands.
+/// restore allow readings but defer reinitialization and manual commands.
 struct Session {
     restore_first: bool,
     checked: bool,
@@ -240,6 +252,10 @@ impl Session {
         self.checked = false;
     }
 
+    fn can_reload(&self, owned: u32) -> bool {
+        self.checked && owned == 0 && self.sample.is_none()
+    }
+
     fn allow_manual(&mut self) -> bool {
         matches!(self.sample.take(), Some(1..=110)) && self.checked
     }
@@ -259,7 +275,7 @@ fn serve() -> io::Result<()> {
     let mut op = [0];
     while input.read_exact(&mut op).is_ok() {
         let result = match op[0] {
-            TEMP => Ok(session.temperature(|| source.read(Instant::now()))),
+            TEMP => Ok(session.temperature(|| source.nvml.core_temperature())),
             AUTO => {
                 session.begin_restore();
                 let mask = fans.owned_mask();
@@ -285,8 +301,17 @@ fn serve() -> io::Result<()> {
             })(),
             _ => break,
         };
-        output.write_all(&reply(op[0], result))?;
+        let reload =
+            op[0] == TEMP && source.reload_due(Instant::now(), &session, fans.owned_mask());
+        let mut packet = reply(op[0], result);
+        packet[RELOADING] = u8::from(reload);
+        output.write_all(&packet)?;
         output.flush()?;
+        if reload {
+            source.nvml.reinitialize();
+            output.write_all(&reply(READY, Ok(0)))?;
+            output.flush()?;
+        }
     }
     fans.apply(&source.nvml, None).map_err(io::Error::other)
 }
@@ -296,7 +321,7 @@ fn serve() -> io::Result<()> {
 struct Source {
     nvml: GpuTemp,
     failing_since: Option<Instant>,
-    last_init: Option<Instant>,
+    last_init: Instant,
 }
 
 const GPU_RETRY_EARLY: Duration = Duration::from_secs(2);
@@ -317,29 +342,26 @@ impl Source {
         Source {
             nvml: GpuTemp::new(),
             failing_since: None,
-            last_init: None,
+            last_init: Instant::now(),
         }
     }
 
-    fn read(&mut self, now: Instant) -> Option<u32> {
-        if let Some(value) = self.nvml.core_temperature() {
+    fn reload_due(&mut self, now: Instant, session: &Session, owned: u32) -> bool {
+        if session.sample.is_some() {
             self.failing_since = None;
-            return Some(value);
+            return false;
+        }
+        // A failed AUTO needs a replacement worker if the driver stays
+        // unavailable. Never block that request behind a library reload.
+        if !session.can_reload(owned) {
+            return false;
         }
         let since = *self.failing_since.get_or_insert(now);
-        let gap = gpu_retry_gap(now.duration_since(since));
-        if self
-            .last_init
-            .is_none_or(|at| now.duration_since(at) >= gap)
-        {
-            self.last_init = Some(now);
-            self.nvml.reinitialize();
-            if let Some(value) = self.nvml.core_temperature() {
-                self.failing_since = None;
-                return Some(value);
-            }
+        if now.duration_since(self.last_init) < gpu_retry_gap(now.duration_since(since)) {
+            return false;
         }
-        None
+        self.last_init = now;
+        true
     }
 }
 
@@ -359,6 +381,19 @@ mod tests {
         session.temperature(|| Some(55));
         assert!(session.allow_manual());
         assert!(!session.allow_manual());
+    }
+
+    #[test]
+    fn reload_requires_a_missing_sample_and_no_unresolved_hand_back() {
+        let mut session = Session::new(true);
+        assert!(!session.can_reload(0));
+        session.begin_restore();
+        assert!(!session.can_reload(0));
+        session.checked = true;
+        assert!(!session.can_reload(3));
+        assert!(session.can_reload(0));
+        session.temperature(|| Some(45));
+        assert!(!session.can_reload(0));
     }
 
     #[test]

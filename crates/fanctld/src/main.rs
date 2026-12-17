@@ -109,7 +109,7 @@ fn stop_running_engine() -> Result<&'static str, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut requested = false;
     loop {
-        match fanctl_core::ownership::acquire() {
+        match supervise::acquire_idle() {
             Ok(_exclusive) => {
                 if win::find_engine_window(ENGINE_WINDOW_CLASS).is_some() {
                     return Err("An older engine is active. Exit it and verify BIOS hand-back before maintenance.".into());
@@ -128,14 +128,13 @@ fn stop_running_engine() -> Result<&'static str, String> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(format!("Cannot check machine-wide ownership: {error}")),
         }
-        if !requested {
-            match win::signal_stop() {
-                Ok(()) => requested = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("Cannot request engine stop: {error}")),
-            }
+        // A replacement controller can register a fresh manual-reset event.
+        match win::signal_stop() {
+            Ok(()) => requested = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot request engine stop: {error}")),
         }
-        if Instant::now() >= deadline { return Err("Timed out waiting for the machine-wide hardware writer to exit.".into()); }
+        if Instant::now() >= deadline { return Err("Timed out waiting for the engine supervisor and hardware writer to exit.".into()); }
         std::thread::sleep(Duration::from_millis(100));
     }
 }

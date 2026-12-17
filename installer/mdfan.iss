@@ -255,19 +255,33 @@ begin
     ((not RegQueryDWordValue(HKLM64, 'SOFTWARE\mdfan', 'PendingHeaders', Pending)) or (Pending <> 0));
 end;
 
-// No process holds the machine-wide hardware writer lease (the engine, fanctl-poc set or
-// release) and no engine window exists, so nothing has the fans or uses PawnIO for them. An
-// unreadable lease counts as held.
-function WriterIdle(): Boolean;
+function PendingGpu(): Boolean;
+begin
+  Result := RegValueExists(HKLM64, 'SOFTWARE\mdfan\NvidiaRecovery', 'PendingV1');
+end;
+
+function GpuRecoveryMessage(): String;
+begin
+  Result := 'NVIDIA automatic fan control is unconfirmed. Restart Windows, then try again.';
+end;
+
+// An unreadable lease counts as held.
+function LeaseIdle(Name: String): Boolean;
 var
   Handle: THandle;
 begin
-  Handle := OpenWriterMutex($00100000, 0, 'Global\mdfan-hardware-writer'); // SYNCHRONIZE
+  Handle := OpenWriterMutex($00100000, 0, Name); // SYNCHRONIZE
   if Handle <> 0 then begin
     CloseMaintenanceMutex(Handle);
     Result := False;
   end else
-    Result := DLLGetLastError = 2; // ERROR_FILE_NOT_FOUND: no writer
+    Result := DLLGetLastError = 2; // ERROR_FILE_NOT_FOUND
+end;
+
+// Check both leases even on the repair path, where stop can return failure.
+function WriterIdle(): Boolean;
+begin
+  Result := LeaseIdle('Global\mdfan-engine-supervisor') and LeaseIdle('Global\mdfan-hardware-writer');
   if Result and (FindWindowByClassName('mdfan-engine') <> 0) then
     Result := False;
 end;
@@ -579,8 +593,11 @@ begin
         Result := Result + ' The PawnIO installer asked for a restart: restart the computer first.'
       else
         Result := Result + ' If it fails again, restart the computer and run this setup again.';
-    end else if not StopEngine() and not PendingHandBack() then
-      Result := StopFailedMessage
+    end else if not StopEngine() and not PendingHandBack() then begin
+      if PendingGpu() and WriterIdle() then Result := GpuRecoveryMessage()
+      else Result := StopFailedMessage;
+    end else if PendingGpu() then
+      Result := GpuRecoveryMessage()
     else if not WriterIdle() or PendingHandBack() then
       Result := 'Header hand-back is still unconfirmed after the recovery tool (' + ToolName
         + ') ran: PendingHeaders is not clear. Its output is in ' + RecoveryLog
@@ -630,7 +647,10 @@ begin
   // files are overwritten. mdfan.exe windows are closed by Restart Manager, after this step.
   // The stop also fails while a hand-back record is outstanding, so tell the two apart.
   Stopped := StopEngine();
-  if PendingHandBack() then begin
+  if PendingGpu() then begin
+    if WriterIdle() then Result := GpuRecoveryMessage()
+    else Result := StopFailedMessage;
+  end else if PendingHandBack() then begin
     // Repair only with no writer left: PawnIO may be replaced next, and nothing may hold it.
     if not WriterIdle() then
       Result := StopFailedMessage
@@ -670,7 +690,9 @@ begin
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then begin
     EndMaintenance();
     // The uninstaller does not carry PawnIO, which the recovery tool needs; Setup does.
-    if PendingHandBack() then
+    if PendingGpu() and WriterIdle() then
+      SuppressibleMsgBox(GpuRecoveryMessage(), mbError, MB_OK, IDOK)
+    else if PendingHandBack() then
       SuppressibleMsgBox('Uninstall stopped before removing anything: a fan header''s hand-back to '
         + 'the BIOS is unconfirmed. Run the mdfan setup once (it installs the PawnIO driver if '
         + 'needed and hands the fans back to the BIOS), then uninstall again. Details are in the '

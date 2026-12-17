@@ -341,5 +341,10 @@ mod tests {
         assert!(uninstall.contains("CurUninstallStep <> usUninstall"));
         assert!(uninstall.contains("'uninstall --quiet'") && uninstall.contains("BeginMaintenance()"));
         assert!(uninstall.contains("Abort;"));
+        assert!(routine(code, "function WriterIdle").contains(r"LeaseIdle('Global\mdfan-engine-supervisor')"));
+        assert!(routine(code, "function PendingGpu").contains(r"'SOFTWARE\mdfan\NvidiaRecovery', 'PendingV1'"));
+        assert!(routine(code, "function PrepareToInstall").contains("PendingGpu()"));
+        assert!(routine(code, "function RepairHandBack").contains("PendingGpu()"));
+        assert!(uninstall.contains("PendingGpu()"));
     }
 }

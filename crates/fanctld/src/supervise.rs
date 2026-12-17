@@ -2,8 +2,10 @@
 //! failed run that actually acquired the writer lease gets a quick retry.
 //! The replacement takes the normal startup path, including the maintenance
 //! barrier and the durable motherboard and GPU recovery checks.
+use fanctl_core::object_security::{Found, find_mutex};
+use fanctl_core::ownership::{MAINTENANCE_BARRIER, WRITER_LEASE};
 use std::io::{self, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -85,14 +87,14 @@ fn watch(mut cmd: Command) -> io::Result<Outcome> {
 }
 
 fn supervise(
-    mut launch: impl FnMut() -> io::Result<Outcome>,
+    mut launch: impl FnMut(bool) -> io::Result<Outcome>,
     mut retry: impl FnMut(usize),
 ) -> io::Result<ExitCode> {
     // Bound crash loops. A stable minute gives the next fault a fresh budget.
     let mut attempts = 0;
     loop {
         let started = std::time::Instant::now();
-        match launch()? {
+        match launch(attempts != 0)? {
             Outcome::Done => return Ok(ExitCode::SUCCESS),
             Outcome::Failed => return Ok(ExitCode::FAILURE),
             Outcome::Retry => {
@@ -109,23 +111,78 @@ fn supervise(
     }
 }
 
-pub fn run() -> ExitCode {
-    let launch = || -> io::Result<_> {
-        let mut cmd = command("--control")?;
-        // The controller needs the real account's config and log folders.
-        cmd.envs(fanctl_core::child_env::Machine::query()?.profile);
-        watch(cmd)
+fn exclusive(name: &str) -> io::Result<OwnedHandle> {
+    match fanctl_core::object_security::create_mutex(name)? {
+        fanctl_core::object_security::Created::New(handle) => Ok(handle),
+        fanctl_core::object_security::Created::Existing(_) => {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "engine busy"))
+        }
+    }
+}
+
+const SUPERVISOR: &str = "Global\\mdfan-engine-supervisor";
+
+// Acquire in this order so stop never takes the writer from a restarting controller.
+fn idle(supervisor: &str, writer: &str) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    Ok((exclusive(supervisor)?, exclusive(writer)?))
+}
+
+pub fn acquire_idle() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    idle(SUPERVISOR, WRITER_LEASE)
+}
+
+fn launch_when_ready(
+    maintenance: &str,
+    writer: &str,
+    restarting: bool,
+    launch: impl FnOnce() -> io::Result<Outcome>,
+) -> io::Result<Outcome> {
+    // An NVML call can keep the dead controller's job and lease alive during
+    // a driver reset. Charge a timeout to the bounded retry count.
+    let start = std::time::Instant::now();
+    loop {
+        if find_mutex(maintenance)? == Found::Trusted {
+            return Ok(Outcome::Done);
+        }
+        if !restarting || find_mutex(writer)? != Found::Trusted {
+            return launch();
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Ok(Outcome::Retry);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn run_guarded() -> io::Result<ExitCode> {
+    let guard = match exclusive(SUPERVISOR) {
+        Ok(guard) => guard,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(ExitCode::SUCCESS),
+        Err(e) => return Err(e),
     };
-    let retry = |attempt| {
+    // Leave this non-inheritable handle to Windows to close at process exit.
+    let _until_exit = std::mem::ManuallyDrop::new(guard);
+    let launch = |restarting| {
+        launch_when_ready(MAINTENANCE_BARRIER, WRITER_LEASE, restarting, || {
+            let mut cmd = command("--control")?;
+            cmd.envs(fanctl_core::child_env::Machine::query()?.profile);
+            watch(cmd)
+        })
+    };
+    supervise(launch, |attempt| {
         crate::log::init();
         crate::log::write(&format!(
             "Controller exited unexpectedly; restart attempt {attempt}/3"
         ));
-        // Allow the killed GPU job to release its copy of the lease.
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    match supervise(launch, retry) {
+    })
+}
+
+pub fn run() -> ExitCode {
+    match run_guarded() {
         Ok(code) => code,
+        Err(_) if matches!(find_mutex(MAINTENANCE_BARRIER), Ok(Found::Trusted)) => {
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             crate::win::message_box(
                 &format!("Cannot supervise mdfan: {e}\nInstall mdfan in a protected folder."),
@@ -139,17 +196,70 @@ pub fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn name(which: &str) -> String {
+        format!("Local\\mdfan-supervise-{}-{which}", std::process::id())
+    }
+
+    #[test]
+    fn stop_waits_for_the_supervisor_even_between_controllers() {
+        let supervisor = name("parent");
+        let writer = name("controller");
+        let parent = exclusive(&supervisor).unwrap();
+        let worker = exclusive(&writer).unwrap();
+        assert!(idle(&supervisor, &writer).is_err());
+        drop(worker);
+        assert_eq!(
+            idle(&supervisor, &writer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(parent);
+        let worker = exclusive(&writer).unwrap();
+        assert!(idle(&supervisor, &writer).is_err());
+        drop(worker);
+        let _both = idle(&supervisor, &writer).unwrap();
+        assert!(exclusive(&supervisor).is_err());
+        assert!(exclusive(&writer).is_err());
+    }
+
+    #[test]
+    fn maintenance_cancels_a_restart_before_launch() {
+        let maintenance = name("barrier");
+        let _guard = exclusive(&maintenance).unwrap();
+        assert_eq!(
+            launch_when_ready(&maintenance, &name("unused"), true, || {
+                panic!("launched during maintenance")
+            })
+            .unwrap(),
+            Outcome::Done
+        );
+    }
+
+    #[test]
+    fn slow_gpu_lease_release_does_not_lose_the_restart() {
+        let writer = name("retiring");
+        let old = exclusive(&writer).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(old);
+        });
+        let result = launch_when_ready(&name("clear"), &writer, true, || {
+            let _lease = exclusive(&writer)?;
+            Ok(Outcome::Done)
+        });
+        release.join().unwrap();
+        assert_eq!(result.unwrap(), Outcome::Done);
+    }
 
     #[test]
     fn repeated_faults_are_bounded_and_a_deliberate_stop_ends_the_retry_loop() {
         let mut attempts = Vec::new();
-        let code = supervise(|| Ok(Outcome::Retry), |attempt| attempts.push(attempt)).unwrap();
+        let code = supervise(|_| Ok(Outcome::Retry), |attempt| attempts.push(attempt)).unwrap();
         assert_eq!(attempts, [1, 2, 3]);
         assert_eq!(code, ExitCode::FAILURE);
         attempts.clear();
         let mut outcomes = [Outcome::Retry, Outcome::Done].into_iter();
         let code = supervise(
-            || Ok(outcomes.next().unwrap()),
+            |_| Ok(outcomes.next().unwrap()),
             |attempt| attempts.push(attempt),
         )
         .unwrap();

@@ -28,7 +28,7 @@ unconfirmed, end the load and restart the system before relying on automatic coo
 
 Only the GPU worker loads NVML. The controller runs it in a Windows job that ends when the controller exits. The worker holds a copy of the hardware writer lease. Each temperature or fan request has an 80 ms reply timeout. Initialization can span several polls. A timeout or broken pipe discards the connection and all its replies. The controller waits for that worker to exit before starting another. It normally retries after two seconds, then ten seconds after a minute of failures. A pending manual command allows an earlier recovery attempt.
 
-A driver reinstall can also leave the worker responding without a temperature. The worker releases its old NVML session before reopening the library. If readings were available before the outage and the worker still returns missing readings after two seconds, the controller replaces it using the same retry schedule. This also applies to a replacement started while the driver was unavailable. Systems that have never reported an NVIDIA temperature and have no owned GPU fans retry missing readings within the worker.
+A driver reinstall can also leave the worker responding without a temperature. The worker reports a missing reading before reopening NVML. It defers reinitialization while a manual fan or an unconfirmed hand-back needs attention. If readings were available before the outage or a same-boot recovery record identified a card and the worker still returns missing readings after two seconds, the controller replaces it using the same retry schedule. This also applies to a replacement started while the driver was unavailable. Systems that have never reported an NVIDIA temperature and have no owned GPU fans retry missing readings within the worker.
 
 Motherboard control continues with the usual missing-sensor protection. GPU fans can remain at their last manual setting while the driver is unavailable. A replacement worker checks the recovery record before polling temperature. It must confirm automatic policy for any recorded fans and get a fresh reading before applying a new manual duty.
 
@@ -43,7 +43,7 @@ On a supported board, startup checks the record even without a selected GPU
 profile. Recovery waits for NVML and for Fan Control to be absent. It looks up
 the recorded UUID, not the current GPU 0. An unreadable record, device mismatch
 or unconfirmed policy blocks new GPU commands until recovery succeeds. This
-requires the engine to open the motherboard successfully. The supervisor can restart a failed controller, but cannot restore GPU policy itself. Other GPU utilities must remain closed. A crash can leave the last
+requires the engine to open the motherboard successfully. On exit the controller retries GPU hand-back for up to about 1.5 seconds after motherboard cleanup. Maintenance waits for both the supervisor and the writer lease. The supervisor can restart a failed controller, but cannot restore GPU policy itself. Other GPU utilities must remain closed. A crash can leave the last
 speed active until recovery. Stop workloads and restart Windows if in doubt.
 
 For owner verification, capture timestamped temperature, requested duty, policy

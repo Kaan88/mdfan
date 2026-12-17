@@ -155,8 +155,8 @@ fn record_quit(reason: &'static str, stop: Stop) {
 /// retries once from the durable record; the outcome goes to [`exit_code`]. Nothing here can be
 /// poisoned: the daemon is in a `RefCell`, which unwinding releases, and the ISA bus guard is
 /// dropped while unwinding (a Windows mutex the same thread could take again anyway). The
-/// writer lease stays held by [`run`] throughout. The retry waits at most one bus timeout,
-/// which keeps it within the end-of-session time.
+/// writer lease stays held by [`run`] throughout. The retry allows one bus timeout for the
+/// motherboard, then a separate bounded wait for NVIDIA recovery.
 fn shutdown(reason: &str) {
     if SHUT_DOWN.swap(true, Ordering::SeqCst) {
         return;

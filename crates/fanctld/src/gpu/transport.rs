@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::{Packet, READY};
+use super::{Packet, READY, RELOADING};
 
 const STARTUP: Duration = Duration::from_secs(5);
 const BUDGET: Duration = Duration::from_millis(80);
@@ -133,6 +133,9 @@ impl Link {
                     if output.read_exact(&mut packet).is_err() || replies.send(packet).is_err() {
                         break;
                     }
+                    if packet[0] == super::TEMP && packet[RELOADING] == 1 {
+                        continue; // the worker will send READY without another request
+                    }
                     let Ok(request) = requests.recv() else { break };
                     if input.write_all(&[request]).is_err() {
                         break;
@@ -169,6 +172,9 @@ impl Link {
         if packet[0] != op || packet[1] > 1 {
             return Err(io::Error::other("invalid worker response"));
         }
+        if op == super::TEMP && packet[RELOADING] == 1 {
+            self.starting = Some(Instant::now());
+        }
         Ok(packet)
     }
 
@@ -198,11 +204,34 @@ mod tests {
         if mode == "no-init" {
             std::thread::park();
         }
+        if mode == "cold" {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let mut owned = false;
+        let mut reloaded = false;
         output.write_all(&reply(READY, Ok(0))).unwrap();
         let mut request = [0];
         let mut sampled = false;
         while input.read_exact(&mut request).is_ok() {
             let op = request[0];
+            if mode == "reinit" {
+                match op {
+                    1..=100 => owned = true,
+                    AUTO => owned = false,
+                    TEMP if sampled && !reloaded => {
+                        let mut packet = reply(TEMP, Ok(0));
+                        packet[RELOADING] = u8::from(!owned);
+                        output.write_all(&packet).unwrap();
+                        if !owned {
+                            std::thread::sleep(Duration::from_millis(300));
+                            output.write_all(&reply(READY, Ok(0))).unwrap();
+                            reloaded = true;
+                        }
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
             if sampled && op == TEMP {
                 match mode.as_str() {
                     "transient" => {
@@ -254,7 +283,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut link = Link::spawn(cmd, &lease).unwrap();
-        if mode != "no-init" {
+        if !matches!(mode, "no-init" | "cold") {
             while !link.ready().unwrap() {}
         }
         link
@@ -338,6 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_recovery_retires_a_worker_even_without_a_previous_sample() {
+        let mut gpu = Gpu {
+            link: Some(fake("absent")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        assert_eq!(gpu.read(now), None);
+        assert_eq!(gpu.restore_with(|| Ok(true)).unwrap(), Some(3));
+        assert_eq!(gpu.read(now), None);
+        assert_eq!(gpu.read(now + Duration::from_secs(2)), None);
+        assert!(
+            gpu.link.is_none(),
+            "previously controlled card still unavailable"
+        );
+        exited(gpu.retiring.as_ref().unwrap());
+    }
+
+    #[test]
     fn a_good_sample_resets_the_missing_reply_timer() {
         let mut gpu = Gpu {
             link: Some(fake("transient")),
@@ -386,6 +433,43 @@ mod tests {
         assert_eq!(gpu.restore().unwrap(), Some(3));
         assert_eq!(gpu.owned, 0);
         assert!(gpu.manual(60).is_err());
+    }
+
+    #[test]
+    fn slow_reinit_keeps_the_link_and_allows_automatic_hand_back_first() {
+        let mut gpu = Gpu {
+            link: Some(fake("reinit")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        assert_eq!(gpu.read(now), Some(53.0));
+        gpu.manual(60).unwrap();
+        assert_eq!(gpu.read(now), None);
+        assert_eq!(gpu.restore().unwrap(), Some(3));
+        assert_eq!(gpu.read(now), None);
+        assert!(gpu.link.as_ref().unwrap().starting.is_some());
+        let deadline = now + Duration::from_secs(3);
+        while gpu.read(Instant::now()).is_none() {
+            assert!(gpu.link.is_some(), "slow reinit retired the worker");
+            assert!(Instant::now() < deadline);
+        }
+        exited(&gpu.link.take().unwrap().retire());
+    }
+
+    #[test]
+    fn cold_restore_can_span_several_reply_budgets() {
+        let mut gpu = Gpu {
+            link: Some(fake("cold")),
+            owned: 3,
+            ..Gpu::default()
+        };
+        let deadline = Instant::now() + crate::daemon::SUSPEND_BUDGET;
+        while gpu.restore().is_err() {
+            assert!(Instant::now() < deadline);
+            assert_eq!(gpu.owned, 3);
+        }
+        assert_eq!(gpu.owned, 0);
+        exited(&gpu.link.take().unwrap().retire());
     }
 
     #[test]

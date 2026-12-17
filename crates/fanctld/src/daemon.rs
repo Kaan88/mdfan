@@ -949,9 +949,12 @@ impl<B: Board> Daemon<B> {
 
     /// Gives every taken header back; returns how many failed.
     pub fn release_all(&mut self, now: Instant) -> usize {
+        self.release_headers(now) + usize::from(!self.set_gpu(None))
+    }
+
+    fn release_headers(&mut self, now: Instant) -> usize {
         self.identify = None;
-        let remaining = (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count();
-        remaining + usize::from(!self.set_gpu(None))
+        (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
     }
 
     /// A write or restore failed: shown in the status for a while; logged only when the header
@@ -976,18 +979,31 @@ impl<B: Board> Daemon<B> {
         self.last_error = Some((text, now));
     }
 
+    // Allow a retiring job to exit and its replacement to initialize. Always
+    // give the motherboard its two attempts before waiting for the GPU.
+    fn finish_gpu(&mut self) -> bool {
+        let deadline = Instant::now() + SUSPEND_BUDGET;
+        while !self.set_gpu(None) {
+            let pause = Duration::from_millis(50);
+            if Instant::now() + pause >= deadline { return false; }
+            std::thread::sleep(pause);
+        }
+        true
+    }
+
     /// The last thing before exit: every fan back to the BIOS, the state `Stopped`.
     pub fn shutdown(&mut self, why: &str) -> &StatusBlock {
         let now = Instant::now();
-        let mut failures = self.release_all(now);
+        let mut failures = self.release_headers(now);
         if failures > 0 {
             // One more try each: a busy bus is the usual cause.
-            failures = self.release_all(now);
+            failures = self.release_headers(now);
         }
         if self.recovery != Recovery::Clear && self.description.is_some() {
             self.reconcile(now);
         }
         let unresolved = match &self.recovery { Recovery::Needed { headers, .. } => *headers, _ => 0 };
+        failures += usize::from(!self.finish_gpu());
         failures += unresolved.count_ones() as usize;
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
@@ -1076,7 +1092,7 @@ impl<B: Board> Daemon<B> {
         self.mode = Mode::Paused(Pause::User);
         self.block.state = EngineState::Stopped as u32;
         // A panic handing back the motherboard can precede the first GPU release.
-        let gpu_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.set_gpu(None))).unwrap_or(false);
+        let gpu_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish_gpu())).unwrap_or(false);
         let confirmed = failure.is_none() && gpu_ok;
         let text = match failure {
             _ if !gpu_ok => format!("{why}; NVIDIA automatic control unconfirmed after retry. Restart Windows. Unconfirmed motherboard mask: {unconfirmed:#x}"),
@@ -1233,6 +1249,7 @@ mod tests {
         gpu_commands: Vec<Option<u8>>,
         check_release_order: bool,
         gpu_offline: bool,
+        gpu_waits: u32,
         fan_control: bool,
         scan_fails_after: Option<u32>,
         busy: bool,
@@ -1291,6 +1308,10 @@ mod tests {
                 assert_eq!(self.manual, 0, "release the motherboard before waiting on a GPU helper");
             }
             self.gpu_commands.push(duty);
+            if duty.is_none() && self.gpu_waits > 0 {
+                self.gpu_waits -= 1;
+                return Err("waiting for the GPU worker".into());
+            }
             if self.gpu_offline { return Err("worker disconnected".into()); }
             Ok(())
         }
@@ -1431,6 +1452,19 @@ mod tests {
         fn board(&mut self) -> &mut Fake {
             &mut self.daemon.board
         }
+    }
+
+    #[test]
+    fn shutdown_waits_for_worker_reconnection_after_releasing_headers() {
+        let mut run = Run::new(warm());
+        run.tick();
+        assert!(run.daemon.set_gpu(Some(60)));
+        run.board().check_release_order = true;
+        run.board().gpu_waits = 5;
+        let status = *run.daemon.shutdown("test");
+        assert!(!run.daemon.gpu_pending, "{}", status.message());
+        assert_eq!(run.board().gpu_commands.len(), 7);
+        assert_eq!(run.board().manual, 0);
     }
 
     #[test]

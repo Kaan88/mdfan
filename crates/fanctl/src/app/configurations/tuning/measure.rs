@@ -7,6 +7,40 @@ use fanctl_core::status::StatusBlock;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+// The v3 status block can show 100 °C for an invalid derived sensor. Follow
+// each active dependency to the raw reading and reject ambiguous failsafe values.
+pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
+    let active = super::proposal::active(cfg);
+    let mut needed: Vec<bool> = cfg
+        .sensors
+        .iter()
+        .map(|sensor| {
+            cfg.profiles
+                .iter()
+                .zip(&active)
+                .any(|(p, used)| *used && p.sensor == sensor.name)
+        })
+        .collect();
+    for (i, sensor) in cfg.sensors.iter().enumerate().rev() {
+        if needed[i] {
+            let value = logic::sensor_value(s, &sensor.name);
+            if !value.is_finite() || value == 100. {
+                return false;
+            }
+            for name in sensor.kind.sources() {
+                if !logic::sensor_value(s, name).is_finite() {
+                    return false;
+                }
+                if let Some(j) = cfg.sensors[..i].iter().position(|v| v.name == name) {
+                    needed[j] = true;
+                }
+            }
+        }
+    }
+    cfg.profiles.iter().zip(active).all(|(p, used)| {
+        !used || p.curve.composed() || logic::sensor_value(s, &p.sensor).is_finite()
+    })
+}
 pub(super) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
 pub(super) const NOISE: [&str; 4] = ["Unrated", "Quiet", "Audible", "Loud"];
 pub(super) const WARMUP: u64 = 60;

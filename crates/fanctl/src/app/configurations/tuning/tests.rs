@@ -564,3 +564,78 @@ fn prompt_follows_composed_curves_without_exporting_their_names() {
     assert_eq!(profiles[3]["curve_inputs"], serde_json::json!([0]));
     assert!(profiles[0]["points"][2][3].is_null());
 }
+
+#[test]
+fn missing_board_temperature_behind_an_offset_stops_tuning() {
+    use fanctl_core::config::{CustomSensor, SensorKind};
+    let board = &fanctl_core::board::BOARDS[1];
+    let mut cfg = Config::generic_for(board);
+    cfg.sensors.push(CustomSensor {
+        name: "Board".into(),
+        kind: SensorKind::BoardTemperature { input: 1 },
+    });
+    cfg.sensors.push(CustomSensor {
+        name: "Adjusted".into(),
+        kind: SensorKind::Offset {
+            source: "Board".into(),
+            degrees: 3.,
+            proportional: false,
+        },
+    });
+    cfg.profiles[0].sensor = "Adjusted".into();
+    cfg.validate_for_board(Some(board)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Configurations::new(dir.path().into());
+    store.initialize(&cfg).unwrap();
+    let mut app = FanApp::new(
+        cfg.clone(),
+        false,
+        None,
+        Box::new(crate::demo::DemoStatus::new(cfg.clone())),
+        None,
+    )
+    .with_configurations(Some(store), Name::default());
+    let mut s = block(&cfg);
+    s.set_board(board.name, board.headers.len());
+    s.unix_ms = crate::logic::unix_now_ms();
+    app.step_for_test(Some(s), s.unix_ms);
+    app.configurations.as_mut().unwrap().revision = cfg.revision();
+    app.saved = cfg;
+    assert_eq!(app.tune_ready().map(|b| b.name), Ok(board.name));
+    s.sensors[1].value = f32::NAN;
+    // A finite last sample on the dependent alone is insufficient.
+    assert!(!measure::inputs_valid(&app.saved, &s));
+    s.sensors[2].value = 100.;
+    app.status = Some(s);
+    assert!(app.tune_ready().is_err());
+    s.sensors[1].value = 45.;
+    assert!(!measure::inputs_valid(&app.saved, &s));
+}
+
+#[test]
+fn saving_an_edit_does_not_add_spare_channels_or_reorder_the_file() {
+    let (dir, store, mut app) = fixture();
+    let mut sparse = Config::example();
+    sparse.channels.retain(|c| c.profile.is_some());
+    sparse.channels.reverse();
+    store.save(&Name::default(), &sparse, false).unwrap();
+    assert!(app.poll_configurations());
+    let mut s = block(&sparse);
+    s.unix_ms = crate::logic::unix_now_ms();
+    app.step_for_test(Some(s), s.unix_ms);
+    app.tune_action(TuneAction::Open);
+    let session = &mut app.configurations.as_mut().unwrap().tuning;
+    session.round.results = simulate(&sparse).results;
+    session.round.complete = true;
+    let (id, _) = proposal::prompt(&session.round, &app.saved, BOARD);
+    session.trial = Some(id.clone());
+    session.review(&reply(&id), &app.saved, BOARD).unwrap();
+    app.tune_action(TuneAction::Save(0));
+    let saved = store
+        .load(&Name::parse("AI Silent 1").unwrap(), Some(BOARD))
+        .unwrap();
+    sparse.profiles[0].speed_profile[2].1 = 36;
+    assert_eq!(saved.channels, sparse.channels);
+    assert_eq!(saved, sparse);
+    drop(dir);
+}

@@ -1,18 +1,21 @@
 //! Only fixed, unelevated workloads. No project build scripts, shell, AI input or user files.
+mod job;
+
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
-use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken,
-};
+
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Clone, Debug)]
 pub(super) enum Task {
@@ -93,22 +96,32 @@ pub(super) fn plan(gpu: bool) -> [Option<Task>; 5] {
 // The UI owns the only sender. Closing the window, cancellation or a stalled UI
 // stops the runner, independently of the next render or compiler invocation.
 pub(super) struct Worker {
+    cancel: Arc<AtomicBool>,
     heartbeat: Sender<()>,
     progress: Receiver<u64>,
     last: Instant,
     count: u64,
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 impl Worker {
     pub fn start(task: Task) -> io::Result<Self> {
         let (heartbeat, rx) = mpsc::channel();
         let (tx, progress) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
         std::thread::Builder::new()
             .name("benchmark".into())
             .spawn(move || {
-                let _ = run(task, rx, tx);
+                let _ = run(task, rx, tx, &stop);
             })?;
         Ok(Self {
+            cancel,
             heartbeat,
             progress,
             last: Instant::now(),
@@ -128,88 +141,21 @@ impl Worker {
     }
 }
 
-fn attach(child: &Child) -> io::Result<OwnedHandle> {
-    // SAFETY: private non-inherited job and initialized limits, valid child handle.
-    unsafe {
-        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(raw);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(
-            raw,
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast(),
-            size_of_val(&info) as u32,
-        ) == 0
-            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(job)
-    }
-}
-
-fn start(task: &Task, dir: &Path) -> io::Result<(Child, OwnedHandle)> {
-    let mut command = match task {
-        Task::Rust(exe) => {
-            let mut cmd = fanctl_core::child_env::system_command(exe)?;
-            cmd.args([
-                "--edition=2024",
-                "--crate-type=lib",
-                "--emit=obj",
-                "-O",
-                "-o",
-                "bench.obj",
-                "bench.rs",
-            ]);
-            cmd
-        }
-        Task::Render(exe, mode) => {
-            let mut cmd = fanctl_core::child_env::system_command(exe)?;
-            cmd.args([
-                "--background",
-                "--factory-startup",
-                "--disable-autoexec",
-                "--offline-mode",
-                "--python-exit-code",
-                "2",
-                "--python",
-                "bench.py",
-                "--",
-                mode,
-            ]);
-            cmd
-        }
+fn start(task: &Task, dir: &Path) -> io::Result<job::Process> {
+    let (exe, args) = match task {
+        Task::Rust(exe) => (
+            exe,
+            "--edition=2024 --crate-type=lib --emit=obj -O -o bench.obj bench.rs".to_owned(),
+        ),
+        Task::Render(exe, mode) => (
+            exe,
+            format!(
+                "--background --factory-startup --disable-autoexec --offline-mode --python-exit-code 2 --python bench.py -- {mode}"
+            ),
+        ),
         _ => unreachable!(),
     };
-    for key in [
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "BLENDER_USER_RESOURCES",
-    ] {
-        command.env(key, dir);
-    }
-    let mut child = command
-        .current_dir(dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    match attach(&child) {
-        Ok(job) => Ok((child, job)),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(e)
-        }
-    }
+    job::Process::launch(exe, &args, dir)
 }
 
 fn library() -> String {
@@ -222,9 +168,17 @@ fn library() -> String {
     code
 }
 
-fn run(task: Task, heartbeat: Receiver<()>, progress: Sender<u64>) -> io::Result<()> {
+fn run(
+    task: Task,
+    heartbeat: Receiver<()>,
+    progress: Sender<u64>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
     if !unelevated() {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
     }
     let dir = tempfile::tempdir()?;
     let path = dir.path();
@@ -250,9 +204,12 @@ fn run(task: Task, heartbeat: Receiver<()>, progress: Sender<u64>) -> io::Result
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if let Some((process, _)) = &mut child {
-            if let Some(status) = process.try_wait()? {
-                if !status.success() || !matches!(task, Task::Rust(_)) {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(process) = &mut child {
+            if let Some(status) = process.completed()? {
+                if !status || !matches!(task, Task::Rust(_)) {
                     break;
                 }
                 count += 1;
@@ -261,21 +218,22 @@ fn run(task: Task, heartbeat: Receiver<()>, progress: Sender<u64>) -> io::Result
                 count = path.join("frames").metadata().map_or(count, |f| f.len());
             }
         } else {
-            render();
+            if !render(cancel) {
+                break;
+            }
             count += 1;
         }
         if progress.send(count).is_err() {
             break;
         }
     }
-    if let Some((mut process, job)) = child {
-        drop(job);
-        process.wait()?;
+    if let Some(process) = child {
+        process.stop()?;
     }
     Ok(())
 }
 
-fn render() {
+fn render(cancel: &AtomicBool) -> bool {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(64);
@@ -283,6 +241,9 @@ fn render() {
         for row in 0..threads {
             scope.spawn(move || {
                 for y in (row..1080).step_by(threads) {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     for x in 0..1920 {
                         let (mut a, mut b) = (0_f64, 0_f64);
                         for _ in 0..128 {
@@ -300,11 +261,17 @@ fn render() {
             });
         }
     });
+    !cancel.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_native_render_does_not_count_as_a_frame() {
+        assert!(!render(&AtomicBool::new(true)));
+    }
 
     #[test]
     #[ignore = "short local rustc and Blender workload check; no engine or settings"]
@@ -316,7 +283,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let (out, counts) = mpsc::channel();
             let start = Instant::now();
-            let join = std::thread::spawn(move || run(task, rx, out));
+            let join = std::thread::spawn(move || run(task, rx, out, &AtomicBool::new(false)));
             let mut count = 0;
             while count == 0 && start.elapsed().as_secs() < 45 && tx.send(()).is_ok() {
                 std::thread::sleep(Duration::from_millis(250));

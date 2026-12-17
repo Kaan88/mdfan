@@ -166,14 +166,24 @@ impl Manager {
             .filter_map(|n| Name::parse(&format!("AI {} {n}", GOALS[i])).ok())
             .find(|name| !names.contains(name))
             .ok_or("No available name.")?;
-        let key = (name.to_string(), preview.config.revision(), board.name);
+        // The editor expands missing headers and sorts them. Retain the file's
+        // exact channel list and order when saving a proposal.
+        let mut copy = fanctl_core::configurations::parse_config(
+            self.bytes.as_deref().ok_or("No saved configuration.")?,
+            Some(board),
+        )
+        .map_err(|_| "Could not verify the saved configuration.")?;
+        copy.profiles.clone_from(&preview.config.profiles);
+        copy.validate_for_board(Some(board))
+            .map_err(|_| "The saved configuration is no longer valid.")?;
+        let key = (name.to_string(), copy.revision(), board.name);
         let parent = Parent {
             name: self.current.to_string(),
             results: session.round.results.clone(),
             edits: preview.edits.clone(),
         };
         store
-            .create(&name, &preview.config)
+            .create(&name, &copy)
             .map_err(|_| "Could not create a new configuration.")?;
         session.remember(Round {
             key,
@@ -217,17 +227,7 @@ impl FanApp {
         if !s.message().is_empty() || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0) {
             return Err("Resolve engine warnings and finish Identify before recording.");
         }
-        if self
-            .saved
-            .profiles
-            .iter()
-            .zip(proposal::active(&self.saved))
-            .any(|(p, active)| {
-                active
-                    && !p.curve.composed()
-                    && !crate::logic::sensor_value(s, &p.sensor).is_finite()
-            })
-        {
+        if !measure::inputs_valid(&self.saved, s) {
             return Err("A fan's temperature input is unavailable. Check Sensors.");
         }
         let mut controlled = false;

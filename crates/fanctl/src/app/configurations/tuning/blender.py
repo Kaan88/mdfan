@@ -1,8 +1,22 @@
 # Fixed factory scene. No file loading, preferences writes, output images or third-party scripts.
 import bpy
+import ctypes
 import pathlib
 import sys
 import time
+
+# Engine telemetry is NVML device 0. One Cycles-compatible card alone does
+# not rule out another NVIDIA card that Cycles cannot use. Refuse ambiguity.
+# Only query the system library inside this disposable Blender process.
+def require_single_gpu(nvml):
+    if nvml.nvmlInit_v2() != 0:
+        raise RuntimeError("NVML unavailable")
+    try:
+        count = ctypes.c_uint()
+        if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0 or count.value != 1:
+            raise RuntimeError("Need exactly one NVIDIA device for telemetry")
+    finally:
+        nvml.nvmlShutdown()
 
 mode = sys.argv[-1]
 scene = bpy.context.scene
@@ -15,6 +29,7 @@ scene.cycles.use_adaptive_sampling = False
 scene.cycles.use_denoising = False
 scene.cycles.device = "CPU"
 if mode != "CPU":
+    require_single_gpu(ctypes.WinDLL("nvml.dll", winmode=0x00000800))  # LOAD_LIBRARY_SEARCH_SYSTEM32
     prefs = bpy.context.preferences.addons["cycles"].preferences
     prefs.compute_device_type = "CUDA"
     devices = prefs.get_devices_for_type("CUDA")

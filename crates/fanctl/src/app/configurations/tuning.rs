@@ -227,6 +227,7 @@ impl FanApp {
         if !s.message().is_empty() || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0) {
             return Err("Resolve engine warnings and finish Identify before recording.");
         }
+        measure::check_temperatures(s, self.saved.nvidia_profile.is_some())?;
         if !measure::inputs_valid(&self.saved, s) {
             return Err("A fan's temperature input is unavailable. Check Sensors.");
         }

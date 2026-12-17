@@ -97,7 +97,7 @@ pub(super) fn plan(gpu: bool) -> [Option<Task>; 5] {
 // stops the runner, independently of the next render or compiler invocation.
 pub(super) struct Worker {
     cancel: Arc<AtomicBool>,
-    heartbeat: Sender<()>,
+    heartbeat: Sender<Instant>,
     progress: Receiver<u64>,
     last: Instant,
     count: u64,
@@ -130,7 +130,7 @@ impl Worker {
     }
 
     pub fn poll(&mut self) -> Option<u64> {
-        self.heartbeat.send(()).ok()?;
+        self.heartbeat.send(Instant::now()).ok()?;
         for count in self.progress.try_iter() {
             if count > self.count {
                 self.last = Instant::now();
@@ -168,9 +168,39 @@ fn library() -> String {
     code
 }
 
+// External programs work during this wait. The built-in renderer runs on this
+// thread, so every intentional wait between its frames would reduce CPU load.
+fn poll_wait(task: &Task) -> Duration {
+    match task {
+        Task::Native | Task::Idle => Duration::ZERO,
+        Task::Render(..) | Task::Rust(_) => Duration::from_millis(100),
+    }
+}
+
+const WATCHDOG: Duration = Duration::from_secs(6);
+fn alive(rx: &Receiver<Instant>, last: &mut Instant, task: &Task) -> bool {
+    let wait = poll_wait(task);
+    if !wait.is_zero() {
+        match rx.recv_timeout(wait) {
+            Ok(at) => *last = at,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    // A slow frame may span multiple UI ticks. Only the most recent send
+    // time counts; consuming a backlog must never extend the deadline.
+    loop {
+        match rx.try_recv() {
+            Ok(at) => *last = at,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => return last.elapsed() < WATCHDOG,
+        }
+    }
+}
+
 fn run(
     task: Task,
-    heartbeat: Receiver<()>,
+    heartbeat: Receiver<Instant>,
     progress: Sender<u64>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
@@ -197,13 +227,7 @@ fn run(
     let mut last = Instant::now();
     let start_time = last;
     let mut count = 0;
-    while last.elapsed() < Duration::from_secs(6) && start_time.elapsed() < Duration::from_secs(270)
-    {
-        match heartbeat.recv_timeout(Duration::from_millis(100)) {
-            Ok(()) => last = Instant::now(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
+    while start_time.elapsed() < Duration::from_secs(270) && alive(&heartbeat, &mut last, &task) {
         if cancel.load(Ordering::Acquire) {
             break;
         }
@@ -218,7 +242,7 @@ fn run(
                 count = path.join("frames").metadata().map_or(count, |f| f.len());
             }
         } else {
-            if !render(cancel) {
+            if !render(cancel, last + WATCHDOG) {
                 break;
             }
             count += 1;
@@ -233,7 +257,7 @@ fn run(
     Ok(())
 }
 
-fn render(cancel: &AtomicBool) -> bool {
+fn render(cancel: &AtomicBool, deadline: Instant) -> bool {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(64);
@@ -241,7 +265,7 @@ fn render(cancel: &AtomicBool) -> bool {
         for row in 0..threads {
             scope.spawn(move || {
                 for y in (row..1080).step_by(threads) {
-                    if cancel.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
                         return;
                     }
                     for x in 0..1920 {
@@ -261,7 +285,7 @@ fn render(cancel: &AtomicBool) -> bool {
             });
         }
     });
-    !cancel.load(Ordering::Acquire)
+    !cancel.load(Ordering::Acquire) && Instant::now() < deadline
 }
 
 #[cfg(test)]
@@ -269,8 +293,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_frames_never_wait_and_queued_heartbeats_cannot_mask_a_stall() {
+        assert_eq!(poll_wait(&Task::Native), Duration::ZERO);
+        assert!(!poll_wait(&Task::Rust("fake".into())).is_zero());
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut last = now;
+        for n in [9, 8, 7] {
+            tx.send(now - Duration::from_secs(n)).unwrap();
+        }
+        assert!(!alive(&rx, &mut last, &Task::Native));
+        assert_eq!(last, now - Duration::from_secs(7));
+        tx.send(now).unwrap();
+        assert!(alive(&rx, &mut last, &Task::Native));
+        drop(tx);
+        assert!(!alive(&rx, &mut last, &Task::Native));
+    }
+
+    #[test]
     fn cancelled_native_render_does_not_count_as_a_frame() {
-        assert!(!render(&AtomicBool::new(true)));
+        assert!(!render(&AtomicBool::new(true), Instant::now() + WATCHDOG));
     }
 
     #[test]
@@ -278,14 +320,18 @@ mod tests {
     fn smoke_workloads() {
         assert!(unelevated());
         let mut failed = Vec::new();
-        for task in plan(true).into_iter().skip(1).flatten() {
+        let mut tasks = plan(true).into_iter().skip(1).flatten().collect::<Vec<_>>();
+        if !tasks.iter().any(|t| matches!(t, Task::Native)) {
+            tasks.push(Task::Native);
+        }
+        for task in tasks {
             let label = task.label();
             let (tx, rx) = mpsc::channel();
             let (out, counts) = mpsc::channel();
             let start = Instant::now();
             let join = std::thread::spawn(move || run(task, rx, out, &AtomicBool::new(false)));
             let mut count = 0;
-            while count == 0 && start.elapsed().as_secs() < 45 && tx.send(()).is_ok() {
+            while count == 0 && start.elapsed().as_secs() < 45 && tx.send(Instant::now()).is_ok() {
                 std::thread::sleep(Duration::from_millis(250));
                 count = counts.try_iter().last().unwrap_or(0);
             }

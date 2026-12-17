@@ -41,6 +41,16 @@ pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
         !used || p.curve.composed() || logic::sensor_value(s, &p.sensor).is_finite()
     })
 }
+pub(super) fn check_temperatures(s: &StatusBlock, require_gpu: bool) -> Result<(), &'static str> {
+    if !s.cpu_package.is_finite() || (require_gpu && !s.gpu_core.is_finite()) {
+        return Err("Missing CPU or GPU reading. Suite stopped.");
+    }
+    if s.cpu_package >= 95. || s.gpu_core >= 85. {
+        return Err("Suite stopped at the CPU (95 °C) or GPU (85 °C) temperature limit.");
+    }
+    Ok(())
+}
+
 pub(super) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
 pub(super) const NOISE: [&str; 4] = ["Unrated", "Quiet", "Audible", "Loud"];
 pub(super) const WARMUP: u64 = 60;
@@ -185,12 +195,7 @@ impl<W: Runner> Recording<W> {
             return Err("Engine restart or gap in readings. Suite stopped.");
         }
         self.require_gpu |= s.gpu_core.is_finite();
-        if !s.cpu_package.is_finite() || (self.require_gpu && !s.gpu_core.is_finite()) {
-            return Err("Missing CPU or GPU reading. Suite stopped.");
-        }
-        if s.cpu_package >= 95. || s.gpu_core >= 85. {
-            return Err("Suite stopped at the CPU (95 °C) or GPU (85 °C) temperature limit.");
-        }
+        check_temperatures(s, self.require_gpu)?;
         let units = match &mut self.worker {
             Some(w) => match w.progress() {
                 Some(count) => count,

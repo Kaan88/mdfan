@@ -127,7 +127,7 @@ fn curves(cfg: &Config, board: &BoardDescription) -> Vec<Value> {
                 .filter(|c| cfg.profile_for(c) == Some(&p.name))
                 .map(|c| {
                     let h = board.headers[usize::from(c.index)];
-                    json!({"header":h.name, "role":format!("{:?}",h.configured(Some(c)).role), "floor":c.min_duty,
+                    json!({"header":h.name, "board_role":format!("{:?}",h.role), "role":format!("{:?}",h.configured(Some(c)).role), "floor":c.min_duty,
                     "tach":h.has_speed_signal(Some(c)), "start":c.start_duty,
                     "boost_ms":c.start_duration_ms,"stop":c.stop_duty})
                 })
@@ -205,7 +205,8 @@ Only Graph and Linear points below {LOCK_AT} °C of their own input may have edi
 Use input_c, not raw CPU/GPU temperature, to locate those points. Offsets, averaging and
 mixing can hide hotter components. Never reduce cooling when peak CPU/GPU data is concerning.
 curve_inputs lists curve IDs in evaluation order. Fan floors clamp each header independently.
-Raw points describe targets; response, steps and startup boost affect actual commands.
+board_role is the physical connector role; role is its configured use. FanOrPump connectors
+stay locked even when configured as System. Raw points describe targets; response, steps and startup boost affect actual commands.
 Only edit points relevant to measured inputs.
 Do not change any other settings or provide commands.
 

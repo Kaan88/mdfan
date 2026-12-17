@@ -639,3 +639,61 @@ fn saving_an_edit_does_not_add_spare_channels_or_reorder_the_file() {
     assert_eq!(saved, sparse);
     drop(dir);
 }
+
+#[test]
+fn run_preflight_preserves_results_when_cpu_is_missing_or_already_hot() {
+    let (_dir, store, mut app) = fixture();
+    let mut cfg = Config::generic();
+    for p in &mut cfg.profiles {
+        p.sensor = fanctl_core::config::SOURCE_GPU_CORE.into();
+    }
+    cfg.sensors.clear();
+    store.save(&Name::default(), &cfg, false).unwrap();
+    assert!(app.poll_configurations());
+    app.tuning_shot(false);
+    assert!(app.tune_enabled(TuneAction::Run));
+    for (cpu, gpu) in [(f32::NAN, 40.), (95., 40.), (40., 85.)] {
+        let status = app.status.as_mut().unwrap();
+        status.cpu_package = cpu;
+        status.gpu_core = gpu;
+        assert!(!app.tune_enabled(TuneAction::Run));
+        app.tune_action(TuneAction::Run);
+        assert!(app.configurations.as_ref().unwrap().tuning.round.ready());
+        assert!(!app.tuning_recording());
+    }
+}
+
+#[test]
+fn dual_purpose_headers_keep_their_physical_role_even_in_case_fan_mode() {
+    let board = &fanctl_core::board::BOARDS[1];
+    let mut cfg = Config::generic_for(board);
+    for c in &mut cfg.channels {
+        if board.headers[c.index as usize].role == fanctl_core::board::HeaderRole::FanOrPump {
+            c.case_fan = true;
+            c.profile = Some("Case".into());
+            c.min_duty = 30;
+        }
+    }
+    cfg.validate_for_board(Some(board)).unwrap();
+    let (_, prompt) = proposal::prompt(&Round::default(), &cfg, board);
+    let data: serde_json::Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    let profile = data["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == 2)
+        .unwrap();
+    let headers = profile["headers"].as_array().unwrap();
+    assert_eq!(headers.len(), 2);
+    for h in headers {
+        assert_eq!(h["role"], "System");
+        assert_eq!(h["board_role"], "FanOrPump");
+    }
+    assert!(
+        profile["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p[3].is_null())
+    );
+}

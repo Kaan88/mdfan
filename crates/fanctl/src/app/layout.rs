@@ -787,7 +787,7 @@ impl Layout {
             T::SetupProfile => self.setup.profile,
             T::SetupTach => self.setup.tach,
             T::SetupCaseFan => self.setup.case_fan,
-            T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            T::Tune(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),

@@ -4,6 +4,13 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-17
+
+- Add **Configurations → AI tuning** with an automated workload suite, one clipboard prompt for Silent, Balanced and Cool, and a side-by-side preview that saves separate configurations for repeat testing.
+- Run idle, optimized Rust compilation, CPU rendering, CUDA rendering and combined CPU + CUDA rendering in sequence. Missing tools are skipped. A built-in CPU render is available without Blender.
+- Compare measurements against the source configuration in the same window. Replies can only adjust eligible Graph and Linear duty points within validated limits. Switching remains a separate action.
+- Verification: the workload launchers completed individual jobs locally. The full sequence used simulated readings. Live thermal cutoffs and a full installed tuning session remain unverified.
+
 ## 0.3.1 - 2026-12-17
 
 - Keep motherboard fans running through NVIDIA driver updates. GPU monitoring now recovers independently of motherboard control.

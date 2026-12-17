@@ -1,0 +1,566 @@
+use super::measure::Runner;
+use super::workload::Task;
+use super::*;
+use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+use fanctl_core::config::Config;
+use fanctl_core::configurations::Configurations;
+use fanctl_core::status::{EngineState, StatusBlock};
+
+struct Fake(u64);
+impl Runner for Fake {
+    fn start(_: Task) -> Option<Self> {
+        Some(Self(0))
+    }
+    fn progress(&mut self) -> Option<u64> {
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+
+fn block(cfg: &Config) -> StatusBlock {
+    let mut s = StatusBlock {
+        state: EngineState::Running as u32,
+        pid: 12,
+        cpu_package: 45.,
+        gpu_core: 39.,
+        config_revision: named_revision(cfg.revision(), "Default"),
+        ..Default::default()
+    };
+    s.set_board(BOARD.name, BOARD.headers.len());
+    for c in &mut s.channels {
+        c.controlled = 1;
+        c.manual = 1;
+        c.applied_duty = 35.;
+        c.rpm_valid = 1;
+        c.rpm = 750;
+    }
+    for (i, sensor) in cfg.sensors.iter().enumerate() {
+        fanctl_core::status::write_padded(&mut s.sensors[i].name, &sensor.name);
+        s.sensors[i].value = 45.;
+        s.sensor_count += 1;
+    }
+    s
+}
+
+fn simulate(cfg: &Config) -> Round {
+    let mut s = block(cfg);
+    let plan = [
+        Some(Task::Idle),
+        Some(Task::Rust("fake".into())),
+        Some(Task::Render("fake".into(), "CPU")),
+        Some(Task::Render("fake".into(), "GPU")),
+        Some(Task::Render("fake".into(), "MIXED")),
+    ];
+    let mut run = Recording::<Fake>::new(&s, cfg, plan);
+    let mut round = Round::default();
+    for second in 1..=1320 {
+        s.tick = second;
+        s.unix_ms = second * 1000;
+        s.cpu_package = if second < 60 {
+            90.
+        } else {
+            [42., 64., 81., 50., 76.][run.load]
+        };
+        s.gpu_core = [39., 43., 48., 71., 74.][run.load];
+        for c in &mut s.channels {
+            c.applied_duty = [32., 45., 61., 49., 65.][run.load];
+        }
+        let done = run.push(&s, cfg, BOARD, &mut round.results).unwrap();
+        assert_eq!(done, second == 1320);
+    }
+    round.complete = true;
+    round
+}
+
+fn reply(id: &str) -> String {
+    format!(
+        r#"{{"trial":"{id}","silent":[[0,2,36]],"balanced":[[0,2,38],[2,1,32]],"cool":[[0,2,45],[2,2,45]]}}"#
+    )
+}
+
+impl FanApp {
+    pub(crate) fn tuning_shot(&mut self, preview: bool) {
+        let cfg = self.saved.clone();
+        let mut s = block(&cfg);
+        s.unix_ms = crate::logic::unix_now_ms();
+        self.step_for_test(Some(s), s.unix_ms);
+        self.tune_action(TuneAction::Open);
+        let session = &mut self.configurations.as_mut().unwrap().tuning;
+        session.round.results = simulate(&cfg).results;
+        session.round.complete = true;
+        if preview {
+            let (trial, _) = proposal::prompt(&session.round, &cfg, BOARD);
+            session.trial = Some(trial.clone());
+            session.review(&reply(&trial), &cfg, BOARD).unwrap();
+        }
+    }
+}
+
+#[test]
+fn one_click_sequence_excludes_warmup_counts_work_and_omits_no_tach() {
+    let cfg = Config::example();
+    let round = simulate(&cfg);
+    assert!(round.ready());
+    let idle = round.results[0].as_ref().unwrap();
+    assert_eq!(idle.cpu.p95, 42.);
+    assert_eq!(idle.seconds, 180);
+    assert_eq!(idle.completed_units, None);
+    for report in round.results[1..].iter().flatten() {
+        assert_eq!(report.completed_units, Some(180));
+    }
+    let data = serde_json::to_value(idle).unwrap();
+    assert_eq!(data["headers"]["SYS_FAN2"]["rpm"], serde_json::Value::Null);
+    assert_eq!(data["headers"]["SYS_FAN1"]["rpm"]["mean"], 750.);
+    assert_eq!(data["cpu"]["samples"], 181);
+}
+
+#[test]
+fn aborted_or_incomplete_work_is_not_a_baseline() {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let mut run = Recording::<Fake>::new(
+        &s,
+        &cfg,
+        [Some(Task::Idle), None, Some(Task::Native), None, None],
+    );
+    let mut r = Round::default();
+    for n in 1..=270 {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        assert!(!run.push(&s, &cfg, BOARD, &mut r.results).unwrap());
+    }
+    assert_eq!(run.load, 2);
+    assert!(run.skipped[1].is_some());
+    assert!(!r.ready());
+    for bad in [
+        StatusBlock { pid: 13, ..s },
+        StatusBlock {
+            cpu_package: 95.,
+            ..s
+        },
+        StatusBlock { gpu_core: 85., ..s },
+        StatusBlock {
+            cpu_package: f32::NAN,
+            ..s
+        },
+        StatusBlock {
+            gpu_core: f32::NAN,
+            ..s
+        },
+        StatusBlock {
+            unix_ms: 275_000,
+            ..s
+        },
+    ] {
+        assert!(run.push(&bad, &cfg, BOARD, &mut r.results).is_err());
+    }
+    assert!(r.results[2].is_none());
+}
+
+#[test]
+fn prompt_omits_user_names_and_paths_and_binds_reply_to_results() {
+    let mut cfg = Config::example();
+    cfg.channels[0].name = "Private header".into();
+    crate::logic::rename_sensor(&mut cfg, 0, "Private sensor");
+    cfg.channels[0].profile = Some("Private curve".into());
+    cfg.profiles[0].name = "Private curve".into();
+    let mut round = simulate(&cfg);
+    round.key = ("Private config".into(), cfg.revision(), BOARD.name);
+    let (trial, text) = proposal::prompt(&round, &cfg, BOARD);
+    assert!(!text.contains("Private"));
+    assert!(!text.contains("fake"));
+    for key in [
+        "silent",
+        "balanced",
+        "cool",
+        "CPU_FAN",
+        "swing_per_min",
+        "rustc",
+        "Combined",
+        "completed_units",
+    ] {
+        assert!(text.contains(key), "{key}");
+    }
+    round.results[0].as_mut().unwrap().noise = "Loud";
+    let (new, _) = proposal::prompt(&round, &cfg, BOARD);
+    assert!(proposal::preview(&reply(&trial), &new, &cfg, BOARD).is_err());
+}
+
+#[test]
+fn reject_out_of_bounds_duplicates_decreases_and_protected_outputs_atomically() {
+    let cfg = Config::example();
+    let good = reply("A");
+    let parse = |text: &str, c: &Config| proposal::preview(text, "A", c, BOARD);
+    assert!(parse(&format!("```json\n{good}\n```"), &cfg).is_ok());
+    for bad in [
+        "[0,2,34]",
+        "[0,2,101]",
+        "[0,2,38],[0,2,39]",
+        "[1,0,69]",
+        "[0,3,53]",
+        "[99,0,10]",
+        "[0,0,31]",
+        "[2,2,35]",
+        "[0,1,29]",
+        "[0,2,36,1]",
+    ] {
+        assert!(
+            parse(&good.replace("[0,2,36]", bad), &cfg).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(parse(&good.replace("\"trial\"", "\"extra\":1,\"trial\""), &cfg).is_err());
+    assert!(parse(&" ".repeat(4097), &cfg).is_err());
+    let mut other = cfg.clone();
+    other.channels[1].profile = Some("CPU".into());
+    assert!(parse(&good, &other).is_err());
+    other = cfg.clone();
+    other.nvidia_profile = Some("CPU".into());
+    assert!(parse(&good, &other).is_err());
+    other = cfg.clone();
+    other.channels[2].stop_duty = 10;
+    assert!(parse(&good, &other).is_err());
+    other = cfg.clone();
+    other.profiles.push(fanctl_core::config::Profile {
+        name: "Follower".into(),
+        curve: fanctl_core::config::Curve::Sync {
+            source: "CPU".into(),
+            offset: 0,
+            proportional: false,
+        },
+        speed_profile: vec![],
+        sensor: String::new(),
+        function: Default::default(),
+    });
+    assert!(parse(&good, &other).is_err());
+}
+
+fn fixture() -> (tempfile::TempDir, Configurations, FanApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Configurations::new(dir.path().to_owned());
+    let cfg = Config::example();
+    store.initialize(&cfg).unwrap();
+    let mut app = FanApp::new(
+        cfg.clone(),
+        false,
+        None,
+        Box::new(crate::demo::DemoStatus::new(cfg)),
+        None,
+    )
+    .with_configurations(Some(store.clone()), Name::default());
+    app.open_configurations_for_test();
+    (dir, store, app)
+}
+
+#[test]
+fn independent_copies_do_not_switch_and_repeat_requires_matching_loads() {
+    let (_dir, store, mut app) = fixture();
+    let original = store.contents(&Name::default()).unwrap();
+    store
+        .create(&Name::parse("AI Silent 1").unwrap(), &Config::generic())
+        .unwrap();
+    app.tuning_shot(true);
+    for i in 0..3 {
+        assert!(app.tune_enabled(TuneAction::Save(i)));
+        app.tune_action(TuneAction::Save(i));
+        assert!(!app.tune_enabled(TuneAction::Save(i)));
+    }
+    assert_eq!(store.active().unwrap(), Name::default());
+    assert_eq!(store.contents(&Name::default()).unwrap(), original);
+    assert_eq!(app.saved, Config::example());
+    assert!(app.pending.is_empty());
+    let silent = Name::parse("AI Silent 2").unwrap();
+    let mut expected = Config::example();
+    expected.profiles[0].speed_profile[2].1 = 36;
+    assert_eq!(store.load(&silent, Some(BOARD)).unwrap(), expected);
+    let m = app.configurations.as_mut().unwrap();
+    let session = &mut m.tuning;
+    session.select((silent.to_string(), expected.revision(), BOARD.name));
+    assert!(session.round.parent.is_some());
+    assert!(!session.round.ready());
+    session.round.results = simulate(&expected).results;
+    session.round.complete = true;
+    assert!(session.round.ready());
+    let (_, prompt) = proposal::prompt(&session.round, &expected, BOARD);
+    assert!(prompt.contains("\"edits_applied\":[[0,2,40,36]]"));
+    session.round.results[3] = None;
+    assert!(!session.round.ready());
+}
+
+#[test]
+fn running_requires_clean_confirmed_status_and_stops_on_stall_or_switch() {
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let original = app.status.unwrap();
+    assert!(app.tune_ready().is_ok());
+    for mutation in 0..4 {
+        let mut s = original;
+        match mutation {
+            0 => s.channels[1].stalled = 1,
+            1 => s.channels[2].identify = 1,
+            2 => s.config_revision = 0,
+            _ => s.channels[0].manual = 2,
+        }
+        app.configurations.as_mut().unwrap().tuning.recording = Some(Recording::new(
+            &original,
+            &app.saved,
+            [Some(Task::Idle), None, None, None, None],
+        ));
+        app.status = Some(s);
+        assert!(app.tick_tuning());
+        assert!(!app.tuning_recording());
+    }
+}
+
+#[test]
+fn suite_skips_failed_workers_and_does_not_claim_an_idle_only_baseline() {
+    struct Failed;
+    impl Runner for Failed {
+        fn start(_: Task) -> Option<Self> {
+            Some(Self)
+        }
+        fn progress(&mut self) -> Option<u64> {
+            None
+        }
+    }
+    let cfg = Config::generic();
+    let mut s = block(&cfg);
+    s.gpu_core = f32::NAN;
+    let mut run = Recording::<Failed>::new(
+        &s,
+        &cfg,
+        [Some(Task::Idle), None, Some(Task::Native), None, None],
+    );
+    let mut round = Round::default();
+    for n in 1..=271 {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        assert_eq!(
+            run.push(&s, &cfg, BOARD, &mut round.results).unwrap(),
+            n == 271
+        );
+    }
+    round.complete = true;
+    assert!(round.results[0].is_some());
+    assert!(round.results[2].is_none());
+    assert!(run.skipped[2].is_some());
+    assert!(!round.ready());
+}
+
+#[test]
+fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
+    use crate::logic::{MIN_H, MIN_W, overlaps};
+    use mdshared_ui::gfx::{Gfx, Painter};
+    let (_dir, _store, mut app) = fixture();
+    let mut bmp = mdshared_text::Bitmap::new(MIN_W as u32, MIN_H as u32);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+    for stage in 0..4 {
+        match stage {
+            1 => app.tuning_shot(false),
+            2 => app.tuning_shot(true),
+            3 => {
+                let session = &mut app.configurations.as_mut().unwrap().tuning;
+                session.back();
+                session.round.parent = Some(Parent {
+                    name: "Default".into(),
+                    results: session.round.results.clone(),
+                    edits: vec![],
+                });
+            }
+            _ => {}
+        }
+        let layout = super::super::Layout::compute(&mut painter, &app, MIN_W, MIN_H);
+        let mut seen = vec![];
+        for t in layout.configurations.targets().filter(|t| t.is_button()) {
+            let r = layout.rect_of(t).unwrap();
+            assert!(r.bottom() <= MIN_H && r.right() <= MIN_W);
+            assert!(seen.iter().all(|&other| !overlaps(r, other)));
+            seen.push(r);
+            if app.enabled(t, &layout) {
+                assert_eq!(app.plain_target(&layout, r.cx(), r.cy()), Some(t));
+                assert!(app.key_may_activate(t, Some(&layout)));
+            }
+        }
+    }
+}
+
+// Intentionally exhaustive: a new field has to be classified for the prompt,
+// privacy, eligibility and measurement semantics before Windows CI will pass.
+#[test]
+fn tuning_contract_covers_configuration_and_status_fields() {
+    use fanctl_core::config::*;
+    use fanctl_core::status::ChannelStatus;
+    let cfg = Config::example();
+    let Config {
+        poll_interval_ms: _,
+        nvidia_profile: _,
+        sensors: _,
+        tray_sensors: _,
+        profiles: _,
+        channels: _,
+        fan_layout: _,
+    } = cfg;
+    let Channel {
+        index: _,
+        name: _,
+        profile: _,
+        min_duty: _,
+        start_duty: _,
+        start_duration_ms: _,
+        stop_duty: _,
+        case_fan: _,
+        tach: _,
+    } = cfg.channels[0];
+    let Profile {
+        curve: _,
+        name: _,
+        sensor: _,
+        speed_profile: _,
+        function: _,
+    } = cfg.profiles[0];
+    let Function {
+        step_size_min: _,
+        step_size_max: _,
+        step_size_min_decreasing: _,
+        step_size_max_decreasing: _,
+        threshold_hopping: _,
+        bypass_min_at_extremes: _,
+        kind: _,
+    } = cfg.profiles[0].function;
+    match cfg.profiles[0].function.kind {
+        FunctionKind::Identity
+        | FunctionKind::Standard {
+            deviance: _,
+            only_downward: _,
+            response_delay: _,
+            deviance_decreasing: _,
+            response_delay_decreasing: _,
+            ignore_hysteresis_at_limits: _,
+        } => {}
+    }
+    let status = block(&cfg);
+    let ChannelStatus {
+        rpm: _,
+        pwm_raw: _,
+        manual: _,
+        controlled: _,
+        identify: _,
+        stalled: _,
+        rpm_valid: _,
+        target_duty: _,
+        applied_duty: _,
+    } = status.channels[0];
+    let StatusBlock {
+        magic: _,
+        version: _,
+        seq: _,
+        state: _,
+        pid: _,
+        sensor_count: _,
+        tick: _,
+        unix_ms: _,
+        config_mtime: _,
+        cpu_package: _,
+        gpu_core: _,
+        channel_count: _,
+        config_revision: _,
+        board_name: _,
+        sensors: _,
+        channels: _,
+        message: _,
+    } = status;
+}
+
+#[test]
+fn every_board_prompt_agrees_with_preview_for_every_integer_duty() {
+    use serde_json::{Value, json};
+    for board in fanctl_core::board::BOARDS {
+        let cfg = Config::generic_for(board);
+        let (id, text) = proposal::prompt(&Round::default(), &cfg, board);
+        let template = text.lines().find(|l| l.starts_with("{\"trial\"")).unwrap();
+        assert!(
+            proposal::preview(template, &id, &cfg, board)
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        let data: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(data["board"], board.name);
+        assert_eq!(data["mdfan"], env!("CARGO_PKG_VERSION"));
+        let mut accepted = 0;
+        for profile in data["curves"].as_array().unwrap() {
+            let i = profile["id"].as_u64().unwrap() as usize;
+            let points = &cfg.profiles[i].speed_profile;
+            assert_eq!(profile["points"].as_array().unwrap().len(), points.len());
+            for (j, &(temp, old)) in points.iter().enumerate() {
+                let range = &profile["points"][j][3];
+                if temp >= 75.
+                    || old == 0
+                    || old == 100
+                    || profile["headers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|h| h["role"] == "Pump")
+                {
+                    assert!(range.is_null());
+                }
+                for duty in 0u8..=100 {
+                    let allowed = range.as_array().is_some_and(|r| {
+                        (r[0].as_u64().unwrap()..=r[1].as_u64().unwrap()).contains(&u64::from(duty))
+                    }) && old != duty
+                        && (j == 0 || points[j - 1].1 <= duty)
+                        && points.get(j + 1).is_none_or(|p| p.1 >= duty);
+                    let mut reply: Value = serde_json::from_str(template).unwrap();
+                    reply["balanced"] = json!([[i, j, duty]]);
+                    let result = proposal::preview(&reply.to_string(), &id, &cfg, board);
+                    assert_eq!(result.is_ok(), allowed, "{} {i}:{j} {duty}", board.name);
+                    if allowed {
+                        assert!(duty.abs_diff(old) <= 5);
+                        assert!(duty > old || points.get(j + 1).is_some_and(|p| p.0 <= 75.));
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0);
+    }
+}
+
+#[test]
+fn prompt_follows_composed_curves_without_exporting_their_names() {
+    use fanctl_core::config::{Curve, Operation, Profile};
+    let mut cfg = Config::example();
+    for curve in [
+        Curve::Sync {
+            source: "CPU".into(),
+            offset: -5,
+            proportional: true,
+        },
+        Curve::Mix {
+            first: "Private3".into(),
+            second: "Case".into(),
+            extra: vec!["CPU".into()],
+            operation: Operation::Sum,
+        },
+    ] {
+        cfg.profiles.push(Profile {
+            name: format!("Private{}", cfg.profiles.len()),
+            curve,
+            speed_profile: vec![],
+            sensor: String::new(),
+            function: Default::default(),
+        });
+    }
+    cfg.channels[0].profile = Some("Private4".into());
+    cfg.validate_for_board(Some(BOARD)).unwrap();
+    let (_, prompt) = proposal::prompt(&Round::default(), &cfg, BOARD);
+    assert!(!prompt.contains("Private"));
+    let data: serde_json::Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    let profiles = &data["curves"];
+    assert_eq!(profiles[4]["curve_inputs"], serde_json::json!([3, 2, 0]));
+    assert_eq!(profiles[3]["curve"]["offset"], -5);
+    assert_eq!(profiles[3]["curve_inputs"], serde_json::json!([0]));
+    assert!(profiles[0]["points"][2][3].is_null());
+}

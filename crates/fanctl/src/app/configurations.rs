@@ -10,16 +10,10 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 
 use super::{FanApp, Layout, Page, T, icon, ui};
 
+mod tuning;
+pub use tuning::TuneAction;
+
 pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
-pub(super) const BUTTONS: [T; 7] = [
-    T::ConfigSwitch,
-    T::ConfigNew,
-    T::ConfigRename,
-    T::ConfigDelete,
-    T::ConfigCancel,
-    T::ConfigDiscard,
-    T::ConfigConfirm,
-];
 
 #[derive(Clone)]
 enum Form {
@@ -64,25 +58,14 @@ pub(super) struct Manager {
     error: Option<String>,
     selector_error: Option<String>,
     external: Option<Name>,
+    tuning: tuning::Session,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConfigLayout {
     body: Rect,
-    controls: [Rect; 9],
+    controls: Vec<(T, Rect)>,
 }
-
-const TARGETS: [T; 9] = [
-    T::ConfigList,
-    T::ConfigName,
-    T::ConfigSwitch,
-    T::ConfigNew,
-    T::ConfigRename,
-    T::ConfigDelete,
-    T::ConfigCancel,
-    T::ConfigDiscard,
-    T::ConfigConfirm,
-];
 
 impl ConfigLayout {
     pub fn new(layout: &Layout, app: &FanApp) -> Self {
@@ -96,6 +79,10 @@ impl ConfigLayout {
         let y = body.y;
         let row = y + 252.0;
         let w = (body.w - 40.0).min(420.0);
+        if manager.tuning.open {
+            tuning::layout(&mut view, &manager.tuning);
+            return view;
+        }
         if let Some(form) = &manager.form {
             if form.needs_name() {
                 view.set(T::ConfigName, Rect::new(x, y + 127.0, w, 32.0));
@@ -116,16 +103,21 @@ impl ConfigLayout {
                 view.set(target, Rect::new(x + offset, y + 130.0, width, 32.0));
             }
             view.set(T::ConfigCancel, Rect::new(x, row, 88.0, 32.0));
+            view.set(T::Tune(TuneAction::Open), Rect::new(body.right() - 166.0, row, 146.0, 32.0));
         }
         view
     }
 
     fn set(&mut self, target: T, rect: Rect) {
-        self.controls[TARGETS.iter().position(|t| *t == target).unwrap()] = rect;
+        self.controls.push((target, rect));
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = T> + '_ {
+        self.controls.iter().map(|&(target, _)| target)
     }
 
     pub fn rect_of(&self, target: T) -> Rect {
-        self.controls[TARGETS.iter().position(|t| *t == target).unwrap_or_default()]
+        self.controls.iter().find(|(t, _)| *t == target).map(|&(_, r)| r).unwrap_or_default()
     }
 }
 
@@ -148,6 +140,7 @@ impl FanApp {
             error: None,
             selector_error: None,
             external: None,
+            tuning: tuning::Session::default(),
         });
         self.sync_rail();
         self
@@ -181,6 +174,7 @@ impl FanApp {
     pub(super) fn close_configurations(&mut self) {
         if let Some(manager) = self.configurations.as_mut().filter(|manager| manager.open) {
             manager.open = false;
+            manager.tuning.close();
             manager.form = None;
             manager.error = None;
             self.dds[T::ConfigList.dd_slot().unwrap()].close();
@@ -241,7 +235,15 @@ impl FanApp {
             return;
         };
         manager.error = None;
+        if let T::Tune(action) = target {
+            self.tune_action(action);
+            return;
+        }
         if target == T::ConfigCancel {
+            if manager.tuning.open {
+                manager.tuning.back();
+                return;
+            }
             if manager.form.take().is_none() {
                 self.close_configurations();
             }
@@ -468,6 +470,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
     let pal = app.pal;
     let c = &layout.configurations;
     let manager = app.configurations.as_ref().unwrap();
+    if manager.tuning.open {
+        tuning::draw(app, p, layout, focused);
+        return;
+    }
     let current = format!("Editing {}", manager.current);
     ui::heading(
         p,
@@ -548,6 +554,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
         (T::ConfigNew, "New", Kind::Secondary),
         (T::ConfigRename, "Rename", Kind::Secondary),
         (T::ConfigDelete, "Delete", Kind::Secondary),
+        (T::Tune(TuneAction::Open), "AI tuning", Kind::Secondary),
         (T::ConfigCancel, cancel, Kind::Subtle),
         (T::ConfigDiscard, "Discard and switch", Kind::Secondary),
         (T::ConfigConfirm, confirm, Kind::Primary),

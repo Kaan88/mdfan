@@ -29,6 +29,12 @@
   Cite upstream files in source comments and list ports in [NOTICE.md](NOTICE.md).
 - Describe verification precisely. Use “built and unit-tested, not run on hardware” when the board
   owner has yet to run the change.
+- Keep **AI tuning** accurate when changing curves, sensors, header roles, response behavior,
+  telemetry, workloads or safety limits. Review `crates/fanctl/src/app/configurations/tuning/`
+  (especially `proposal.rs`, `measure.rs` and `tests.rs`) and the [guide](docs/USING-MDFAN.md#ai-tuning).
+  Share limits between prompt and validator. Explicitly classify new fields and variants, allow-list
+  exported data, and keep new outputs locked until reviewed. Extend prompt-to-preview tests with
+  real board defaults, privacy checks and invalid edits. Run `cargo test -p fanctl -- tuning::tests`.
 - Add a line for every user-visible change under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md),
   with the issue number when there is one. Releases publish their section as the release notes.
 - Keep docs, screenshots and examples neutral: no personal names, user names, local paths or

@@ -17,6 +17,7 @@
 
 mod color_edit;
 mod configurations;
+pub use configurations::TuneAction;
 mod curves;
 mod curve_types;
 mod fans;
@@ -182,6 +183,7 @@ pub enum T {
     SetupTach,
     SetupCaseFan,
     ConfigList,
+    Tune(TuneAction),
     ConfigName,
     ConfigNew,
     ConfigRename,
@@ -443,7 +445,7 @@ impl T {
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
-            | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            | T::Tune(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
             | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
         })
@@ -541,7 +543,7 @@ impl T {
                 | T::SetupNo
                 | T::SetupCancel
                 | T::SetupTach | T::SetupCaseFan
-                | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+                | T::Tune(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
                 | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
                 | T::Revert
@@ -1946,6 +1948,7 @@ impl FanApp {
             T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
+            T::Tune(action) => self.tune_enabled(action),
             T::Apply | T::Revert => !self.pending.is_empty(),
             t if t.page() == Some(Page::Settings) && self.page == Page::Settings => {
                 layout.window_settings.shows(r) && self.settings_enabled(t)
@@ -2370,7 +2373,7 @@ impl FanApp {
         }
         let check = |t: T| (self.enabled(t, layout) && layout.rect_of(t).is_some_and(|r| r.contains(x, y))).then_some(t);
         if self.configurations_open() {
-            return configurations::BUTTONS.into_iter().find_map(check);
+            return layout.configurations.targets().filter(|t| t.is_button()).find_map(check);
         }
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
@@ -2587,7 +2590,7 @@ impl FanApp {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
-            T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+            T::Tune(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
             | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => {
                 self.configuration_action(t);
                 cx.request_redraw_all();
@@ -2661,6 +2664,9 @@ impl FanApp {
         if self.page == Page::Sensors { self.history.capture_edge(); }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
+        if self.tick_tuning() {
+            cx.request_redraw_all();
+        }
         let continuous = continuous && self.view.alive();
         let history_changed = self.page == Page::Sensors && self.poll_history();
         let advanced = previous.is_some_and(|(generation, second)| {
@@ -2933,7 +2939,7 @@ impl FanApp {
         self.focus.add(T::Rail);
         let mut stops: Vec<T> = Vec::new();
         if self.configurations_open() {
-            for t in [T::ConfigList, T::ConfigName].into_iter().chain(configurations::BUTTONS) {
+            for t in layout.configurations.targets() {
                 if self.enabled(t, layout) {
                     self.focus.add(t);
                 }
@@ -3232,8 +3238,8 @@ impl App for FanApp {
             "tick" => {
                 let minimized = cx.window().is_minimized() == Some(true);
                 let (w, h) = cx.size();
-                if cx.hidden() || minimized || w <= 0.0 || h <= 0.0 {
-                    // Minimized or hidden: stop waking every second until it comes back.
+                if (cx.hidden() || minimized || w <= 0.0 || h <= 0.0) && !self.tuning_recording() {
+                    // A benchmark still needs status samples while a workload is in front.
                 } else {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());

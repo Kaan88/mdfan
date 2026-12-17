@@ -1,0 +1,297 @@
+//! Share only board-defined names and numeric IDs. The model can propose point edits,
+//! never a whole configuration. Prompt and validator use the same allowed ranges.
+use super::Round;
+use fanctl_core::board::BoardDescription;
+use fanctl_core::config::{Config, Curve, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+fn source(cfg: &Config, name: &str) -> String {
+    match name {
+        SOURCE_CPU_PACKAGE | SOURCE_GPU_CORE => name.into(),
+        _ => cfg
+            .sensors
+            .iter()
+            .position(|s| s.name == name)
+            .map_or_else(|| "none".into(), |i| format!("S{i}")),
+    }
+}
+
+// Walk backwards through the validated, dependency-ordered configuration.
+// Include unassigned inputs to Mix/Sync and the optional NVIDIA curve.
+pub(super) fn active(cfg: &Config) -> Vec<bool> {
+    let mut used: Vec<bool> = cfg
+        .profiles
+        .iter()
+        .map(|p| {
+            cfg.nvidia_profile.as_ref() == Some(&p.name)
+                || cfg
+                    .channels
+                    .iter()
+                    .any(|c| cfg.profile_for(c) == Some(&p.name))
+        })
+        .collect();
+    for (i, p) in cfg.profiles.iter().enumerate().rev() {
+        if used[i] {
+            for input in p.curve.inputs() {
+                if let Some(j) = cfg.profiles[..i].iter().position(|p| p.name == input) {
+                    used[j] = true;
+                }
+            }
+        }
+    }
+    used
+}
+
+fn sensors(cfg: &Config) -> Vec<Value> {
+    use fanctl_core::config::SensorKind::*;
+    cfg.sensors.iter().enumerate().map(|(id,s)| {
+        // Allow-list only typed parameters. Never serialize names, paths or file slots.
+        let details=match &s.kind {
+            Offset{source:_,degrees,proportional}=>json!({"kind":"offset","degrees":degrees,"proportional":proportional}),
+            File{slot:_}=>json!({"kind":"file"}),
+            BoardTemperature{input}=>json!({"kind":"board_temperature","input":input}),
+            TimeAverage{source:_,time_window_seconds}=>json!({"kind":"time_average","time_window_seconds":time_window_seconds}),
+            ExponentialMovingAvg{source:_,time_window_seconds}=>json!({"kind":"exponential_moving_avg","time_window_seconds":time_window_seconds}),
+            Mix{mix_function,sources:_}=>json!({"kind":"mix","mix_function":mix_function}),
+        };
+        json!({"id":format!("S{id}"), "details":details,
+          "inputs":s.kind.sources().iter().map(|n| source(cfg,n)).collect::<Vec<_>>()})
+    }).collect()
+}
+
+const MAX_EDITS: usize = 4;
+const MAX_DELTA: u8 = 5;
+const LOCK_AT: f32 = 75.;
+fn bounds(cfg: &Config, board: &BoardDescription, id: usize, point: usize) -> Option<[u8; 2]> {
+    let p = cfg.profiles.get(id)?;
+    let &(temp, old) = p.speed_profile.get(point)?;
+    if !matches!(p.curve, Curve::Graph | Curve::Linear)
+        || temp >= LOCK_AT
+        || old == 0
+        || old == 100
+        || cfg.nvidia_profile.as_ref() == Some(&p.name)
+        || cfg
+            .profiles
+            .iter()
+            .any(|other| other.curve.inputs().any(|name| name == p.name))
+        || p.speed_profile.windows(2).any(|w| w[0].1 > w[1].1)
+    {
+        return None;
+    }
+    let mut floors = Vec::new();
+    for c in cfg
+        .channels
+        .iter()
+        .filter(|c| cfg.profile_for(c) == Some(&p.name))
+    {
+        let header = board.headers.get(usize::from(c.index))?;
+        // Even a dual-purpose header marked as a case fan stays outside AI tuning.
+        if !matches!(
+            header.role,
+            fanctl_core::board::HeaderRole::Cpu | fanctl_core::board::HeaderRole::System
+        ) || header.min_duty() > 0
+            || c.stop_duty != 0
+            || c.min_duty == 0
+        {
+            return None;
+        }
+        floors.push(c.min_duty);
+    }
+    let floor = floors.into_iter().min()?;
+    // A reduction affects interpolation all the way up to the next anchor.
+    let low = if p
+        .speed_profile
+        .get(point + 1)
+        .is_some_and(|v| v.0 <= LOCK_AT)
+    {
+        old.saturating_sub(MAX_DELTA).max(floor).min(old)
+    } else {
+        old
+    };
+    let high = (old + MAX_DELTA).min(100);
+    (high > floor).then_some([low, high])
+}
+
+fn curves(cfg: &Config, board: &BoardDescription) -> Vec<Value> {
+    let active = active(cfg);
+    cfg.profiles
+        .iter()
+        .enumerate()
+        .filter_map(|(id, p)| {
+            if !active[id] {return None;}
+            let headers: Vec<_> = cfg
+                .channels
+                .iter()
+                .filter(|c| cfg.profile_for(c) == Some(&p.name))
+                .map(|c| {
+                    let h = board.headers[usize::from(c.index)];
+                    json!({"header":h.name, "role":format!("{:?}",h.configured(Some(c)).role), "floor":c.min_duty,
+                    "tach":h.has_speed_signal(Some(c)), "start":c.start_duty,
+                    "boost_ms":c.start_duration_ms,"stop":c.stop_duty})
+                })
+                .collect();
+
+            let points: Vec<_> = p
+                .speed_profile
+                .iter()
+                .enumerate()
+                .map(|(i, (t, d))| json!([i, t, d, bounds(cfg, board, id, i)]))
+                .collect();
+            let details = match &p.curve {
+                Curve::Graph => json!({"kind":"graph"}),
+                Curve::Linear => json!({"kind":"linear"}),
+                Curve::Flat => json!({"kind":"flat"}),
+                Curve::Trigger {response,response_down} => json!({"kind":"trigger","response":response,"response_down":response_down}),
+                Curve::Auto => json!({"kind":"legacy_auto"}),
+                Curve::Load {step,deadband,response} => json!({"kind":"auto_load","step":step,"deadband":deadband,"response":response}),
+                Curve::Mix {operation,first:_,second:_,extra:_} => json!({"kind":"mix","operation":operation}),
+                Curve::Sync {source:_,offset,proportional} => json!({"kind":"sync","offset":offset,"proportional":proportional}),
+            };
+            let inputs:Vec<_>=p.curve.inputs().map(|name|cfg.profiles.iter().position(|p|p.name==name)).collect();
+            Some(json!({"id":id,"curve":details,"curve_inputs":inputs,"input":source(cfg,&p.sensor),"headers":headers,
+            "nvidia_gpu0":cfg.nvidia_profile.as_ref()==Some(&p.name),"points":points,"function":p.function}))
+        })
+        .collect()
+}
+
+pub(super) fn prompt(round: &Round, cfg: &Config, board: &BoardDescription) -> (String, String) {
+    let data = json!({
+        "mdfan":env!("CARGO_PKG_VERSION"),"schema":1,
+        "board":board.name, "engine_interval_ms":cfg.poll_interval_ms,
+        "sensors":sensors(cfg), "curves":curves(cfg,board), "current":round.results,
+        "previous":round.parent.as_ref().map(|p| json!({"measurements":p.results,"edits_applied":p.edits})),
+        "skipped":round.skipped,
+    });
+    let mut hash = DefaultHasher::new();
+    round.key.hash(&mut hash);
+    data.to_string().hash(&mut hash);
+    let trial = format!("{:016x}", hash.finish());
+    let template = serde_json::to_string(&Reply {
+        trial: trial.clone(),
+        silent: vec![],
+        balanced: vec![],
+        cool: vec![],
+    })
+    .unwrap();
+    let warmup = super::measure::WARMUP;
+    let text = format!(
+        r#"Help tune this mdfan configuration. Propose three independent alternatives to the current curve set.
+Silent: reduce audible speeds and surges where thermal headroom permits.
+Balanced: smooth needless changes without sacrificing sustained cooling.
+Cool: prioritize lower load temperatures over noise. Never stack alternatives.
+
+These are automated workloads, not verified utilization. Compare only matching workloads,
+similar durations, throughput and ambient conditions. Each phase excludes {warmup} s warm-up.
+Completed units are compiled libraries or rendered frames. Combined is not a game.
+Window observations, not every engine tick. CPU, GPU and input_c are Celsius; duty is
+commanded percent. swing_per_min is total absolute sample change per minute. Null means
+unavailable. Noise is subjective. RPM and duty are not sound levels. No fan calibration
+or throttling data is available. Never infer safe limits, dB, or a temperature prediction.
+Compare CPU/GPU p95 and peaks, noise ratings, RPM and duty variation. If temperatures
+regressed, prefer rolling back. If evidence is weak, measurements are incomparable, or
+gains have plateaued, recommend keeping the better measured configuration. Previous edits
+are [curve_id,point_id,old_duty,current_duty]. Do not keep
+ratcheting duty down. Explain the evidence, tradeoff and what to repeat in two sentences.
+
+End with ONE JSON code block for me to copy into mdfan, no other keys:
+{template}
+For each alternative use [] to keep the current settings. Otherwise give 1 to {MAX_EDITS} unique triples
+[curve_id, point_id, new_integer_duty]. Each point is [id, Celsius, current_duty,
+allowed_inclusive_range]. Null range = locked. Change only within ranges, keep duties
+nondecreasing and change each selected duty by 1 to {MAX_DELTA} percentage points.
+Only Graph and Linear points below {LOCK_AT} °C of their own input may have editable ranges.
+Use input_c, not raw CPU/GPU temperature, to locate those points. Offsets, averaging and
+mixing can hide hotter components. Never reduce cooling when peak CPU/GPU data is concerning.
+curve_inputs lists curve IDs in evaluation order. Fan floors clamp each header independently.
+Raw points describe targets; response, steps and startup boost affect actual commands.
+Only edit points relevant to measured inputs.
+Do not change any other settings or provide commands.
+
+{data}"#
+    );
+    (trial, text)
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    trial: String,
+    silent: Vec<(usize, usize, u8)>,
+    balanced: Vec<(usize, usize, u8)>,
+    cool: Vec<(usize, usize, u8)>,
+}
+
+pub(super) struct Preview {
+    pub config: Config,
+    pub edits: Vec<[usize; 4]>,
+}
+
+pub(super) fn preview(
+    text: &str,
+    trial: &str,
+    cfg: &Config,
+    board: &BoardDescription,
+) -> Result<[Option<Preview>; 3], &'static str> {
+    if text.len() > 4096 {
+        return Err("Copy only the JSON block (4 KB maximum).");
+    }
+    let text = text.trim();
+    let body = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(text);
+    let reply: Reply = serde_json::from_str(body)
+        .map_err(|_| "Copy just the JSON block with trial, silent, balanced and cool.")?;
+    if reply.trial != trial {
+        return Err("This reply belongs to another prompt. Copy a fresh prompt.");
+    }
+    Ok([
+        candidate(reply.silent, cfg, board)?,
+        candidate(reply.balanced, cfg, board)?,
+        candidate(reply.cool, cfg, board)?,
+    ])
+}
+
+fn candidate(
+    changes: Vec<(usize, usize, u8)>,
+    cfg: &Config,
+    board: &BoardDescription,
+) -> Result<Option<Preview>, &'static str> {
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    if changes.len() > MAX_EDITS {
+        return Err("Ask for at most four point changes per alternative.");
+    }
+    let mut config = cfg.clone();
+    let mut edits = Vec::new();
+    for (id, i, duty) in changes {
+        let [low, high] = bounds(cfg, board, id, i)
+            .ok_or("Unknown or protected curve point. Ask for a revised reply.")?;
+        if duty < low || duty > high {
+            return Err("Duty outside the allowed range. Ask for a revised reply.");
+        }
+        let p = &mut config.profiles[id];
+        let (_, old) = p.speed_profile[i];
+        if old == duty || old != cfg.profiles[id].speed_profile[i].1 {
+            return Err("Each point must change exactly once.");
+        }
+        p.speed_profile[i].1 = duty;
+        edits.push([id, i, old.into(), duty.into()]);
+    }
+    if edits.iter().any(|e| {
+        config.profiles[e[0]]
+            .speed_profile
+            .windows(2)
+            .any(|w| w[0].1 > w[1].1)
+    }) {
+        return Err("The proposed duties decrease as temperature rises. Ask for a revised reply.");
+    }
+    config
+        .validate_for_board(Some(board))
+        .map_err(|_| "This proposal failed board validation.")?;
+    Ok(Some(Preview { config, edits }))
+}

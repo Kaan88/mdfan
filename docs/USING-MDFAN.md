@@ -16,6 +16,27 @@ The engine reads and writes user configuration and logs on limited-token workers
 
 A valid switch also cancels Identify. An empty file or an incomplete save missing its channel list is refused. Use `channel = []` for an explicitly empty assignment list. For hand editing, save the whole document via atomic replacement and reload it in the window before making further edits. [TOML reference](CONFIG.md)
 
+## AI tuning
+
+Open **Configurations → AI tuning** with a saved configuration the engine has confirmed. Choose **Run suite** once and leave the PC otherwise idle. The window starts and stops each workload automatically. It can be minimized. **Cancel suite**, Back, navigating away, switching configurations or closing the window ends the run. Use a normally launched window; workloads refuse elevation.
+
+| Phase | What runs |
+|---|---|
+| Idle | No generated load. Background apps can affect this baseline. |
+| Rust build | Repeated optimized object compilation of a fixed generated Rust library, using the stable x64 MSVC rustup toolchain when installed. No project checkout, package downloads or build scripts. |
+| CPU render | Blender Cycles on CPU, or a built-in parallel Mandelbrot render if Blender is absent. |
+| GPU render | Blender Cycles on one CUDA device. Requires a GPU reading. |
+| Combined | Blender Cycles with both CPU and CUDA enabled. This measures rendering under mixed load. |
+
+mdfan looks for Blender 4.2 or newer in its standard Program Files folder and uses a factory scene in background mode. It uses temporary working folders. Missing tools and failed workloads appear as skipped. The full sequence takes about 22 minutes: 60 seconds of warm-up and three minutes of measurement per phase, with 30 seconds between phases. **Work** counts completed compilations or frames during measurement. **Duty** averages the commands across assigned headers. **P95** is the temperature at or below which 95% of the observed samples fell. The window samples roughly once per second and can miss brief peaks. **Unrated** cycles through optional noise ratings by ear.
+
+The suite stops if the window observes CPU at 95 °C or GPU at 85 °C, a required temperature disappears, readings go stale, the engine restarts, or there is a stall or engine warning. These are benchmark cutoffs. Hardware limits vary. Keep the usual cooling protections enabled and stop if the machine behaves unexpectedly. The benchmark leaves fan control with the running configuration.
+
+1. After idle and at least one load succeed, choose **Copy AI prompt**. Review the text before sharing it with your chosen assistant. It includes the board model, sensor definitions, fan settings, aggregated temperatures, RPM, duty and activity counts. User-defined names are replaced with IDs or physical header labels. No API key or upload is involved.
+2. Copy the JSON block from the answer and choose **Preview reply**. Compare **Silent**, **Balanced** and **Cool** side by side. An empty alternative means keep the current settings. Ratings are subjective; the app has no microphone or sound-level data.
+3. **Save copy** creates an inactive configuration. Use **Back** twice and **Switch** to test the selected copy. The original remains available for rollback. The proposals can change up to four existing Graph or Linear duty points by at most five percentage points each. Pump and dual-purpose headers, GPU fan curves, inputs to composed curves, zero floors and stop thresholds are excluded. Points at or above 75 °C and 0% or 100% anchors stay fixed. Reductions cannot extend past 75 °C through interpolation. The active configuration, fan assignments, response settings and limits are never edited by the reply.
+4. Keep this window open. Run the suite on the copy under similar ambient conditions. **Previous** shows the source measurements. The next prompt includes both runs and the edits, and requires the same successful workloads. Prefer repeatable improvements at similar throughput. If temperatures rise too much or the difference is within ordinary variation, switch back or keep the better measured copy. Saved configurations persist; measurement history is limited to the current window and its last 12 other rounds.
+
 ## Fans and Find my fans
 
 On the [Gigabyte B650 GAMING X AX V2](boards/gigabyte-b650-gaming-x-ax-v2.md),

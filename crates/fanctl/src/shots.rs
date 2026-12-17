@@ -120,6 +120,12 @@ mod render {
         let mut app = fresh_app().with_configurations(Some(store.clone()), Name::default());
         app.open_configurations_for_test();
         render(&mut app, Page::Overview, &format!("configurations{tag}"), dark, dir, size);
+        let mut tuning = fresh_app().with_configurations(Some(store.clone()), Name::default());
+        tuning.open_configurations_for_test();
+        tuning.tuning_shot(false);
+        render(&mut tuning, Page::Overview, &format!("ai-tuning{tag}"), dark, dir, size);
+        tuning.tuning_shot(true);
+        render(&mut tuning, Page::Overview, &format!("ai-preview{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigNew, 0);
         render(&mut app, Page::Overview, &format!("configuration-new{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigCancel, 0);

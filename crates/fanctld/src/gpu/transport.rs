@@ -425,9 +425,12 @@ mod tests {
         };
         assert_eq!(gpu.read(Instant::now()), Some(53.0));
         assert!(gpu.manual(60).is_err());
-        assert!(gpu.restore().is_err());
-        assert_eq!(gpu.owned, 3);
+        // restore() reaps a worker that has already exited. Observe the
+        // process first, then exercise that path regardless of scheduling.
         exited(gpu.retiring.as_ref().unwrap());
+        assert!(gpu.restore().is_err());
+        assert!(gpu.retiring.is_none());
+        assert_eq!(gpu.owned, 3);
         gpu.retry = None;
         gpu.link = Some(fake("restore"));
         assert_eq!(gpu.restore().unwrap(), Some(3));

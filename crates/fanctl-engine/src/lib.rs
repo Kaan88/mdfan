@@ -55,10 +55,9 @@ pub struct ChannelCommand {
     /// the first computation.
     pub target_duty: Option<f32>,
     pub applied_duty: Option<u8>,
-    /// The processor chain produced a duty this tick: CoolerControl would send it to the
-    /// device now. `false` on ticks the hysteresis or step limiter skipped, where
-    /// `applied_duty` only re-states the held duty. The daemon writes the fan when this is set
-    /// (and whenever it has to re-assert control, e.g. after resume).
+    /// For graphs this tracks a processor update or the end of a boost. A
+    /// held graph can still change its output after edits to the minimum.
+    /// The daemon compares applied duty against the last hardware command.
     pub write: bool,
 }
 
@@ -725,13 +724,11 @@ impl Engine {
         if data.duty.is_some() || now_secs >= channel.start_until {
             data.duty = data.duty.or(channel.after_start.take());
         }
-        let applied = match data.duty {
-            Some(duty) => Some(Self::apply_limits(channel, duty, now_secs)),
-            // The step limiter skipped this tick: the duty the engine wants on the fan now is
-            // the one it is already holding, so `applied` stays writable every tick. The floor
-            // is re-applied so a min_duty raised by a config reload takes effect at once.
-            None => channel.last_written.map(|held| held.max(channel.min_duty)),
-        };
+        // A held graph keeps its last step-limited demand. Reapply the header
+        // limits to that demand so a floor edit can start or stop the fan.
+        // Feeding back last_written here would keep a boost or an old floor.
+        let demand = data.duty.or_else(|| channel.threshold.last_manual_speeds_set.back().copied());
+        let applied = demand.map(|duty| Self::apply_limits(channel, duty, now_secs));
         ChannelCommand {
             controlled: true,
             target_duty: target_duty.map(f32::from),
@@ -1891,6 +1888,38 @@ mod tests {
         assert_eq!(pump.target_duty, Some(20.0));
         assert_eq!(pump.applied_duty, Some(50), "the pump floor applies even with min_duty 0");
         assert!(!output.channels[2].controlled);
+    }
+
+    #[test]
+    fn changing_the_floor_on_a_held_graph_starts_only_from_a_stop() {
+        for duration in [0, 2000] {
+            let mut cfg = typed(Curve::Graph, &[(20., 0), (80., 60)]);
+            cfg.profiles[0].function = standard_function(5, 3., false);
+            cfg.channels[0].start_duty = 75;
+            cfg.channels[0].start_duration_ms = duration;
+            let mut engine = Engine::new(&cfg);
+            let held = |engine: &mut Engine, at| {
+                engine.tick(at, &Inputs { cpu_package: Some(20.), gpu_core: None }).channels[0]
+            };
+            assert_eq!(held(&mut engine, 0.).applied_duty, Some(0));
+            assert!(!held(&mut engine, 1.).write);
+            cfg.channels[0].min_duty = 25;
+            engine.reconfigure(&cfg);
+            assert_eq!(held(&mut engine, 2.).applied_duty, Some(75));
+            assert_eq!(engine.starting(0, 2.), duration != 0);
+            assert_eq!(held(&mut engine, 3.).applied_duty, Some(if duration == 0 { 25 } else { 75 }));
+            assert_eq!(held(&mut engine, 4.).applied_duty, Some(25));
+            cfg.channels[0].min_duty = 30;
+            engine.reconfigure(&cfg);
+            assert_eq!(held(&mut engine, 5.).applied_duty, Some(30));
+            assert!(!engine.starting(0, 5.));
+            cfg.channels[0].min_duty = 0;
+            engine.reconfigure(&cfg);
+            assert_eq!(held(&mut engine, 6.).applied_duty, Some(0));
+            cfg.channels[0].min_duty = 25;
+            engine.reconfigure(&cfg);
+            assert_eq!(held(&mut engine, 7.).applied_duty, Some(75));
+        }
     }
 
     #[test]

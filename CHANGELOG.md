@@ -11,6 +11,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Try motherboard hand-back first on pause, sleep and exit. Report unconfirmed NVIDIA hand-back while paused and block engine maintenance while GPU recovery is pending.
 - Wait for a retiring GPU worker before restarting the controller. Setup waits for the supervisor to exit and explains when NVIDIA recovery requires a reboot.
 - Set the start duty, spin-up duration and stop threshold for each header in **Fans → Start / Stop**. Existing configurations keep the one-poll startup pulse (#29).
+- Apply the startup boost when raising the minimum duty starts a stopped fan while its graph holds steady (#29).
 - Keep running fans at the requested duty across curve edits. Clear a stall warning after a successful intentional stop and exclude timed spin-up from stall detection (#29).
 - Show the full release changelog in Hub, with a short summary while it loads.
 

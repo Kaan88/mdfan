@@ -18,14 +18,6 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 | F12 | Ignore stop thresholds that cannot trigger. | A header whose minimum duty is above its stop threshold no longer locks its whole curve. A threshold that can stop the fan still does. | S |
 | F13 | Say when a goal is not possible. | Before the prompt is copied, the window says when no point can be lowered or raised, and why. The prompt says the same. | S |
 
-## Next: engine fixes
-
-| ID | Fix | Done when | Size |
-|---|---|---|---|
-| F8 | Stop NVIDIA fans surging around 75 °C. | The 100% override has a release margin, such as holding until 70 °C. Update [NVIDIA.md](NVIDIA.md). Needs a hardware check. | S |
-| F9 | Show whole GPU worker errors. | The reload flag no longer overwrites error text, which is now cut to four bytes. A test covers error replies. | S |
-| F10 | Make Resume work while recovery is pending. | The engine leaves the user pause and takes control once recovery is confirmed. It logs "resumed" only after taking control. | S |
-
 ## Then: quality of life
 
 | ID | Improvement | Size |
@@ -78,6 +70,7 @@ Not ordered yet:
 
 - An AI tuning proposal saved, switched to and compared with a repeat run
 - Restarting a fan from 0 RPM
+- NVIDIA fans at full speed from 75 °C, holding until the card cools to 70 °C
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
 - Upgrade to 0.4.0 and uninstall
 

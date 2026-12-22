@@ -10,6 +10,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Tell the AI how to read results from a throttling CPU or GPU, and record each measurement's warm-up time in the prompt.
 - Stop NVIDIA fans surging when the card settles around 75 °C: full speed now holds until it cools to 70 °C. Built and unit-tested, not run on hardware.
 - Show NVIDIA fan control errors in full instead of cutting them to their first four letters. Built and unit-tested, not run on hardware.
+- Resume control by itself once headers left by an earlier run are confirmed on BIOS control, instead of staying paused after **Resume**. Built and unit-tested, not run on hardware.
 
 ## 0.4.0 - 2026-12-17
 

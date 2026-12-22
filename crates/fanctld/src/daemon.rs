@@ -659,7 +659,18 @@ impl<B: Board> Daemon<B> {
             return &self.block;
         }
 
-        // Before anything else: an earlier process's unconfirmed hand-backs.
+        // Only the recovery still holds control back: say so, and check it now rather than show
+        // the reason of its last check. A user pause stays.
+        if self.recovery != Recovery::Clear
+            && matches!(self.mode, Mode::Paused(Pause::FanControl | Pause::ScanFailed))
+            && self.board.fan_control_running() == Some(false)
+        {
+            self.mode = Mode::Starting;
+            self.last_recovery_try = None;
+            (self.log)("Fan Control is confirmed absent: taking the fans once the headers recorded by an earlier process are confirmed on BIOS control");
+        }
+
+        // Before any write: an earlier process's unconfirmed hand-backs.
         if self.recovery != Recovery::Clear
             && self.last_recovery_try.is_none_or(|at| now.duration_since(at) >= RELEASE_RETRY)
         {
@@ -3258,6 +3269,90 @@ mod tests {
         let ops = run.ops();
         assert_eq!(ops.first(), Some(&Op::Release(6)), "{ops:?}");
         assert_eq!(run.daemon.mode(), Mode::Controlling);
+    }
+
+    /// Fan Control, or a scan that fails, held control back from the start; SYS_FAN5 is recorded.
+    fn held_back(scan_failed: bool) -> Run {
+        let mut run = Run::new(Fake { recorded: 1 << 6, manual: 1 << 6, fan_control: !scan_failed, scan_fails_after: scan_failed.then_some(0), ..warm() });
+        run.ticks(2);
+        assert_eq!(run.daemon.mode(), Mode::Paused(if scan_failed { Pause::ScanFailed } else { Pause::FanControl }));
+        run
+    }
+
+    fn fan_control_gone(run: &mut Run) {
+        run.board().fan_control = false;
+        run.board().scan_fails_after = None;
+    }
+
+    #[test]
+    fn the_status_drops_fan_control_and_a_failed_scan_as_soon_as_they_are_over() {
+        for scan_failed in [false, true] {
+            let mut run = held_back(scan_failed);
+            fan_control_gone(&mut run);
+            run.board().reconcile_bus_busy = true;
+            for n in 1..=9 {
+                let status = run.tick();
+                assert_eq!(status.state(), EngineState::Starting, "tick {n}: {}", status.message());
+                assert!(status.message().contains("the bus is busy"), "tick {n}: {}", status.message());
+                assert_eq!(run.daemon.tray_text(), "mdfan · starting");
+            }
+            assert!(run.ops().is_empty(), "no write before the records are checked");
+            run.board().reconcile_bus_busy = false;
+            run.ticks(5);
+            assert_eq!(run.ops().first(), Some(&Op::Release(6)));
+            assert_eq!(run.daemon.mode(), Mode::Controlling);
+        }
+    }
+
+    #[test]
+    fn recorded_headers_are_checked_as_soon_as_fan_control_is_gone() {
+        for scan_failed in [false, true] {
+            let mut run = held_back(scan_failed);
+            fan_control_gone(&mut run);
+            let status = run.tick();
+            assert_eq!(status.state(), EngineState::Running, "{}", status.message());
+            assert_eq!(run.ops().first(), Some(&Op::Release(6)), "hand-back before control");
+        }
+    }
+
+    #[test]
+    fn fan_control_that_comes_back_while_recovery_is_pending_is_yielded_to() {
+        let mut run = held_back(false);
+        run.board().reconcile_bus_busy = true;
+        for _ in 0..3 {
+            run.board().fan_control = false;
+            assert_eq!(run.tick().state(), EngineState::Starting);
+            run.board().fan_control = true;
+            assert!(run.tick().message().starts_with("Fan Control is running"));
+            assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
+        }
+        assert!(run.ops().is_empty());
+    }
+
+    #[test]
+    fn a_user_pause_outlasts_fan_control_and_pending_recovery() {
+        for scan_failed in [false, true] {
+            // Paused while Fan Control or the scan held control back, and after that was over.
+            for gone_first in [false, true] {
+                let mut run = held_back(scan_failed);
+                run.board().reconcile_bus_busy = true;
+                if gone_first {
+                    fan_control_gone(&mut run);
+                    run.tick();
+                    assert_eq!(run.daemon.mode(), Mode::Starting);
+                }
+                run.daemon.request(Request::Pause, run.now());
+                fan_control_gone(&mut run);
+                for busy in [true, false] {
+                    run.board().reconcile_bus_busy = busy;
+                    for _ in 0..12 {
+                        run.tick();
+                        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::User));
+                    }
+                }
+                assert_eq!(run.ops(), vec![Op::Release(6)], "only the recorded header's hand-back");
+            }
+        }
     }
 
     #[test]

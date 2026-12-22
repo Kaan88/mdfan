@@ -250,7 +250,12 @@ pub struct Daemon<B: Board> {
     /// or a missing reading says nothing about the card having cooled.
     gpu_hot: bool,
     gpu_checked: bool,
+    /// A GPU fan may be under manual control: a hand-back is due once no duty is wanted.
     gpu_pending: bool,
+    /// The last GPU command was not confirmed: no duty is sent before a confirmed hand-back.
+    gpu_blocked: bool,
+    /// What the window and the tray show. Kept through the hand-backs between failing duties,
+    /// until a duty succeeds or none is wanted.
     gpu_error: Option<String>,
     config: Config,
     tray_samples: Vec<crate::tray::numbers::Sample>,
@@ -378,6 +383,7 @@ impl<B: Board> Daemon<B> {
             gpu_hot: false,
             gpu_checked: false,
             gpu_pending: false,
+            gpu_blocked: false,
             gpu_error: None,
             config,
             tray_samples: Vec::new(),
@@ -960,14 +966,22 @@ impl<B: Board> Daemon<B> {
                 }
             }
         }
-        if !self.gpu_pending && duty.is_none() { return true; }
+        if !self.gpu_pending && duty.is_none() {
+            self.gpu_error = None;
+            return true;
+        }
+        let wanted = duty.is_some();
         // Never resume manual writes while a previous restore is unconfirmed.
-        let duty = duty.filter(|_| self.gpu_error.is_none());
+        let duty = duty.filter(|_| !self.gpu_blocked);
         self.gpu_pending = true;
+        self.gpu_blocked = true; // until this command is confirmed
         match self.board.gpu_fans(duty) {
             Ok(()) => {
                 self.gpu_pending = duty.is_some();
-                self.gpu_error = None;
+                self.gpu_blocked = false;
+                if duty.is_some() || !wanted {
+                    self.gpu_error = None;
+                }
                 true
             }
             Err(e) => {
@@ -1284,6 +1298,8 @@ mod tests {
         gpu_commands: Vec<Option<u8>>,
         check_release_order: bool,
         gpu_offline: bool,
+        /// Every duty is refused for this reason; hand-backs still work.
+        gpu_refuses: Option<&'static str>,
         gpu_waits: u32,
         fan_control: bool,
         scan_fails_after: Option<u32>,
@@ -1343,6 +1359,7 @@ mod tests {
                 assert_eq!(self.manual, 0, "release the motherboard before waiting on a GPU helper");
             }
             self.gpu_commands.push(duty);
+            if let Some(why) = self.gpu_refuses.filter(|_| duty.is_some()) { return Err(why.into()); }
             if duty.is_none() && self.gpu_waits > 0 {
                 self.gpu_waits -= 1;
                 return Err("waiting for the GPU worker".into());
@@ -1561,6 +1578,141 @@ mod tests {
         assert_eq!(gpu_duty_at(&mut run, 74.0), Some(84), "released until 75 °C again");
         assert_eq!(gpu_duty_at(&mut run, 75.0), Some(100));
         assert_eq!(gpu_duty_at(&mut run, 45.0), None, "0% is still the card's own Fan Stop");
+    }
+
+    const REFUSED: &str = "unexpected NVIDIA fan control policy";
+
+    /// Control with the graphics curve assigned at 65 °C, every duty refused for three ticks.
+    fn refused_gpu() -> Run {
+        let mut cfg = graphics_config();
+        cfg.nvidia_profile = Some("Graphics".into());
+        let mut run = Run::with_config(cfg, Fake { gpu: Some(65.0), gpu_refuses: Some(REFUSED), ..warm() });
+        run.ticks(3);
+        run
+    }
+
+    fn shows_gpu_error(run: &mut Run) -> bool {
+        let shown = run.tick().message().contains("NVIDIA");
+        assert_eq!(run.daemon.tray_text().contains("NVIDIA"), shown, "the tray and the window agree");
+        shown
+    }
+
+    #[test]
+    fn a_refused_gpu_command_stays_visible_and_is_logged_once() {
+        let mut run = refused_gpu();
+        for n in 1..=12 {
+            assert!(shows_gpu_error(&mut run), "tick {n}");
+        }
+        assert_eq!(logged("NVIDIA fan control"), 1);
+        assert!(run.board().gpu_commands.contains(&Some(60)), "still tried");
+        assert!(run.board().gpu_commands.windows(2).all(|pair| pair[0].is_none() || pair[1].is_none()), "a hand-back between two attempts");
+        run.board().gpu_refuses = Some("fan set changed");
+        run.ticks(12);
+        assert!(run.tick().message().contains("fan set changed"));
+        assert_eq!(logged("NVIDIA fan control"), 2, "the new reason, once");
+        // A duty that succeeds clears it.
+        run.board().gpu_refuses = None;
+        run.ticks(2);
+        assert_eq!(run.board().gpu_commands.last(), Some(&Some(60)));
+        assert!(!shows_gpu_error(&mut run));
+    }
+
+    #[test]
+    fn a_gpu_error_does_not_outlive_the_wish_for_a_duty() {
+        type Step = fn(&mut Run);
+        let ends: [(&str, Step); 5] = [
+            ("0% on the curve", |run| run.board().gpu = Some(45.0)),
+            ("missing reading", |run| run.board().gpu = None),
+            ("curve unassigned", |run| run.daemon.apply_config(Ok((graphics_config(), 1, Name::default())))),
+            ("pause", |run| run.daemon.request(Request::Pause, run.now())),
+            ("Fan Control", |run| run.board().fan_control = true),
+        ];
+        for (label, end) in ends {
+            // After a failed duty, and after the hand-back that follows it.
+            for extra in 0..2 {
+                let mut run = refused_gpu();
+                run.ticks(extra);
+                assert!(run.daemon.gpu_error.is_some(), "{label}, {extra}: shown before");
+                end(&mut run);
+                run.tick(); // the hand-back, where one is still due
+                assert!(!shows_gpu_error(&mut run), "{label}, {extra}");
+                assert_eq!(run.board().gpu_commands.last(), Some(&None), "{label}, {extra}");
+                assert!(!run.daemon.gpu_pending && run.daemon.gpu_error.is_none(), "{label}, {extra}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpu_worker_restart_clears_its_error_after_a_confirmed_hand_back() {
+        let mut cfg = graphics_config();
+        cfg.nvidia_profile = Some("Graphics".into());
+        let mut run = Run::with_config(cfg, Fake { gpu: Some(65.0), ..warm() });
+        run.ticks(2);
+        run.board().gpu = None;
+        run.board().gpu_offline = true;
+        run.ticks(3);
+        assert!(shows_gpu_error(&mut run));
+        assert!(run.daemon.gpu_pending, "the hand-back is unconfirmed");
+        // Readings are back before the hand-back is confirmed: still only hand-backs.
+        run.board().gpu = Some(65.0);
+        run.board().gpu_commands.clear();
+        run.ticks(2);
+        assert_eq!(run.board().gpu_commands, [None, None]);
+        run.board().gpu_offline = false;
+        assert!(shows_gpu_error(&mut run), "until a duty succeeds");
+        assert!(!shows_gpu_error(&mut run));
+        assert_eq!(run.board().gpu_commands, [None, None, None, Some(60)]);
+        assert_eq!(logged("NVIDIA fan control"), 1);
+    }
+
+    #[test]
+    fn suspend_and_shutdown_confirm_the_hand_back_after_a_refused_duty() {
+        for extra in 0..2 {
+            let mut run = refused_gpu();
+            run.ticks(extra);
+            assert!(run.daemon.gpu_error.is_some(), "{extra}");
+            run.daemon.request(Request::Suspending, run.now());
+            assert_eq!(run.board().gpu_commands.last(), Some(&None));
+            assert!(!run.daemon.gpu_pending && run.daemon.gpu_error.is_none(), "{extra}");
+            assert!(!run.tick().message().contains("NVIDIA"));
+            let mut run = refused_gpu();
+            run.ticks(extra);
+            let block = *run.daemon.shutdown("test");
+            assert_eq!(run.board().gpu_commands.last(), Some(&None));
+            assert!(!run.daemon.gpu_pending);
+            assert!(!block.message().contains("NVIDIA"), "{}", block.message());
+        }
+    }
+
+    /// Every sequence of five requests, each wanting a duty or none, where the board accepts
+    /// everything, refuses duties or is offline.
+    #[test]
+    fn no_gpu_duty_follows_a_failure_without_a_confirmed_hand_back_between() {
+        const STEPS: u32 = 5;
+        for sequence in 0..6usize.pow(STEPS) {
+            let mut run = Run::new(warm());
+            let mut unconfirmed = false;
+            let mut rest = sequence;
+            for step in 0..STEPS {
+                let (wanted, outcome) = (rest % 2 == 1, rest / 2 % 3);
+                rest /= 6;
+                run.board().gpu_refuses = (outcome == 1).then_some(REFUSED);
+                run.board().gpu_offline = outcome == 2;
+                run.board().gpu_commands.clear();
+                let succeeded = run.daemon.set_gpu(wanted.then_some(60));
+                let sent = std::mem::take(&mut run.board().gpu_commands);
+                let context = format!("sequence {sequence}, step {step}: {sent:?}");
+                assert!(sent.len() <= 1, "{context}");
+                assert!(!unconfirmed || sent == [None], "only a hand-back after a failure: {context}");
+                if !sent.is_empty() {
+                    unconfirmed = !succeeded;
+                }
+                assert!(!unconfirmed || run.daemon.gpu_pending, "{context}");
+                // Shown from a failure until a duty succeeds, or a hand-back does and no duty is wanted.
+                let cleared = !unconfirmed && (!wanted || sent == [Some(60)]);
+                assert_eq!(run.daemon.gpu_error.is_none(), cleared, "{context}");
+            }
+        }
     }
 
     #[test]

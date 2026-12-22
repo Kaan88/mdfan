@@ -21,6 +21,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Show NVIDIA fan control errors in full instead of cutting them to their first four letters. Built and unit-tested, not run on hardware.
 - Resume control by itself once headers left by an earlier run are confirmed on BIOS control, instead of staying paused after **Resume**. Built and unit-tested, not run on hardware.
 - Follow the current temperature at once on NVIDIA fans after sleep, a pause or Fan Control, instead of easing in from the speed before the break. Built and unit-tested, not run on hardware.
+- Keep a lasting NVIDIA fan control error on screen instead of flickering, and log it once instead of every other reading. Built and unit-tested, not run on hardware.
 
 ## 0.4.0 - 2026-12-17
 

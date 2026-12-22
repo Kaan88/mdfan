@@ -7,16 +7,6 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 
 | ID | Improvement | Size |
 |---|---|---|
-| Q1 | Ask before Esc, Back, another page or closing the window ends a running suite. | S |
-| Q2 | Show overall progress and time left, and notify when the suite finishes. | S |
-| Q3 | Accept the AI's whole reply and extract its single JSON block. Refuse a reply with more than one. | S |
-| Q4 | Show missing tools before the run, such as "Blender not found: GPU render will be skipped". | S |
-| Q5 | Add Quick, Standard and Thorough presets above the timing controls. | S |
-| Q6 | Name the affected fans in each proposal. | S |
-| Q7 | Replace the click-to-cycle noise button with visible Quiet, Audible and Loud choices. | S |
-| Q8 | Label an unset stop limit "Off (hardware protection only)" and make turning it on obvious. | S |
-| Q9 | Repeat + and − while they are held. | S |
-| Q10 | In Configurations, mark the active entry and explain why Switch or Delete is disabled. | S |
 | Q11 | Add **Save and switch**, then **Run same test**, to the preview. | M |
 | Q12 | Show previous and current results with the difference in one table. | M |
 | Q13 | Add **Retry this load** and **Continue suite** after a skip or failure. | M |

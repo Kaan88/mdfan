@@ -17,6 +17,17 @@ Each release's section below is published as its GitHub release notes. The relea
 - Let AI tuning proposals raise duty at 75 °C and above. Those points still cannot be lowered.
 - Let AI tuning change a curve when a fan's stop threshold is below its minimum duty and so has no effect.
 - Say in the AI tuning window and prompt when no curve point can be lowered or raised, and why.
+- Ask before Escape, Back, another page, closing the window or an import stops a running AI tuning suite. It keeps recording while the question is open.
+- Show which AI tuning load is running and about how long the suite still takes. The taskbar button flashes when the suite ends while the window is in the background.
+- Accept the AI's whole reply in **Preview reply** and find its JSON block. A reply with more than one block is refused.
+- Say before an AI tuning run which chosen loads will be skipped because Rust, Blender or a GPU reading is missing.
+- Add Quick, Standard and Thorough time presets to the AI tuning options.
+- Name the affected fans in each AI tuning proposal. Your fan names stay out of the prompt.
+- Rate noise with visible **Quiet**, **Audible** and **Loud** buttons. Choosing a rating again clears it.
+- Give each AI tuning stop limit its own switch and show an unset one as "Off (hardware protection only)".
+- Repeat − and + in the AI tuning options while they are held.
+- Mark the active entry in **Configurations** and explain why **Switch** or **Delete** is unavailable.
+- Offer **Pause** in the window while the engine is still starting, also when it waits for headers left by an earlier run after **Resume**.
 - Stop NVIDIA fans surging when the card settles around 75 °C: full speed now holds until it cools to 70 °C. Built and unit-tested, not run on hardware.
 - Show NVIDIA fan control errors in full instead of cutting them to their first four letters. Built and unit-tested, not run on hardware.
 - Resume control by itself once headers left by an earlier run are confirmed on BIOS control, instead of staying paused after **Resume**. Built and unit-tested, not run on hardware.

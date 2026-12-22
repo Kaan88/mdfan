@@ -270,7 +270,7 @@ plateaus there, compare completed_units per second, treat cooling as already ins
 that load, and do not propose lower duties for it.
 Completed units are compiled libraries, CPU frames, or fixed blocks of render samples for the GPU
 render and Combined loads. Never compare them between different loads. Combined
-reports about every 15 seconds, so small differences there mean nothing. Combined is not a game.
+reports about every 15 seconds, so differences there of up to 15 / measure_seconds of the count mean nothing. Combined is not a game.
 Window observations, not every engine tick. CPU, GPU and input_c are Celsius; duty is
 commanded percent. swing_per_min is total absolute sample change per minute. Null means
 unavailable. Noise is subjective. RPM and duty are not sound levels. No fan calibration

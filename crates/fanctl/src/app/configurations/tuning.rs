@@ -438,8 +438,12 @@ impl FanApp {
                     session.round.complete = true;
                     // A repeat that measured too little never costs a usable suite.
                     if !session.round.ready() && session.before.as_ref().is_some_and(Round::ready) {
-                        let why = session.round.skipped.iter().flatten();
-                        let why = why.copied().find(|&s| s != options::OFF);
+                        // Name a load the earlier suite did measure: it lacked the others too.
+                        let had = session.before.iter().flat_map(|b| &b.results);
+                        let why = had
+                            .zip(session.round.skipped)
+                            .filter_map(|(had, skip)| had.as_ref().and(skip))
+                            .find(|&s| s != options::OFF);
                         session.notice = format!(
                             "The repeat is missing required loads{}. Showing the earlier results.",
                             why.map_or_else(String::new, |s| format!(" ({s})"))

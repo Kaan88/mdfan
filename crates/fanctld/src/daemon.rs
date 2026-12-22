@@ -460,8 +460,11 @@ impl<B: Board> Daemon<B> {
                 self.history_custom_changed |= self.config.sensors != config.sensors;
                 self.history_labels_dirty = true;
                 self.engine.reconfigure(&config);
-                self.set_gpu(None);
                 self.gpu_curve = gpu_curve(&config);
+                // Still assigned: the next tick sends its duty, or retries a hand-back.
+                if self.gpu_curve.is_none() {
+                    self.set_gpu(None);
+                }
                 self.block.config_revision = named_revision(config.revision(), name.as_str());
                 self.config = config;
                 self.config_mtime = mtime;
@@ -1663,6 +1666,50 @@ mod tests {
         assert!(!shows_gpu_error(&mut run));
         assert_eq!(run.board().gpu_commands, [None, None, None, Some(60)]);
         assert_eq!(logged("NVIDIA fan control"), 1);
+    }
+
+    #[test]
+    fn a_reload_hands_back_the_gpu_only_when_its_curve_is_unassigned() {
+        let (mut run, mut cfg) = hot_gpu();
+        run.board().gpu_commands.clear();
+        cfg.channels[0].name = "Renamed".into();
+        run.daemon.apply_config(Ok((cfg, 1, Name::default())));
+        run.tick();
+        assert_eq!(run.board().gpu_commands, [Some(100)]);
+        run.daemon.apply_config(Ok((graphics_config(), 2, Name::default())));
+        assert_eq!(run.board().gpu_commands, [Some(100), None], "at once, not at the next tick");
+        assert!(!run.daemon.gpu_pending);
+    }
+
+    #[test]
+    fn a_reload_leaves_an_unconfirmed_gpu_hand_back_to_the_next_tick() {
+        type Step = fn(&mut Run);
+        let states: [(&str, Step); 4] = [
+            ("controlling", |_| ()),
+            ("paused", |run| run.daemon.request(Request::Pause, run.now())),
+            ("Fan Control", |run| { run.board().fan_control = true; run.tick(); }),
+            ("suspended", |run| run.daemon.request(Request::Suspending, run.now())),
+        ];
+        for (label, enter) in states {
+            let (mut run, cfg) = hot_gpu();
+            run.board().gpu_offline = true;
+            run.tick();
+            enter(&mut run);
+            assert!(run.daemon.gpu_pending && run.daemon.gpu_error.is_some(), "{label}");
+            run.board().gpu_commands.clear();
+            run.daemon.apply_config(Ok((cfg, 1, Name::default())));
+            assert!(run.board().gpu_commands.is_empty(), "{label}");
+            assert!(run.daemon.gpu_pending && run.daemon.gpu_error.is_some(), "{label}: still owed");
+            run.tick();
+            assert_eq!(run.board().gpu_commands, [None], "{label}: retried");
+            run.board().gpu_offline = false;
+            run.tick();
+            assert_eq!(run.board().gpu_commands, [None, None], "{label}");
+            assert!(!run.daemon.gpu_pending, "{label}: confirmed");
+            run.tick();
+            let after: &[Option<u8>] = if label == "controlling" { &[None, None, Some(100)] } else { &[None, None] };
+            assert_eq!(run.board().gpu_commands, after, "{label}: a duty only under control");
+        }
     }
 
     #[test]

@@ -14,6 +14,9 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 | F5 | Keep finished results until a new run completes. | Cancel or an error restores the previous round. | S |
 | F6 | One bad `[tuning]` value must not reset other window preferences. | An out-of-range or mistyped value resets only that table. | S |
 | F7 | Close the test gaps. | Tests check the worker time limit, every sensor kind in the 100 °C check, and a repeat with different timing. | S |
+| F11 | Let the AI raise duty at 75 °C and above. | Those points accept increases within the usual step, never reductions. Prompt and validator share the rule, and the every-duty test covers it. Pump, dual-purpose and 100% points stay locked. | S |
+| F12 | Ignore stop thresholds that cannot trigger. | A header whose minimum duty is above its stop threshold no longer locks its whole curve. A threshold that can stop the fan still does. | S |
+| F13 | Say when a goal is not possible. | Before the prompt is copied, the window says when no point can be lowered or raised, and why. The prompt says the same. | S |
 
 ## Next: engine fixes
 
@@ -73,7 +76,7 @@ Not ordered yet:
 
 ## Hardware checks still open
 
-- A full AI tuning suite
+- An AI tuning proposal saved, switched to and compared with a repeat run
 - Restarting a fan from 0 RPM
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
 - Upgrade to 0.4.0 and uninstall

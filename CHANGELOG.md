@@ -17,6 +17,9 @@ Each release's section below is published as its GitHub release notes. The relea
 - Let AI tuning proposals raise duty at 75 °C and above. Those points still cannot be lowered.
 - Let AI tuning change a curve when a fan's stop threshold is below its minimum duty and so has no effect.
 - Say in the AI tuning window and prompt when no curve point can be lowered or raised, and why.
+- Stop NVIDIA fans surging when the card settles around 75 °C: full speed now holds until it cools to 70 °C. Built and unit-tested, not run on hardware.
+- Show NVIDIA fan control errors in full instead of cutting them to their first four letters. Built and unit-tested, not run on hardware.
+- Resume control by itself once headers left by an earlier run are confirmed on BIOS control, instead of staying paused after **Resume**. Built and unit-tested, not run on hardware.
 
 ## 0.4.0 - 2026-12-17
 

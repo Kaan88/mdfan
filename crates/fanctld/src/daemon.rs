@@ -194,7 +194,8 @@ pub enum Pause {
 pub enum Mode {
     Unsupported,
     AwaitingConfig,
-    /// Waiting for the first eligible control tick.
+    /// Waiting for the first eligible control tick, after a start or a Resume: not before every
+    /// header recorded by an earlier process is confirmed on BIOS control.
     Starting,
     Controlling,
     /// No fan taken; the engine still computes, so its values stay live.
@@ -230,11 +231,24 @@ fn gpu_curve(config: &Config) -> Option<Engine> {
     Some(Engine::new(&isolated))
 }
 
+/// From this GPU temperature its fans run at full duty whatever the curve says, until it falls to
+/// [`GPU_COOL`]: without the gap a card settling here would flip between the two every few ticks.
+const GPU_HOT: f32 = 75.0;
+const GPU_COOL: f32 = 70.0;
+
+fn gpu_hot(was: bool, temp: f32) -> bool {
+    temp >= GPU_HOT || (was && temp > GPU_COOL)
+}
+
 pub struct Daemon<B: Board> {
     board: B,
     description: Option<&'static BoardDescription>,
     engine: Engine,
     gpu_curve: Option<Engine>,
+    /// The GPU reached [`GPU_HOT`] and has not been read at [`GPU_COOL`] or below since. It
+    /// follows valid readings in every mode, and nothing else clears it: a reload, a pause, sleep
+    /// or a missing reading says nothing about the card having cooled.
+    gpu_hot: bool,
     gpu_checked: bool,
     gpu_pending: bool,
     gpu_error: Option<String>,
@@ -243,6 +257,8 @@ pub struct Daemon<B: Board> {
     config_mtime: u64,
     config_error: Option<String>,
     mode: Mode,
+    /// [`Mode::Starting`] was entered by a Resume; "resumed" is logged once it takes control.
+    resuming: bool,
     suspended: bool,
     started: Instant,
     /// The BIOS default of each taken header; `Some` means taken.
@@ -359,6 +375,7 @@ impl<B: Board> Daemon<B> {
             description,
             engine: Engine::with_headers(&config, Some(headers)),
             gpu_curve: gpu_curve(&config),
+            gpu_hot: false,
             gpu_checked: false,
             gpu_pending: false,
             gpu_error: None,
@@ -367,6 +384,7 @@ impl<B: Board> Daemon<B> {
             config_mtime,
             config_error,
             mode,
+            resuming: false,
             suspended: false,
             started: now,
             saved: [const { None }; CHANNEL_COUNT],
@@ -473,6 +491,7 @@ impl<B: Board> Daemon<B> {
                 if self.mode != Mode::Paused(Pause::User) {
                     let failures = self.release_all(now);
                     self.mode = Mode::Paused(Pause::User);
+                    self.resuming = false;
                     (self.log)(&format!("paused: {failures} unconfirmed hand-backs"));
                 }
             }
@@ -481,9 +500,14 @@ impl<B: Board> Daemon<B> {
                     let running = self.board.fan_control_running();
                     if running != Some(false) {
                         self.yield_to_fan_control(now, running);
-                    } else {
+                    } else if self.may_control() {
                         self.take_control();
                         (self.log)("resumed");
+                    } else {
+                        // The tick keeps checking the records and takes control after that.
+                        self.mode = Mode::Starting;
+                        self.resuming = true;
+                        (self.log)("resume requested: taking the fans once the headers recorded by an earlier process are confirmed on BIOS control");
                     }
                 }
             }
@@ -586,6 +610,7 @@ impl<B: Board> Daemon<B> {
     fn yield_to_fan_control(&mut self, now: Instant, running: Option<bool>) {
         self.release_all(now);
         self.mode = Mode::Paused(if running.is_some() { Pause::FanControl } else { Pause::ScanFailed });
+        self.resuming = false; // control returns by itself, with its own log line
         (self.log)(if running.is_some() { "Fan Control detected: yielding the fans" }
             else { "Process scan incomplete: yielding the fans until absence can be verified" });
     }
@@ -650,11 +675,12 @@ impl<B: Board> Daemon<B> {
 
         let inputs = Inputs { cpu_package: self.board.cpu_temp(), gpu_core: self.board.gpu_temp(now) };
         if self.mode == Mode::Starting && self.may_control() {
-            if !self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE) {
+            let resuming = std::mem::take(&mut self.resuming);
+            if !resuming && !self.config.reads_source(fanctl_core::config::SOURCE_GPU_CORE) {
                 (self.log)("the config reads no GPU temperature; taking the fans at once");
             }
             self.take_control();
-            (self.log)("controlling");
+            (self.log)(if resuming { "resumed" } else { "controlling" });
         }
         let elapsed = now.duration_since(self.started);
         let snapshot = self.board.snapshot();
@@ -700,11 +726,15 @@ impl<B: Board> Daemon<B> {
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
-        let gpu_duty = match (&mut self.gpu_curve, inputs.gpu_core) {
-            (Some(curve), Some(t)) if self.mode == Mode::Controlling && (1.0..=110.0).contains(&t) => {
+        let gpu_temp = inputs.gpu_core.filter(|t| (1.0..=110.0).contains(t));
+        if let Some(t) = gpu_temp {
+            self.gpu_hot = gpu_hot(self.gpu_hot, t);
+        }
+        let gpu_duty = match (&mut self.gpu_curve, gpu_temp) {
+            (Some(curve), Some(_)) if self.mode == Mode::Controlling => {
                 let cmd = curve.tick(elapsed.as_secs_f64(), &inputs).channels[0];
                 // Never hold a low manual command through a hot reading or sensor loss.
-                if t >= 75.0 { Some(100) } else { cmd.applied_duty.filter(|d| *d != 0) }
+                if self.gpu_hot { Some(100) } else { cmd.applied_duty.filter(|d| *d != 0) }
             }
             _ => None,
         };
@@ -1130,7 +1160,8 @@ impl<B: Board> Daemon<B> {
             Mode::AwaitingConfig => (EngineState::Failed, format!("Configuration unavailable. mdfan controls no fan; {} {}",
                 bios, self.config_error.as_deref().unwrap_or("Waiting for a valid configuration."))),
             Mode::Starting => (EngineState::Starting, match &self.recovery {
-                Recovery::Waiting(why) => format!("Checking headers recorded by an earlier process: {why}. No manual writes until then."),
+                Recovery::Waiting(why) => format!("Checking headers recorded by an earlier process: {why}. No manual writes until then.{}",
+                    if self.gpu_pending { " NVIDIA automatic control unconfirmed; retrying." } else { "" }),
                 _ => "Waiting for the first control tick".into(),
             }),
             Mode::Controlling => match (&self.config_error, recent_error) {
@@ -1486,8 +1517,8 @@ mod tests {
         assert_eq!(run.board().gpu_commands, [Some(60)]);
     }
 
-    #[test]
-    fn nvidia_is_opt_in_and_yields_on_stop_loss_pause_sleep_and_competing_writer() {
+    /// A GPU curve that is off at 45 °C, 60% at 65 °C and 100% from 80 °C; not yet assigned.
+    fn graphics_config() -> Config {
         let mut cfg = Config::generic();
         let mut gpu = cfg.profiles[0].clone();
         gpu.name = "Graphics".into();
@@ -1495,6 +1526,81 @@ mod tests {
         gpu.function = Default::default();
         gpu.speed_profile = vec![(45.0, 0), (65.0, 60), (80.0, 100)];
         cfg.profiles.push(gpu);
+        cfg
+    }
+
+    /// Control with the graphics curve assigned, already at 76 °C and full duty.
+    fn hot_gpu() -> (Run, Config) {
+        let mut cfg = graphics_config();
+        cfg.nvidia_profile = Some("Graphics".into());
+        cfg.validate().unwrap();
+        let mut run = Run::with_config(cfg.clone(), warm());
+        assert_eq!(gpu_duty_at(&mut run, 74.0), Some(84), "the curve decides on the way up");
+        assert_eq!(gpu_duty_at(&mut run, 76.0), Some(100));
+        (run, cfg)
+    }
+
+    /// Ticks once at this GPU temperature and returns the duty commanded last.
+    fn gpu_duty_at(run: &mut Run, temp: impl Into<Option<f32>>) -> Option<u8> {
+        run.board().gpu = temp.into();
+        run.tick();
+        *run.board().gpu_commands.last().unwrap()
+    }
+
+    #[test]
+    fn a_gpu_settling_around_75_degrees_holds_full_duty_until_70() {
+        let (mut run, _) = hot_gpu();
+        for temp in [74.0, 75.0, 74.0, 73.0, 75.0, 71.0, 70.5] {
+            assert_eq!(gpu_duty_at(&mut run, temp), Some(100), "{temp} °C");
+        }
+        assert_eq!(gpu_duty_at(&mut run, 70.0), Some(73), "the curve again");
+        assert_eq!(gpu_duty_at(&mut run, 74.0), Some(84), "released until 75 °C again");
+        assert_eq!(gpu_duty_at(&mut run, 75.0), Some(100));
+        assert_eq!(gpu_duty_at(&mut run, 45.0), None, "0% is still the card's own Fan Stop");
+    }
+
+    #[test]
+    fn a_missing_gpu_reading_hands_back_and_the_hold_continues_when_it_returns() {
+        let (mut run, _) = hot_gpu();
+        for missing in [None, Some(0.0), Some(120.0), Some(f32::NAN)] {
+            assert_eq!(gpu_duty_at(&mut run, missing), None, "{missing:?}: automatic at once");
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "after {missing:?}");
+        }
+        gpu_duty_at(&mut run, None);
+        assert_eq!(gpu_duty_at(&mut run, 70.0), Some(73));
+    }
+
+    #[test]
+    fn reload_reassignment_pause_and_sleep_neither_drop_the_gpu_hold_nor_make_it_bounce() {
+        let (mut run, cfg) = hot_gpu();
+        for mtime in 1..=5 {
+            run.daemon.apply_config(Ok((cfg.clone(), mtime, Name::default())));
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "reload {mtime}");
+        }
+        // The curve is unassigned and assigned again.
+        run.daemon.apply_config(Ok((graphics_config(), 6, Name::default())));
+        assert_eq!(gpu_duty_at(&mut run, 72.0), None);
+        run.daemon.apply_config(Ok((cfg, 7, Name::default())));
+        assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100));
+        for (stop, resume) in [(Request::Pause, Request::Resume), (Request::Suspending, Request::ResumedFromSleep)] {
+            run.daemon.request(stop, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), None, "{stop:?} hands back");
+            run.daemon.request(resume, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "after {resume:?}");
+        }
+        // Readings are followed while paused: a card that cooled there starts on its curve, and
+        // one that got hot there starts at full duty.
+        for (paused_at, after) in [(65.0, Some(79)), (80.0, Some(100))] {
+            run.daemon.request(Request::Pause, run.now());
+            assert_eq!(gpu_duty_at(&mut run, paused_at), None);
+            run.daemon.request(Request::Resume, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), after, "paused at {paused_at} °C");
+        }
+    }
+
+    #[test]
+    fn nvidia_is_opt_in_and_yields_on_stop_loss_pause_sleep_and_competing_writer() {
+        let mut cfg = graphics_config();
         let mut off = Run::with_config(cfg.clone(), warm());
         off.tick();
         assert!(off.board().gpu_commands.is_empty());
@@ -2613,6 +2719,144 @@ mod tests {
         assert_eq!(run.tick().state(), EngineState::Running);
         assert_eq!(run.daemon.mode(), Mode::Controlling);
         assert_eq!(logged("recorded headers confirmed on BIOS control"), 1);
+    }
+
+    /// Paused by the user while SYS_FAN5, recorded by an earlier process, is still unconfirmed.
+    fn paused_with_recovery_pending(fake: Fake) -> Run {
+        let mut run = Run::new(Fake { recorded: 1 << 6, manual: 1 << 6, ..fake });
+        run.tick();
+        run.daemon.request(Request::Pause, run.now());
+        run.tick();
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::User));
+        run
+    }
+
+    #[test]
+    fn resume_during_recovery_takes_control_once_it_is_confirmed_and_not_before() {
+        // The check is deferred (a busy bus), or it ran and could not confirm the header.
+        let pending: [(Fake, EngineState); 2] = [
+            (Fake { reconcile_bus_busy: true, ..warm() }, EngineState::Starting),
+            (Fake { reconcile_fails: 1 << 6, ..warm() }, EngineState::Failed),
+        ];
+        for (index, (fake, state)) in pending.into_iter().enumerate() {
+            let mut run = paused_with_recovery_pending(fake);
+            run.daemon.request(Request::Resume, run.now());
+            assert_eq!(logged("resumed"), index, "not resumed yet");
+            assert!(!matches!(run.daemon.mode(), Mode::Paused(_)), "the user pause is over");
+            for _ in 0..12 {
+                let status = run.tick();
+                assert_eq!(status.state(), state, "{}", status.message());
+                assert!(status.message().contains("No manual writes until then"), "{}", status.message());
+                assert!(status.channels.iter().all(|channel| channel.applied_duty.is_nan()));
+                assert!(!run.daemon.tray_text().contains("CPU"), "{}", run.daemon.tray_text());
+                // Nothing to identify with, and a second Resume changes nothing.
+                run.daemon.request(Request::Identify(0), run.now());
+                run.daemon.request(Request::Resume, run.now());
+            }
+            assert!(run.ops().is_empty(), "no write before recovery is confirmed");
+            assert_eq!(logged("resumed"), index);
+            run.board().reconcile_bus_busy = false;
+            run.board().reconcile_fails = 0;
+            run.ticks(5); // the next check
+            let ops = run.ops();
+            assert_eq!(ops.first(), Some(&Op::Release(6)), "{ops:?}");
+            assert!(ops.contains(&Op::Take(0)));
+            assert_eq!(run.daemon.mode(), Mode::Controlling);
+            assert_eq!(run.tick().state(), EngineState::Running);
+            assert_eq!(logged("resumed"), index + 1);
+        }
+    }
+
+    #[test]
+    fn resume_before_the_first_recovery_check_waits_for_it() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, manual: 1 << 6, ..warm() });
+        run.daemon.request(Request::Pause, run.now());
+        run.daemon.request(Request::Resume, run.now());
+        assert!(run.ops().is_empty());
+        assert_eq!(logged("resumed"), 0);
+        run.tick();
+        assert_eq!(run.ops().first(), Some(&Op::Release(6)));
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+        assert_eq!(logged("resumed"), 1);
+    }
+
+    #[test]
+    fn a_second_pause_while_resuming_sticks_after_recovery_is_confirmed() {
+        let mut run = paused_with_recovery_pending(Fake { reconcile_bus_busy: true, ..warm() });
+        run.daemon.request(Request::Resume, run.now());
+        run.ticks(2);
+        assert_eq!(run.daemon.mode(), Mode::Starting);
+        run.daemon.request(Request::Pause, run.now());
+        run.board().reconcile_bus_busy = false;
+        run.ticks(12);
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::User));
+        assert_eq!(run.ops(), vec![Op::Release(6)], "only the recorded header's hand-back");
+        assert_eq!(logged("resumed"), 0);
+        run.daemon.request(Request::Resume, run.now());
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+        assert_eq!(logged("resumed"), 1);
+    }
+
+    #[test]
+    fn fan_control_and_sleep_while_resuming_only_postpone_control() {
+        let mut run = paused_with_recovery_pending(Fake { reconcile_bus_busy: true, ..warm() });
+        run.daemon.request(Request::Resume, run.now());
+        run.daemon.request(Request::Suspending, run.now());
+        run.board().reconcile_bus_busy = false;
+        run.ticks(8);
+        assert!(run.ops().is_empty(), "nothing is touched while suspended");
+        run.board().reconcile_bus_busy = true;
+        run.daemon.request(Request::ResumedFromSleep, run.now());
+        run.ticks(6);
+        assert_eq!(run.daemon.mode(), Mode::Starting, "sleep does not bring the pause back");
+        run.board().fan_control = true;
+        run.tick();
+        assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
+        run.board().reconcile_bus_busy = false;
+        run.ticks(8);
+        assert!(run.ops().is_empty(), "nothing is touched while Fan Control runs");
+        run.board().fan_control = false;
+        run.ticks(6);
+        assert_eq!(run.ops().first(), Some(&Op::Release(6)));
+        assert_eq!(run.daemon.mode(), Mode::Controlling);
+    }
+
+    #[test]
+    fn failed_hand_backs_are_still_retried_while_resuming() {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.board().fail_restores = true;
+        run.daemon.request(Request::Pause, run.now());
+        // Forced: a header is only taken once recovery is clear, and it stays clear after that.
+        run.daemon.recovery = Recovery::Waiting("the bus is busy".into());
+        run.board().reconcile_bus_busy = true;
+        run.daemon.request(Request::Resume, run.now());
+        run.ops();
+        run.ticks(2);
+        assert!(run.daemon.is_taken(0));
+        run.board().fail_restores = false;
+        run.ticks(5); // the next retry
+        assert_eq!(run.daemon.mode(), Mode::Starting);
+        assert!(CONTROLLED.iter().all(|&channel| !run.daemon.is_taken(channel)));
+        assert!(run.ops().iter().all(|op| matches!(op, Op::Restore(..))));
+    }
+
+    #[test]
+    fn an_unconfirmed_nvidia_hand_back_stays_visible_and_retried_while_resuming() {
+        let mut run = Run::new(Fake { recorded: 1 << 6, reconcile_bus_busy: true, ..warm() });
+        run.board().gpu_recovery = Some(Err("card absent".into()));
+        run.daemon.request(Request::Pause, run.now());
+        run.daemon.request(Request::Resume, run.now());
+        run.board().gpu_recovery = Some(Err("card absent".into()));
+        let status = run.tick();
+        assert_eq!(status.state(), EngineState::Starting);
+        assert!(status.message().contains("NVIDIA automatic control unconfirmed"), "{}", status.message());
+        assert!(status.message().contains("the bus is busy"), "{}", status.message());
+        run.board().gpu_recovery = Some(Ok(Some(3)));
+        let status = run.tick();
+        assert!(!run.daemon.gpu_pending);
+        assert!(!status.message().contains("NVIDIA"), "{}", status.message());
+        assert!(run.board().gpu_commands.is_empty(), "no GPU command before recovery");
     }
 
     #[test]

@@ -8,6 +8,12 @@ Each release's section below is published as its GitHub release notes. The relea
 - Add **AI tuning → Options**: choose the workloads, warm-up, measurement and cooldown times, and optional stop limits. The choices are saved.
 - Keep an AI tuning run going when a derived sensor really reads 100 °C, instead of treating it as a missing reading.
 - Tell the AI how to read results from a throttling CPU or GPU, and record each measurement's warm-up time in the prompt.
+- Check that a repeat AI tuning run uses the previous run's workloads, times and tools before it starts. **Use previous options** sets them. The prompt now includes the cooldown.
+- Keep the PC awake while an AI tuning suite runs. The display can still turn off.
+- Continue an AI tuning suite through brief gaps in temperature or RPM readings instead of stopping at the first missed one.
+- End only the current load when it reaches your stop limit, then cool down and continue the suite.
+- Keep finished AI tuning results until a new suite completes. Cancelling or an error brings them back.
+- Reset only the AI tuning options when one of their saved values is invalid, not every window preference.
 
 ## 0.4.0 - 2026-12-17
 

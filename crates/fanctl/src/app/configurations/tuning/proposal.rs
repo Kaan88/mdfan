@@ -1,6 +1,7 @@
 //! Share only board-defined names and numeric IDs. The model can propose point edits,
 //! never a whole configuration. Prompt and validator use the same allowed ranges.
 use super::Round;
+use super::options::Options;
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::{Config, Curve, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE};
 use serde::Deserialize;
@@ -156,12 +157,18 @@ fn curves(cfg: &Config, board: &BoardDescription) -> Vec<Value> {
         .collect()
 }
 
+/// Allow-listed. Stop limits are the user's own and appear only as a skipped load.
+fn timing(options: &Options) -> Value {
+    json!({"warmup_seconds":options.warmup_seconds,"measure_seconds":options.measure_seconds,
+        "cooldown_seconds":options.cooldown_seconds})
+}
+
 pub(super) fn prompt(round: &Round, cfg: &Config, board: &BoardDescription) -> (String, String) {
     let data = json!({
         "mdfan":env!("CARGO_PKG_VERSION"),"schema":1,
         "board":board.name, "engine_interval_ms":cfg.poll_interval_ms,
-        "sensors":sensors(cfg), "curves":curves(cfg,board), "current":round.results,
-        "previous":round.parent.as_ref().map(|p| json!({"measurements":p.results,"edits_applied":p.edits})),
+        "sensors":sensors(cfg), "curves":curves(cfg,board), "timing":timing(&round.options), "current":round.results,
+        "previous":round.parent.as_ref().map(|p| json!({"timing":timing(&p.options),"measurements":p.results,"edits_applied":p.edits})),
         "skipped":round.skipped,
     });
     let mut hash = DefaultHasher::new();
@@ -182,8 +189,9 @@ Balanced: smooth needless changes without sacrificing sustained cooling.
 Cool: prioritize lower load temperatures over noise. Never stack alternatives.
 
 These are automated workloads, not verified utilization. Compare only matching workloads,
-warmup_seconds, durations and ambient conditions. Measurements exclude the warm-up.
-The user chooses the workloads; "Turned off in Options" is not a failure.
+timing and ambient conditions. Measurements exclude the warm-up. cooldown_seconds is the pause
+between workloads. The user chooses the workloads; "Turned off in Options" is not a failure.
+"Stopped at your limit" means the load reached a stop temperature the user chose.
 CPUs and GPUs throttle themselves near their limits, and this suite does not stop them there.
 A component held at its limit stops getting hotter while throughput falls. When a reading
 plateaus there, compare completed_units per second, treat cooling as already insufficient for

@@ -80,7 +80,7 @@ impl ConfigLayout {
         let row = y + 252.0;
         let w = (body.w - 40.0).min(420.0);
         if manager.tuning.open {
-            tuning::layout(&mut view, &manager.tuning);
+            tuning::layout(&mut view, app);
             return view;
         }
         if let Some(form) = &manager.form {

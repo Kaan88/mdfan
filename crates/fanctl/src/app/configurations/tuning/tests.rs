@@ -141,21 +141,20 @@ fn aborted_or_incomplete_work_is_not_a_baseline() {
     assert!(!r.ready());
     for bad in [
         StatusBlock { pid: 13, ..s },
-
-        StatusBlock {
-            cpu_package: f32::NAN,
-            ..s
-        },
-        StatusBlock {
-            gpu_core: f32::NAN,
-            ..s
-        },
         StatusBlock {
             unix_ms: 275_000,
             ..s
         },
     ] {
         assert!(run.push(&bad, &cfg, BOARD, &mut r.results).is_err());
+    }
+    // A missing reading is fatal once it outlasts a brief gap.
+    s.cpu_package = f32::NAN;
+    for n in 271..=274 {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        let result = run.push(&s, &cfg, BOARD, &mut r.results);
+        assert_eq!(result.is_err(), n == 274);
     }
     assert!(r.results[2].is_none());
 }
@@ -298,13 +297,14 @@ fn running_requires_clean_confirmed_status_and_stops_on_stall_or_switch() {
     app.tuning_shot(false);
     let original = app.status.unwrap();
     assert!(app.tune_ready().is_ok());
-    for mutation in 0..4 {
+    for mutation in 0..5 {
         let mut s = original;
         match mutation {
             0 => s.channels[1].stalled = 1,
             1 => s.channels[2].identify = 1,
             2 => s.config_revision = 0,
-            _ => s.channels[0].manual = 2,
+            3 => s.channels[0].manual = 0,
+            _ => s.channels[0].controlled = 0,
         }
         app.configurations.as_mut().unwrap().tuning.recording = Some(Recording::new(
             &original,
@@ -362,7 +362,7 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
     let mut bmp = mdshared_text::Bitmap::new(MIN_W as u32, MIN_H as u32);
     let mut gfx = Gfx::new();
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
-    for stage in 0..5 {
+    for stage in 0..6 {
         match stage {
             1 => app.tuning_shot(false),
             2 => app.tuning_shot(true),
@@ -371,15 +371,23 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
                 session.back();
                 session.round.parent = Some(Parent {
                     name: "Default".into(),
+                    options: Options::default(),
                     results: session.round.results.clone(),
                     edits: vec![],
                 });
             }
-            4 => app.tuning_options_shot(),
+            4 => app.settings.prefs.tuning.measure_seconds = 60,
+            5 => app.tuning_options_shot(),
             _ => {}
         }
         let layout = super::super::Layout::compute(&mut painter, &app, MIN_W, MIN_H);
         let mut seen = vec![];
+        assert_eq!(
+            layout
+                .rect_of(T::Tune(TuneAction::Match))
+                .is_some_and(|r| r.w > 0.),
+            stage == 4
+        );
         for t in layout.configurations.targets().filter(|t| t.is_button()) {
             let r = layout.rect_of(t).unwrap();
             assert!(r.bottom() <= MIN_H && r.right() <= MIN_W);
@@ -721,6 +729,26 @@ fn a_real_100_degree_reading_is_told_apart_from_a_missing_one() {
     // (sensor, CPU, GPU) whose true value is 100 °C.
     let real = [
         (mix(MixFunction::Max), 100., 60.),
+        (mix(MixFunction::Min), 100., 104.),
+        (mix(MixFunction::Delta), 130., 30.),
+        (mix(MixFunction::Subtract), 140., 40.),
+        (
+            SensorKind::ExponentialMovingAvg {
+                source: cpu(),
+                time_window_seconds: 10,
+            },
+            100.,
+            60.,
+        ),
+        (
+            SensorKind::Offset {
+                source: cpu(),
+                degrees: 25.,
+                proportional: true,
+            },
+            80.,
+            60.,
+        ),
         (mix(MixFunction::Avg), 105., 95.),
         (mix(MixFunction::Sum), 55., 45.),
         (
@@ -871,4 +899,452 @@ fn dual_purpose_headers_keep_their_physical_role_even_in_case_fan_mode() {
             .iter()
             .all(|p| p[3].is_null())
     );
+}
+
+/// One engine tick later, through the app as the window's timer drives it.
+fn feed(app: &mut FanApp, s: &mut StatusBlock, change: &dyn Fn(&mut StatusBlock)) {
+    s.tick += 1;
+    s.unix_ms += 1000;
+    let mut now = *s;
+    change(&mut now);
+    app.status = Some(now);
+    app.tick_tuning();
+}
+
+fn record_idle(app: &mut FanApp) -> StatusBlock {
+    let s = app.status.unwrap();
+    app.configurations.as_mut().unwrap().tuning.recording = Some(Recording::new(
+        &s,
+        &app.saved,
+        [Some(Task::Idle), None, None, None, None],
+        Options::default(),
+    ));
+    s
+}
+
+fn failed_snapshot(s: &mut StatusBlock) {
+    for c in &mut s.channels {
+        c.rpm_valid = 0;
+        c.manual = 2;
+    }
+}
+
+#[test]
+fn brief_missing_readings_drop_samples_and_longer_gaps_stop() {
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let gaps: [&dyn Fn(&mut StatusBlock); 4] = [
+        &|s| s.cpu_package = f32::NAN,
+        &|s| s.gpu_core = f32::NAN,
+        &|s| s.sensors[0].value = f32::NAN,
+        &failed_snapshot,
+    ];
+    let clean = app.status;
+    for (i, gap) in gaps.into_iter().enumerate() {
+        app.status = clean;
+        let mut s = record_idle(&mut app);
+        for _ in 0..3 {
+            feed(&mut app, &mut s, gap);
+            assert!(app.tuning_recording(), "{i}");
+        }
+        feed(&mut app, &mut s, &|_| {});
+        for _ in 0..3 {
+            feed(&mut app, &mut s, gap);
+            assert!(
+                app.tuning_recording(),
+                "{i}: a good reading restarts the count"
+            );
+        }
+        feed(&mut app, &mut s, gap);
+        assert!(!app.tuning_recording(), "{i}");
+        assert!(app.configurations.as_ref().unwrap().tuning.error.is_some());
+    }
+}
+
+#[test]
+fn a_gpu_worker_restart_is_a_gap_and_other_warnings_stop_at_once() {
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let clean = app.status;
+    let lost = |s: &mut StatusBlock| {
+        s.gpu_core = f32::NAN;
+        s.set_message("NVIDIA fan control: GPU worker lost; waiting for recovery");
+    };
+    app.saved.nvidia_profile = Some("CPU".into());
+    let mut s = record_idle(&mut app);
+    for _ in 0..3 {
+        feed(&mut app, &mut s, &lost);
+        assert!(app.tuning_recording());
+    }
+    feed(&mut app, &mut s, &|_| {});
+    assert!(app.tuning_recording());
+    for _ in 0..4 {
+        feed(&mut app, &mut s, &lost);
+    }
+    assert!(!app.tuning_recording());
+
+    app.status = clean;
+    let mut s = record_idle(&mut app);
+    feed(&mut app, &mut s, &|s| {
+        s.set_message("writing CPU_FAN failed")
+    });
+    assert!(!app.tuning_recording());
+    // Without NVIDIA control the same text is no part of a brief gap.
+    app.saved.nvidia_profile = None;
+    app.status = clean;
+    let mut s = record_idle(&mut app);
+    feed(&mut app, &mut s, &lost);
+    assert!(!app.tuning_recording());
+}
+
+#[test]
+fn slow_polls_survive_one_missed_tick_and_the_engine_recovery_after_it() {
+    for (poll, tolerated) in [(500, 7), (1000, 3), (2000, 2), (3500, 2), (5000, 2)] {
+        let mut cfg = Config::example();
+        cfg.poll_interval_ms = poll;
+        let mut s = block(&cfg);
+        let mut run = Recording::<Fake>::new(
+            &s,
+            &cfg,
+            [Some(Task::Idle), None, Some(Task::Native), None, None],
+            Options::default(),
+        );
+        let mut results = Results::default();
+        s.cpu_package = f32::NAN;
+        for missed in 1..=tolerated + 1 {
+            s.tick += 1;
+            s.unix_ms += u64::from(poll);
+            let result = run.push(&s, &cfg, BOARD, &mut results);
+            assert_eq!(
+                result.is_ok(),
+                missed <= tolerated,
+                "{poll} ms, {missed} missed"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_measurement_with_too_many_dropped_samples_is_refused() {
+    for (every, accepted) in [(10, true), (2, false)] {
+        let cfg = Config::example();
+        let mut s = block(&cfg);
+        let mut run = Recording::<Fake>::new(
+            &s,
+            &cfg,
+            [Some(Task::Idle), None, Some(Task::Native), None, None],
+            Options::default(),
+        );
+        let mut results = Results::default();
+        let mut outcome = Ok(false);
+        for n in 1..=245 {
+            s.tick = n;
+            s.unix_ms = n * 1000;
+            s.cpu_package = if n % every == 1 { f32::NAN } else { 45. };
+            outcome = run.push(&s, &cfg, BOARD, &mut results);
+            if outcome.is_err() {
+                break;
+            }
+        }
+        assert_eq!(outcome.is_ok(), accepted, "{outcome:?}");
+        assert_eq!(results[0].is_some(), accepted);
+    }
+}
+
+fn all_tasks() -> [Option<Task>; 5] {
+    [
+        Some(Task::Idle),
+        Some(Task::Rust("fake".into())),
+        Some(Task::Render("fake".into(), "CPU")),
+        Some(Task::Render("fake".into(), "GPU")),
+        Some(Task::Render("fake".into(), "MIXED")),
+    ]
+}
+
+/// Runs a whole suite with temperatures chosen from the load and whether it is cooling.
+fn limited_suite(cpu: impl Fn(usize, bool) -> f32) -> (Results, [Option<&'static str>; 5], u64) {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let options = Options {
+        cpu_limit_c: 90,
+        warmup_seconds: 30,
+        measure_seconds: 60,
+        ..Options::default()
+    };
+    let mut run = Recording::<Fake>::new(&s, &cfg, all_tasks(), options);
+    let mut results = Results::default();
+    for n in 1..5000 {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        s.cpu_package = cpu(run.load, run.cooling);
+        if run.push(&s, &cfg, BOARD, &mut results).unwrap() {
+            return (results, run.skipped, n);
+        }
+    }
+    panic!("the suite never ended");
+}
+
+#[test]
+fn a_stop_limit_ends_only_the_load_that_reached_it() {
+    let (results, skipped, _) =
+        limited_suite(|load, cooling| if load == 2 && !cooling { 91. } else { 60. });
+    assert_eq!(
+        results.each_ref().map(Option::is_some),
+        [true, true, false, true, true]
+    );
+    assert_eq!(
+        skipped,
+        [None, None, Some("Stopped at your limit"), None, None]
+    );
+}
+
+#[test]
+fn a_cpu_that_stays_at_the_limit_ends_the_suite_after_a_bounded_wait() {
+    let (results, skipped, seconds) = limited_suite(|load, _| if load < 2 { 60. } else { 91. });
+    // Load 2 never starts: the reading is still at the limit when its turn comes.
+    assert_eq!(
+        results.each_ref().map(Option::is_some),
+        [true, true, false, false, false]
+    );
+    assert!(
+        skipped[2..]
+            .iter()
+            .all(|s| *s == Some("Not started: at your limit"))
+    );
+    assert!(seconds < 90 * 2 + 30 * 2 + 310, "{seconds}");
+}
+
+#[test]
+fn file_and_board_sensors_report_a_real_100_and_a_missing_value_apart() {
+    use fanctl_core::config::{CustomSensor, SensorKind};
+    for kind in [
+        SensorKind::File { slot: 1 },
+        SensorKind::BoardTemperature { input: 1 },
+    ] {
+        let mut cfg = Config::generic();
+        cfg.sensors = vec![CustomSensor {
+            name: "Raw".into(),
+            kind,
+        }];
+        for p in &mut cfg.profiles {
+            p.sensor = "Raw".into();
+        }
+        let mut s = block(&cfg);
+        s.sensors[0].value = 100.;
+        assert!(measure::inputs_valid(&cfg, &s), "{:?}", cfg.sensors[0]);
+        s.sensors[0].value = f32::NAN;
+        assert!(!measure::inputs_valid(&cfg, &s), "{:?}", cfg.sensors[0]);
+    }
+}
+
+#[test]
+fn a_file_sensor_gap_is_bridged_although_the_engine_reports_it() {
+    use fanctl_core::config::SensorKind;
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    app.saved.sensors[0].kind = SensorKind::File { slot: 1 };
+    let mut s = record_idle(&mut app);
+    let gap = |s: &mut StatusBlock| {
+        s.sensors[0].value = f32::NAN;
+        s.set_message("File sensor unavailable or stale. Dependent curves request full duty.");
+    };
+    for missed in 1..=4 {
+        feed(&mut app, &mut s, &gap);
+        assert_eq!(app.tuning_recording(), missed < 4, "{missed}");
+    }
+}
+
+#[test]
+fn gap_warnings_match_the_text_the_engine_publishes() {
+    let daemon = include_str!("../../../../../fanctld/src/daemon.rs");
+    assert!(daemon.contains(&format!("format!(\"{}{{e}}\")", measure::GPU_WARNING)));
+    assert!(daemon.contains(&format!("set_message(\"{}", measure::FILE_WARNING)));
+}
+
+#[test]
+fn the_worker_gets_the_whole_phase_and_a_margin_as_its_time_limit() {
+    use std::time::Duration;
+    thread_local!(static LIMIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) });
+    struct Timed;
+    impl Runner for Timed {
+        fn start(_: Task, limit: Duration) -> Option<Self> {
+            LIMIT.set(limit);
+            Some(Self)
+        }
+        fn progress(&mut self) -> Option<u64> {
+            Some(1)
+        }
+    }
+    let cfg = Config::example();
+    for (warmup_seconds, measure_seconds) in [(60, 180), (0, 60), (600, 900)] {
+        let options = Options {
+            warmup_seconds,
+            measure_seconds,
+            cooldown_seconds: 0,
+            ..Options::default()
+        };
+        let mut s = block(&cfg);
+        let tasks = [Some(Task::Idle), None, Some(Task::Native), None, None];
+        let mut run = Recording::<Timed>::new(&s, &cfg, tasks, options);
+        let mut results = Results::default();
+        LIMIT.set(Duration::ZERO);
+        for n in 1..=options.phase_seconds() + 1 {
+            assert_eq!(LIMIT.get(), Duration::ZERO);
+            s.tick = n;
+            s.unix_ms = n * 1000;
+            run.push(&s, &cfg, BOARD, &mut results).unwrap();
+        }
+        assert_eq!(LIMIT.get().as_secs(), options.phase_seconds() + 30);
+    }
+}
+
+fn session(app: &mut FanApp) -> &mut Session {
+    &mut app.configurations.as_mut().unwrap().tuning
+}
+
+fn begin(app: &mut FanApp, tasks: [Option<Task>; 5]) -> Result<(), &'static str> {
+    let (s, cfg, options) = (
+        app.status.unwrap(),
+        app.saved.clone(),
+        app.settings.prefs.tuning,
+    );
+    session(app).begin(&s, &cfg, tasks, options)
+}
+
+#[test]
+fn a_repeat_must_use_the_source_loads_times_and_tools() {
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let source = Options {
+        cooldown_seconds: 45,
+        ..Options::default()
+    };
+    let s = session(&mut app);
+    s.round.options = source;
+    s.round.results[0].as_mut().unwrap().noise = "Loud";
+    s.round.parent = Some(Parent {
+        name: "Default".into(),
+        options: source,
+        results: s.round.results.clone(),
+        edits: vec![],
+    });
+    assert!(s.round.ready());
+    for change in [
+        |o: &mut Options| o.measure_seconds = 60,
+        |o: &mut Options| o.warmup_seconds = 0,
+        |o: &mut Options| o.cooldown_seconds = 30,
+        |o: &mut Options| o.rust_build = false,
+    ] {
+        // A finished run that measured something else is no repeat.
+        let mut other = source;
+        change(&mut other);
+        session(&mut app).round.options = other;
+        assert!(!session(&mut app).round.ready());
+        session(&mut app).round.options = source;
+
+        app.settings.prefs.tuning = other;
+        app.settings.prefs.tuning.cpu_limit_c = 95;
+        app.tune_action(TuneAction::Run);
+        assert!(!app.tuning_recording());
+        assert!(session(&mut app).error.is_some());
+        assert!(begin(&mut app, all_tasks()).is_err());
+        assert!(session(&mut app).round.ready(), "the results are untouched");
+
+        app.tune_action(TuneAction::Match);
+        let limited = Options {
+            cpu_limit_c: 95,
+            ..source
+        };
+        assert_eq!(app.settings.prefs.tuning, limited, "stop limits are kept");
+        assert!(!app.tune_enabled(TuneAction::Match));
+    }
+    for i in 1..5 {
+        let mut tasks = all_tasks();
+        tasks[i] = None;
+        let error = begin(&mut app, tasks).unwrap_err();
+        assert!(error.contains("previous run"), "{error}");
+        assert!(session(&mut app).round.ready());
+    }
+    let mut tasks = all_tasks();
+    tasks[2] = Some(Task::Native);
+    assert!(begin(&mut app, tasks).is_err(), "another renderer");
+    assert_eq!(begin(&mut app, all_tasks()), Ok(()));
+    let round = &session(&mut app).round;
+    assert!(round.options.differs(&source).is_none() && round.parent.is_some());
+
+    let cfg = app.saved.clone();
+    session(&mut app).abandon();
+    let (_, prompt) = proposal::prompt(&session(&mut app).round, &cfg, BOARD);
+    assert_eq!(prompt.matches("\"cooldown_seconds\":45").count(), 2);
+}
+
+#[test]
+fn old_results_and_the_power_request_survive_exactly_until_the_suite_ends() {
+    let held = || awake::HELD.get();
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let options = Options {
+        measure_seconds: 240,
+        ..Options::default()
+    };
+    let s = session(&mut app);
+    s.round.options = options;
+    s.round.skipped[1] = Some("Stable rustc not found");
+    s.round.results[4].as_mut().unwrap().noise = "Loud";
+    s.trial = Some("kept".into());
+    let key = s.round.key.clone();
+    let clean = app.status;
+    let restored = |app: &mut FanApp| {
+        assert_eq!(held(), 0);
+        let s = session(app);
+        assert!(s.recording.is_none() && s.before.is_none());
+        s.select(key.clone());
+        assert!(s.round.ready());
+        assert_eq!(s.round.options, options);
+        assert_eq!(s.round.skipped[1], Some("Stable rustc not found"));
+        assert_eq!(s.round.results[4].as_ref().unwrap().noise, "Loud");
+    };
+    for end in 0..5 {
+        app.status = clean;
+        begin(&mut app, all_tasks()).unwrap();
+        assert_eq!(held(), 1);
+        assert!(session(&mut app).round.results[0].is_none());
+        let mut s = clean.unwrap();
+        feed(&mut app, &mut s, &|_| {});
+        assert!(app.tuning_recording());
+        match end {
+            0 => app.tune_action(TuneAction::Cancel),
+            1 => feed(&mut app, &mut s, &|s| s.pid += 1),
+            2 => session(&mut app).select(("Other".into(), 1, BOARD.name)),
+            3 => session(&mut app).back(),
+            _ => app.close_configurations(),
+        }
+        if end < 2 {
+            assert_eq!(session(&mut app).trial.as_deref(), Some("kept"));
+        }
+        restored(&mut app);
+        app.open_configurations_for_test();
+        session(&mut app).open = true;
+    }
+
+    // A completed suite replaces them.
+    app.status = clean;
+    app.settings.prefs.tuning = Options::default();
+    begin(&mut app, [Some(Task::Idle), None, None, None, None]).unwrap();
+    let mut s = clean.unwrap();
+    for _ in 0..240 {
+        assert_eq!(held(), 1);
+        feed(&mut app, &mut s, &|_| {});
+    }
+    let done = session(&mut app);
+    assert!(done.recording.is_none() && done.round.complete && done.before.is_none());
+    assert!(done.round.results[4].is_none() && done.trial.is_none());
+    assert_eq!(held(), 0);
+
+    // Closing the window drops the whole app while it records.
+    app.status = clean;
+    begin(&mut app, all_tasks()).unwrap();
+    assert_eq!(held(), 1);
+    drop(app);
+    assert_eq!(held(), 0);
 }

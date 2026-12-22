@@ -1,6 +1,6 @@
 use super::super::{ConfigLayout, Layout, ui};
 use super::options::{FIELDS, OFF, duration};
-use super::{FanApp, GOALS, LOADS, Session, T, TuneAction::*};
+use super::{FanApp, GOALS, LOADS, T, TuneAction::*};
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::toggle::{self, Toggle};
@@ -19,7 +19,8 @@ fn option_columns(x: f32, w: f32) -> ((f32, f32), (f32, f32)) {
     ((x, x + col), (x + w - col, x + w))
 }
 
-pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, session: &Session) {
+pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, app: &FanApp) {
+    let session = &app.configurations.as_ref().unwrap().tuning;
     view.body.h = 470.;
     let x = view.body.x + 20.;
     let y = view.body.y;
@@ -44,14 +45,23 @@ pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, session: &
                 let toggle = Rect::new(left.1 - tw, cy - th / 2., tw, th);
                 view.set(T::Tune(Load(i)), toggle);
             }
-            view.set(T::Tune(Less(i)), Rect::new(right.1 - 150., cy - 15., 30., 30.));
-            view.set(T::Tune(More(i)), Rect::new(right.1 - 30., cy - 15., 30., 30.));
+            view.set(
+                T::Tune(Less(i)),
+                Rect::new(right.1 - 150., cy - 15., 30., 30.),
+            );
+            view.set(
+                T::Tune(More(i)),
+                Rect::new(right.1 - 30., cy - 15., 30., 30.),
+            );
         }
         view.set(T::Tune(Defaults), Rect::new(r - 134., y + 418., 134., 32.));
         return;
     }
     if session.recording.is_none() {
         view.set(T::Tune(Options), Rect::new(r - 82., y + 14., 82., 30.));
+        if !session.previous && app.tune_match().is_some() {
+            view.set(T::Tune(Match), Rect::new(r - 252., y + 14., 162., 30.));
+        }
     }
     for i in 0..LOADS.len() {
         let top = y + row(i) - 15.;
@@ -163,7 +173,12 @@ pub(in crate::app::configurations) fn draw(
     } else {
         let options = app.settings.prefs.tuning;
         let results = before.map_or(&s.round.results, |b| &b.results);
-        let intro = if s.previous {
+        let differs = app
+            .tune_match()
+            .filter(|_| s.recording.is_none() && !s.previous);
+        let intro = if let Some((_, what)) = differs {
+            format!("{what} differ from the previous run.")
+        } else if s.previous {
             "Previous readings for comparison. Choose Current to resume testing.".into()
         } else if let Some(b) = parent {
             format!(
@@ -176,7 +191,15 @@ pub(in crate::app::configurations) fn draw(
                 options.suite_minutes()
             )
         };
-        p.paragraph(Face::Ui, 13., x, y + 14., w - 98., &intro, pal.muted);
+        p.paragraph(
+            Face::Ui,
+            13.,
+            x,
+            y + 14.,
+            w - if differs.is_some() { 268. } else { 98. },
+            &intro,
+            pal.muted,
+        );
         for (dx, label) in [
             (0., "WORKLOAD"),
             (112., "CPU P95"),
@@ -195,20 +218,23 @@ pub(in crate::app::configurations) fn draw(
             let active = s.recording.as_ref().filter(|run| run.load == i);
             if let Some(run) = active {
                 let elapsed = run.elapsed();
-                let progress = if run.cooling {
-                    format!(
-                        "Cooling down · {} s",
-                        u64::from(run.options.cooldown_seconds).saturating_sub(elapsed)
-                    )
-                } else {
-                    let stage = if elapsed < u64::from(run.options.warmup_seconds) {
-                        "Warming up"
+                let progress =
+                    if run.cooling && elapsed >= u64::from(run.options.cooldown_seconds.max(1)) {
+                        "Waiting to cool below your limit".into()
+                    } else if run.cooling {
+                        format!(
+                            "Cooling down · {} s",
+                            u64::from(run.options.cooldown_seconds).saturating_sub(elapsed)
+                        )
                     } else {
-                        "Measuring"
+                        let stage = if elapsed < u64::from(run.options.warmup_seconds) {
+                            "Warming up"
+                        } else {
+                            "Measuring"
+                        };
+                        let left = run.options.phase_seconds().saturating_sub(elapsed);
+                        format!("{stage} · {}:{:02} left", left / 60, left % 60)
                     };
-                    let left = run.options.phase_seconds().saturating_sub(elapsed);
-                    format!("{stage} · {}:{:02} left", left / 60, left % 60)
-                };
                 p.text(
                     Face::Semibold,
                     13.,
@@ -266,8 +292,17 @@ pub(in crate::app::configurations) fn draw(
         } else {
             "Duty is the mean across assigned headers. Measurements stay in this window. Copy sends nothing online: paste the prompt into your AI for Silent, Balanced and Cool proposals.".into()
         };
-        p.paragraph(Face::Ui, 12.5, x, y + 310., w, &hint, pal.muted);
+        p.paragraph(
+            Face::Ui,
+            12.5,
+            x,
+            y + 310.,
+            w,
+            &hint,
+            pal.muted,
+        );
         button(p, T::Tune(Options), "Options", Kind::Secondary);
+        button(p, T::Tune(Match), "Use previous options", Kind::Secondary);
         button(
             p,
             T::Tune(Compare),
@@ -299,9 +334,11 @@ pub(in crate::app::configurations) fn draw(
         button(p, T::Tune(Paste), "Preview reply", Kind::Secondary);
     }
     // Options stay editable while the engine is stopped, so its state is no error there.
-    let error = s
-        .error
-        .or_else(|| app.tune_ready().err().filter(|_| !s.options));
+    let error = s.error.or_else(|| {
+        app.tune_ready()
+            .err()
+            .filter(|_| !s.options && s.recording.is_none())
+    });
     p.paragraph(
         Face::Ui,
         13.,
@@ -334,7 +371,15 @@ fn draw_options(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
         p.text(Face::Ui, 13., left.0, cy, LOADS[i], pal.text, col - 70.);
         if i == 0 {
             let tw = p.measure(Face::Ui, 12.5, "Always on");
-            p.text(Face::Ui, 12.5, left.1 - tw, cy, "Always on", pal.muted, tw + 1.);
+            p.text(
+                Face::Ui,
+                12.5,
+                left.1 - tw,
+                cy,
+                "Always on",
+                pal.muted,
+                tw + 1.,
+            );
         } else {
             let target = T::Tune(Load(i));
             let look = app.button_look(target, l, focused);

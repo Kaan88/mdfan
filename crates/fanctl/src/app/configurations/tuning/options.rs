@@ -25,6 +25,25 @@ impl Options {
         ][i]
     }
 
+    /// What would make a run with these options incomparable to one with `other`. Stop limits
+    /// do not change what is measured.
+    pub(super) fn differs(&self, other: &Self) -> Option<&'static str> {
+        if (1..5).any(|i| self.load(i) != other.load(i)) {
+            return Some("Workloads");
+        }
+        let timing = |o: &Self| (o.warmup_seconds, o.measure_seconds, o.cooldown_seconds);
+        (timing(self) != timing(other)).then_some("Times")
+    }
+
+    /// The loads and timing of `other` with this user's current stop limits.
+    pub(super) fn matching(self, other: &Self) -> Self {
+        Self {
+            cpu_limit_c: self.cpu_limit_c,
+            gpu_limit_c: self.gpu_limit_c,
+            ..*other
+        }
+    }
+
     fn slot(&mut self, i: usize) -> &mut u16 {
         match i {
             0 => &mut self.warmup_seconds,

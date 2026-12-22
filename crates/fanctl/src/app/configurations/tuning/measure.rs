@@ -1,9 +1,10 @@
 //! The window samples published ticks only. A worker must complete real work during measurement.
+use super::awake::Awake;
 use super::options::{OFF, Options};
 use super::workload::{Task, Worker};
 use crate::logic;
 use fanctl_core::board::BoardDescription;
-use fanctl_core::config::{Config, MixFunction, SOURCE_GPU_CORE, SensorKind};
+use fanctl_core::config::{Config, CustomSensor, MixFunction, SOURCE_GPU_CORE, SensorKind};
 use fanctl_core::status::StatusBlock;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -75,16 +76,73 @@ pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
         !used || p.curve.composed() || logic::sensor_value(s, &p.sensor).is_finite()
     })
 }
-pub(super) fn check_readings(s: &StatusBlock, require_gpu: bool) -> Result<(), &'static str> {
+
+/// The daemon's prefix for a failed GPU fan command. A restarting GPU worker publishes it along
+/// with a missing GPU reading and clears it when the worker is back.
+pub(super) const GPU_WARNING: &str = "NVIDIA fan control: ";
+
+/// The daemon's message while any file sensor has no value.
+pub(super) const FILE_WARNING: &str = "File sensor unavailable";
+
+/// Whether the engine's message can belong to a brief gap in readings rather than a lasting fault.
+pub(super) fn gap_warning(s: &StatusBlock, cfg: &Config) -> bool {
+    let file = |sensor: &CustomSensor| matches!(sensor.kind, SensorKind::File { .. });
+    (cfg.nvidia_profile.is_some() && s.message().starts_with(GPU_WARNING))
+        || (cfg.sensors.iter().any(file) && s.message().starts_with(FILE_WARNING))
+}
+
+/// How long readings may stay missing. The engine itself bridges three seconds. A slow poll
+/// needs one missed tick plus the tick its failsafe takes to recover.
+fn gap_ms(cfg: &Config) -> u64 {
+    3500.max(u64::from(cfg.poll_interval_ms) * 5 / 2)
+}
+
+/// Every value a sample needs. The engine publishes a missed read at once, and one failed bus
+/// snapshot blanks the speed and mode of every header.
+pub(super) fn check_readings(
+    s: &StatusBlock,
+    cfg: &Config,
+    board: &BoardDescription,
+    require_gpu: bool,
+) -> Result<(), &'static str> {
     if !s.cpu_package.is_finite() || (require_gpu && !s.gpu_core.is_finite()) {
-        return Err("Missing CPU or GPU reading. Suite stopped.");
+        return Err("Missing CPU or GPU reading.");
+    }
+    if !inputs_valid(cfg, s) {
+        return Err("A fan's temperature input is unavailable. Check Sensors.");
+    }
+    for c in &cfg.channels {
+        let i = usize::from(c.index);
+        if cfg.profile_for(c).is_none() || i >= board.headers.len() {
+            continue;
+        }
+        if board.headers[i].has_speed_signal(Some(c)) && s.channels[i].rpm_valid != 1 {
+            return Err("Missing RPM. Check the fan or its No tach setting.");
+        }
+        if s.channels[i].manual == 2 {
+            return Err("Waiting for valid readings on every assigned header.");
+        }
+    }
+    if gap_warning(s, cfg) {
+        return Err("NVIDIA fan control or a file sensor is unavailable.");
     }
     Ok(())
 }
 
+pub(super) const AT_LIMIT: &str = "Stopped at your limit";
+const NOT_STARTED: &str = "Not started: at your limit";
+/// After a load reached a limit, the next one waits until readings are this far below it.
+const LIMIT_MARGIN: u16 = 5;
+/// The longest such wait after the cooldown, in seconds.
+const LIMIT_WAIT: u64 = 300;
+
 /// Off unless the user sets a limit. The CPU and GPU throttle themselves.
-pub(super) fn check_limits(s: &StatusBlock, options: &Options) -> Result<(), &'static str> {
-    let reached = |limit: u16, value: f32| limit != 0 && value >= f32::from(limit);
+pub(super) fn check_limits(
+    s: &StatusBlock,
+    options: &Options,
+    margin: u16,
+) -> Result<(), &'static str> {
+    let reached = |limit: u16, value: f32| limit != 0 && value >= f32::from(limit - margin);
     if reached(options.cpu_limit_c, s.cpu_package) {
         return Err("Your CPU stop limit was reached. Change it in Options.");
     }
@@ -96,7 +154,6 @@ pub(super) fn check_limits(s: &StatusBlock, options: &Options) -> Result<(), &'s
 
 pub(super) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
 pub(super) const NOISE: [&str; 4] = ["Unrated", "Quiet", "Audible", "Loud"];
-
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Stats {
@@ -170,6 +227,8 @@ pub(super) struct Recording<W = Worker> {
     pub options: Options,
     start_ms: u64,
     last_ms: u64,
+    /// The last tick with every reading.
+    valid_ms: u64,
     pid: u32,
     tick: u64,
     require_gpu: bool,
@@ -179,6 +238,10 @@ pub(super) struct Recording<W = Worker> {
     initial_units: Option<u64>,
     pub skipped: [Option<&'static str>; 5],
     pub cooling: bool,
+    /// The previous load ended at a stop limit.
+    limited: bool,
+    /// Released with the recording, however it ends.
+    pub awake: Option<Awake>,
 }
 
 impl<W: Runner> Recording<W> {
@@ -209,6 +272,7 @@ impl<W: Runner> Recording<W> {
             options,
             start_ms: first.unix_ms,
             last_ms: first.unix_ms,
+            valid_ms: first.unix_ms,
             pid: first.pid,
             tick: first.tick,
             require_gpu: needs_gpu || first.gpu_core.is_finite(),
@@ -226,6 +290,8 @@ impl<W: Runner> Recording<W> {
             worker: None,
             initial_units: None,
             cooling: false,
+            limited: false,
+            awake: None,
         }
     }
 
@@ -248,8 +314,17 @@ impl<W: Runner> Recording<W> {
             return Err("Engine restart or gap in readings. Suite stopped.");
         }
         self.require_gpu |= s.gpu_core.is_finite();
-        check_readings(s, self.require_gpu)?;
-        check_limits(s, &self.options)?;
+        // Limits act on every valid reading, also while another one is missing.
+        if !self.cooling
+            && let Err(message) = check_limits(s, &self.options, 0)
+        {
+            if self.load == 0 {
+                return Err(message);
+            }
+            self.skipped[self.load] = Some(AT_LIMIT);
+            self.limited = true;
+            return Ok(self.advance());
+        }
         let units = match &mut self.worker {
             Some(w) => match w.progress() {
                 Some(count) => count,
@@ -265,8 +340,36 @@ impl<W: Runner> Recording<W> {
         }
         self.tick = s.tick;
         self.last_ms = s.unix_ms;
+        if let Err(message) = check_readings(s, cfg, board, self.require_gpu) {
+            return if self.last_ms - self.valid_ms > gap_ms(cfg) {
+                Err(message)
+            } else {
+                Ok(false)
+            };
+        }
+        self.valid_ms = self.last_ms;
         if self.cooling {
-            if self.elapsed() >= u64::from(self.options.cooldown_seconds) {
+            let cooldown = u64::from(self.options.cooldown_seconds);
+            if self.elapsed() >= cooldown {
+                let waiting = self.elapsed() < cooldown + LIMIT_WAIT;
+                let margin = if self.limited && waiting {
+                    LIMIT_MARGIN
+                } else {
+                    0
+                };
+                if check_limits(s, &self.options, margin).is_err() {
+                    if waiting {
+                        return Ok(false);
+                    }
+                    // Too hot without any load: no later one could start either.
+                    for i in self.load..LOADS.len() {
+                        if self.tasks[i].is_some() {
+                            self.skipped[i] = Some(NOT_STARTED);
+                        }
+                    }
+                    return Ok(true);
+                }
+                self.limited = false;
                 self.start_ms = self.last_ms;
                 self.cooling = false;
                 self.worker = W::start(
@@ -320,9 +423,11 @@ impl<W: Runner> Recording<W> {
     ) -> Result<Report, &'static str> {
         let first = self.samples.first().ok_or("No readings yet.")?;
         let seconds = (self.last_ms - first.unix_ms) / 1000;
-        if seconds + 10 < u64::from(self.options.measure_seconds)
+        // Three quarters of the chosen time must be covered, whatever a gap dropped.
+        let wanted = u64::from(self.options.measure_seconds);
+        if seconds + 10 + gap_ms(cfg) / 1000 < wanted
             || self.samples.len()
-                < (seconds * 750) as usize / cfg.poll_interval_ms.max(1000) as usize
+                < (wanted * 750) as usize / cfg.poll_interval_ms.max(1000) as usize
         {
             return Err("Too few distinct samples. Suite stopped.");
         }

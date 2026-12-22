@@ -1,4 +1,5 @@
 //! In-memory measurements and a clipboard-only exchange with the user's assistant.
+mod awake;
 mod measure;
 mod options;
 mod proposal;
@@ -34,13 +35,17 @@ pub enum TuneAction {
     Less(usize),
     More(usize),
     Defaults,
+    /// Use the workloads and times of the run this configuration came from.
+    Match,
 }
 
 type Results = [Option<Report>; LOADS.len()];
 type Key = (String, u32, &'static str);
 
+#[derive(Clone)]
 struct Parent {
     name: String,
+    options: options::Options,
     results: Results,
     edits: Vec<[usize; 4]>,
 }
@@ -49,6 +54,8 @@ struct Parent {
 struct Round {
     key: Key,
     parent: Option<Parent>,
+    /// What the measurements ran with, not what the window shows now.
+    options: options::Options,
     skipped: [Option<&'static str>; 5],
     complete: bool,
     results: Results,
@@ -60,11 +67,12 @@ impl Round {
             && self.results[0].is_some()
             && self.results[1..].iter().any(Option::is_some)
             && self.parent.as_ref().is_none_or(|p| {
-                p.results.iter().zip(&self.results).all(|(before, now)| {
-                    before
-                        .as_ref()
-                        .is_none_or(|b| now.as_ref().is_some_and(|v| v.workload == b.workload))
-                })
+                self.options.differs(&p.options).is_none()
+                    && p.results.iter().zip(&self.results).all(|(before, now)| {
+                        before
+                            .as_ref()
+                            .is_none_or(|b| now.as_ref().is_some_and(|v| v.workload == b.workload))
+                    })
             })
     }
 }
@@ -76,6 +84,8 @@ pub(super) struct Session {
     round: Round,
     history: VecDeque<Round>,
     recording: Option<Recording>,
+    /// The finished round a running suite will replace.
+    before: Option<Round>,
     previous: bool,
     trial: Option<String>,
     preview: Option<[Option<Preview>; 3]>,
@@ -88,7 +98,7 @@ impl Session {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.options = false;
-        self.recording = None;
+        self.abandon();
         self.previous = false;
         self.preview = None;
         self.error = None;
@@ -105,6 +115,52 @@ impl Session {
         self.notice.clear();
     }
 
+    /// Starts a suite. Nothing measured so far is lost before the new suite completes.
+    fn begin(
+        &mut self,
+        status: &fanctl_core::status::StatusBlock,
+        cfg: &fanctl_core::config::Config,
+        tasks: [Option<workload::Task>; 5],
+        options: options::Options,
+    ) -> Result<(), &'static str> {
+        if let Some(parent) = &self.round.parent {
+            if options.differs(&parent.options).is_some() {
+                return Err(
+                    "These options differ from the previous run. Choose Use previous options, then run.",
+                );
+            }
+            if let Some(message) = unavailable(parent, &tasks) {
+                return Err(message);
+            }
+        }
+        let fresh = Round {
+            key: self.round.key.clone(),
+            parent: self.round.parent.clone(),
+            options,
+            ..Round::default()
+        };
+        self.before = Some(std::mem::replace(&mut self.round, fresh));
+        let mut run = Recording::new(status, cfg, tasks, options);
+        run.awake = awake::Awake::hold();
+        self.recording = Some(run);
+        Ok(())
+    }
+
+    /// Ends a running suite and brings back the results it would have replaced. Whether there
+    /// were any: the partial results of a first run stay visible.
+    fn abandon(&mut self) -> bool {
+        self.recording = None;
+        let Some(before) = self
+            .before
+            .take()
+            .filter(|r| r.results.iter().any(Option::is_some))
+        else {
+            return false;
+        };
+        self.round = before;
+        true
+    }
+
     fn remember(&mut self, round: Round) {
         self.history.retain(|r| r.key != round.key);
         self.history.push_back(round);
@@ -117,6 +173,7 @@ impl Session {
         if self.round.key == key {
             return;
         }
+        self.abandon();
         let next = self
             .history
             .iter()
@@ -144,6 +201,25 @@ impl Session {
         self.saved = Default::default();
         Ok(())
     }
+}
+
+/// A load the source measured that would now be skipped or run in another program.
+fn unavailable(parent: &Parent, tasks: &[Option<workload::Task>; 5]) -> Option<&'static str> {
+    (1..LOADS.len()).find_map(|i| {
+        let before = parent.results[i].as_ref()?;
+        let same = tasks[i]
+            .as_ref()
+            .is_some_and(|task| task.label() == before.workload);
+        (!same).then_some(
+            [
+                "",
+                "The previous run measured Rust build, but stable rustc is not available now.",
+                "The previous run rendered on the CPU with another program. Check that Blender is installed as before.",
+                "The previous run measured GPU render, but Blender or the GPU reading is not available now.",
+                "The previous run measured Combined, but Blender or the GPU reading is not available now.",
+            ][i],
+        )
+    })
 }
 
 impl Manager {
@@ -189,6 +265,7 @@ impl Manager {
         let key = (name.to_string(), copy.revision(), board.name);
         let parent = Parent {
             name: self.current.to_string(),
+            options: session.round.options,
             results: session.round.results.clone(),
             edits: preview.edits.clone(),
         };
@@ -213,7 +290,27 @@ impl FanApp {
             .is_some_and(|m| m.tuning.recording.is_some())
     }
 
+    /// The previous run's workloads and times, when the options now differ from them, and what
+    /// differs.
+    fn tune_match(&self) -> Option<(options::Options, &'static str)> {
+        let round = &self.configurations.as_ref()?.tuning.round;
+        let source = &round.parent.as_ref()?.options;
+        let now = self.settings.prefs.tuning;
+        Some((now.matching(source), now.differs(source)?))
+    }
+
+    /// Everything a run needs to start: a confirmed state and a complete set of readings.
     fn tune_ready(&self) -> Result<&'static BoardDescription, &'static str> {
+        let board = self.tune_state()?;
+        let s = self.status.as_ref().unwrap();
+        let require_gpu = self.saved.nvidia_profile.is_some();
+        measure::check_readings(s, &self.saved, board, require_gpu)?;
+        Ok(board)
+    }
+
+    /// What ends a running suite at once. Missing readings are judged by the recording, which
+    /// bridges brief gaps.
+    fn tune_state(&self) -> Result<&'static BoardDescription, &'static str> {
         let m = self.configurations.as_ref().unwrap();
         if !self.pending.is_empty()
             || self.load_error.is_some()
@@ -234,12 +331,10 @@ impl FanApp {
         {
             return Err("Waiting for the engine to confirm the active configuration.");
         }
-        if !s.message().is_empty() || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0) {
+        if !(s.message().is_empty() || measure::gap_warning(s, &self.saved))
+            || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0)
+        {
             return Err("Resolve engine warnings and finish Identify before recording.");
-        }
-        measure::check_readings(s, self.saved.nvidia_profile.is_some())?;
-        if !measure::inputs_valid(&self.saved, s) {
-            return Err("A fan's temperature input is unavailable. Check Sensors.");
         }
         let mut controlled = false;
         for c in &self.saved.channels {
@@ -247,14 +342,11 @@ impl FanApp {
                 continue;
             };
             controlled = true;
-            let Some(header) = board.headers.get(usize::from(c.index)) else {
+            if usize::from(c.index) >= board.headers.len() {
                 return Err("Configuration does not match the current board.");
-            };
-            let v = s.channels[usize::from(c.index)];
-            if header.has_speed_signal(Some(c)) && v.rpm_valid != 1 {
-                return Err("Missing RPM. Check the fan or its No tach setting.");
             }
-            if v.controlled != 1 || v.manual != 1 || !(0.0..=100.0).contains(&v.applied_duty) {
+            let v = s.channels[usize::from(c.index)];
+            if v.controlled != 1 || v.manual == 0 || !(0.0..=100.0).contains(&v.applied_duty) {
                 return Err("Waiting for valid readings on every assigned header.");
             }
         }
@@ -279,6 +371,7 @@ impl FanApp {
             }
             _ if s.options => false,
             Options => s.recording.is_none() && !s.previous,
+            Match => s.recording.is_none() && !s.previous && self.tune_match().is_some(),
             Cancel => s.recording.is_some(),
             Noise(i) => s.recording.is_none() && s.round.results[i].is_some() && !s.previous,
             Compare => s.round.parent.is_some() && s.recording.is_none(),
@@ -294,7 +387,7 @@ impl FanApp {
         if !self.configurations.as_ref().is_some_and(|m| m.tuning.open) {
             return false;
         }
-        let ready = self.tune_ready();
+        let state = self.tune_state();
         let board = self.description();
         let m = self.configurations.as_mut().unwrap();
         let key = m.tune_key(board);
@@ -304,7 +397,7 @@ impl FanApp {
             session.notice = "Configuration changed. Showing its own measurements.".into();
         }
         if let Some(run) = &mut session.recording {
-            let result = ready.and_then(|b| {
+            let result = state.and_then(|b| {
                 run.push(
                     self.status.as_ref().unwrap(),
                     &self.saved,
@@ -316,13 +409,15 @@ impl FanApp {
             match result {
                 Ok(true) => {
                     session.recording = None;
+                    session.before = None;
+                    session.trial = None;
                     session.round.complete = true;
                     session.notice = if session.round.ready() { "Suite complete. Rate noise if you like, then copy one prompt for all three goals." } else { "Missing required loads. Check Options and skipped workloads, then repeat the suite." }.into();
                 }
                 Ok(false) => {}
                 Err(message) => {
                     session.error = Some(message);
-                    session.recording = None;
+                    session.abandon();
                 }
             }
         }
@@ -334,7 +429,11 @@ impl FanApp {
         if !self.tune_enabled(action) {
             return;
         }
-        if let Some(next) = self.settings.prefs.tuning.after(action) {
+        let next = match action {
+            Match => self.tune_match().map(|(next, _)| next),
+            _ => self.settings.prefs.tuning.after(action),
+        };
+        if let Some(next) = next {
             self.settings.prefs.tuning = next;
             self.save_window_settings(|prefs| prefs.tuning = next);
             let failed = self.settings.save_error.is_some();
@@ -362,11 +461,15 @@ impl FanApp {
             return;
         }
         match action {
-            Open | Load(_) | Less(_) | More(_) | Defaults => unreachable!(),
+            Open | Load(_) | Less(_) | More(_) | Defaults | Match => unreachable!(),
             Options => session.options = true,
             Cancel => {
-                session.recording = None;
-                session.notice = "Suite cancelled. Run again for a complete baseline.".into();
+                session.notice = if session.abandon() {
+                    "Suite cancelled. Showing the results from before it."
+                } else {
+                    "Suite cancelled. Run again for a complete baseline."
+                }
+                .into();
             }
             Compare => session.previous = !session.previous,
             Noise(i) => {
@@ -381,7 +484,7 @@ impl FanApp {
             Run => {
                 let options = self.settings.prefs.tuning;
                 let status = self.status.as_ref().unwrap();
-                if let Err(e) = measure::check_limits(status, &options) {
+                if let Err(e) = measure::check_limits(status, &options, 0) {
                     session.error = Some(e);
                     return;
                 }
@@ -389,16 +492,11 @@ impl FanApp {
                     session.error = Some("Run the mdfan window without administrator privileges.");
                     return;
                 }
-                session.round.complete = false;
-                session.round.results = Default::default();
-                session.trial = None;
-                session.recording = Some(Recording::new(
-                    status,
-                    &self.saved,
-                    workload::plan(status.gpu_core.is_finite(), &options),
-                    options,
-                ));
-                self.tick_tuning();
+                let tasks = workload::plan(status.gpu_core.is_finite(), &options);
+                match session.begin(status, &self.saved, tasks, options) {
+                    Ok(()) => _ = self.tick_tuning(),
+                    Err(e) => session.error = Some(e),
+                }
             }
             Copy => {
                 let (trial, text) = proposal::prompt(&session.round, &self.saved, board.unwrap());

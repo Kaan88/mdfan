@@ -326,7 +326,7 @@ impl Layout {
             x -= 14.0;
         }
         if ov.pause {
-            let label = pause_label(ov.pausing, compact_head);
+            let label = pause_label(ov.pausing, compact_head || !app.view.controlling());
             let pause_w = button::width_with_icon(p, label, Kind::Secondary);
             x -= pause_w;
             self.pause = Rect::new(x, head_cy - 14.0, pause_w, 28.0);
@@ -868,11 +868,12 @@ fn sentence(p: &mut Painter, x: f32, cy: f32, texts: [&str; 4]) -> [Rect; 3] {
     fields
 }
 
-/// The header's pause button label: shorter in a narrow window so the board name keeps room.
-pub fn pause_label(pausing: bool, compact: bool) -> &'static str {
+/// The header's pause button label: shorter in a narrow window so the board name keeps room,
+/// and while the engine is still starting, when there is no control to pause yet.
+pub fn pause_label(pausing: bool, short: bool) -> &'static str {
     if pausing {
         "Pausing\u{2026}"
-    } else if compact {
+    } else if short {
         "Pause"
     } else {
         "Pause control"

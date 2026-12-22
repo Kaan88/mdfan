@@ -197,9 +197,10 @@ impl EngineView {
         !matches!(self, EngineView::Failed(_) | EngineView::Off)
     }
 
-    /// The header's "Pause control" may be used.
+    /// The header's pause button may be used. A starting engine controls nothing yet, but it
+    /// takes a pause and then stays off the fans until it is resumed.
     pub fn can_pause(&self) -> bool {
-        self.controlling()
+        self.controlling() || matches!(self, EngineView::Starting)
     }
 
     /// The banner's "Resume" may be used.

@@ -278,6 +278,11 @@ fn only_a_controlling_engine_drives_the_fans() {
     assert!(!paused.can_pause());
     assert!(EngineView::Starting.alive());
     assert!(EngineView::Starting.reading());
+    // It controls nothing yet, but takes a pause: the wait after Resume can be long.
+    assert!(EngineView::Starting.can_pause());
+    assert!(!EngineView::Starting.controlling());
+    assert!(!EngineView::Failed(String::new()).can_pause());
+    assert!(!EngineView::Off.can_pause());
     assert!(EngineView::Failed(String::new()).alive());
     assert!(!EngineView::Failed(String::new()).reading(), "it could not open the hardware");
     assert!(!EngineView::Off.alive());

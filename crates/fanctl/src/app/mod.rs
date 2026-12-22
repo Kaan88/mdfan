@@ -2795,10 +2795,10 @@ impl FanApp {
             self.starting = false;
             self.start_error = None;
         }
-        if !view.controlling() || self.pause_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
+        if !view.can_pause() || self.pause_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
             self.pause_sent = None;
         }
-        if view.controlling() || self.resume_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
+        if !view.can_resume() || self.resume_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
             self.resume_sent = None;
         }
         if let Some(block) = self.status.as_ref().filter(|_| view.alive()) {

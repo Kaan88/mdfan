@@ -27,6 +27,7 @@ pub struct Preferences {
     /// shown. Its own field: sharing the failed update's would show the two in turn forever.
     shown_relaunch_failure: String,
     /// A TOML table, so it stays after every plain value.
+    #[serde(deserialize_with = "tuning_or_default")]
     pub tuning: Tuning,
 }
 
@@ -86,6 +87,11 @@ impl Tuning {
         }
         self
     }
+}
+
+/// A value this version cannot read resets these options, not the window's other preferences.
+fn tuning_or_default<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Tuning, D::Error> {
+    Ok(toml::Value::deserialize(deserializer).ok().and_then(|value| value.try_into().ok()).unwrap_or_default())
 }
 
 impl Default for Preferences {
@@ -287,6 +293,26 @@ mod tests {
         assert!(t.cpu_render && !t.rust_build);
         assert_eq!((t.warmup_seconds, t.measure_seconds, t.cooldown_seconds), (600, 60, 30));
         assert_eq!((t.cpu_limit_c, t.gpu_limit_c), (70, 0));
+    }
+
+    #[test]
+    fn a_bad_tuning_value_resets_only_the_tuning_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        for bad in [
+            "[tuning]\nwarmup_seconds = 70000\n",
+            "[tuning]\nwarmup_seconds = -1\n",
+            "[tuning]\nwarmup_seconds = 99999999999999999999\n",
+            "[tuning]\nrust_build = \"no\"\n",
+            "tuning = 3\n",
+        ] {
+            fs::write(&path, format!("backdrop = \"mica\"\nautomatic_updates = false\nshown_update_failure = \"a1\"\n{bad}")).unwrap();
+            let prefs = Preferences::load(&path);
+            assert_eq!(prefs.backdrop, Backdrop::Mica, "{bad}");
+            assert!(!prefs.automatic_updates, "{bad}");
+            assert_eq!(prefs.shown_update_failure, "a1", "{bad}");
+            assert_eq!(prefs.tuning, Tuning::default(), "{bad}");
+        }
     }
 
     #[test]

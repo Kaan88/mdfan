@@ -523,6 +523,7 @@ impl<B: Board> Daemon<B> {
                     (self.log)(&format!("{} stayed manual through sleep; their saves and recovery records are kept", kept.join(", ")));
                 }
                 self.engine = Engine::with_headers(&self.config, self.description.map(|b| b.headers));
+                self.gpu_curve = gpu_curve(&self.config);
                 self.force_write = true;
                 self.stalls = [StallWatch::default(); CHANNEL_COUNT];
                 (self.log)("resumed from sleep: checking ownership before the next write");
@@ -595,6 +596,9 @@ impl<B: Board> Daemon<B> {
         self.mode = Mode::Controlling;
         self.force_write = true;
         self.identify = None;
+        // It ticks only under control, so its response state is from before the break: start
+        // from the current reading. `gpu_hot` follows readings throughout and is kept.
+        self.gpu_curve = gpu_curve(&self.config);
     }
 
     /// The 500 ms config timer covers the gap between slow sensor polls. Resume still
@@ -1595,6 +1599,39 @@ mod tests {
             assert_eq!(gpu_duty_at(&mut run, paused_at), None);
             run.daemon.request(Request::Resume, run.now());
             assert_eq!(gpu_duty_at(&mut run, 72.0), after, "paused at {paused_at} °C");
+        }
+    }
+
+    #[test]
+    fn the_gpu_curve_restarts_like_the_headers_after_sleep_pause_and_fan_control() {
+        type Step = fn(&mut Run);
+        let breaks: [(&str, Step, Step); 3] = [
+            ("sleep", |run| run.daemon.request(Request::Suspending, run.now()), |run| run.daemon.request(Request::ResumedFromSleep, run.now())),
+            ("pause", |run| run.daemon.request(Request::Pause, run.now()), |run| run.daemon.request(Request::Resume, run.now())),
+            ("Fan Control", |run| run.board().fan_control = true, |run| run.board().fan_control = false),
+        ];
+        for (label, stop, resume) in breaks {
+            for (before, after) in [(72.0, 50.0), (50.0, 72.0)] {
+                // The same curve and response on the GPU and on a header.
+                let mut cfg = graphics_config();
+                cfg.nvidia_profile = Some("Graphics".into());
+                cfg.profiles.last_mut().unwrap().function = Config::example().profiles[0].function.clone();
+                let twin = cfg.channels.iter_mut().find(|channel| channel.index == 2).unwrap();
+                twin.profile = Some("Graphics".into());
+                twin.min_duty = 0;
+                let mut run = Run::with_config(cfg, Fake { gpu: Some(before), ..warm() });
+                run.ticks(90);
+                stop(&mut run);
+                run.board().gpu = Some(after);
+                run.ticks(300);
+                assert_eq!(run.board().gpu_commands.last(), Some(&None), "{label} hands back");
+                resume(&mut run);
+                for second in 1..=60 {
+                    let header = run.tick().channels[2].applied_duty;
+                    let gpu = run.board().gpu_commands.last().unwrap().unwrap_or(0);
+                    assert_eq!(f32::from(gpu), header, "{label}, {before} to {after} °C, +{second} s");
+                }
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 //! In-memory measurements and a clipboard-only exchange with the user's assistant.
 mod awake;
+mod hold;
 mod measure;
 mod options;
 mod proposal;
@@ -12,6 +13,7 @@ use super::{FanApp, Manager, Name, T};
 use crate::logic::EngineView;
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::named_revision;
+pub(in crate::app) use hold::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
 use mdshared_ui::platform;
 use measure::{LOADS, NOISE, Recording, Report};
 use proposal::Preview;
@@ -24,7 +26,8 @@ const GOALS: [&str; 3] = ["Silent", "Balanced", "Cool"];
 pub enum TuneAction {
     Open,
     Run,
-    Noise(usize),
+    /// Rate a load with this entry of `NOISE`, or clear the rating it already has.
+    Noise(usize, usize),
     Cancel,
     Compare,
     Copy,
@@ -34,6 +37,9 @@ pub enum TuneAction {
     Load(usize),
     Less(usize),
     More(usize),
+    /// Turn the CPU (0) or GPU (1) stop limit on or off.
+    Limit(usize),
+    Preset(usize),
     Defaults,
     /// Use the workloads and times of the run this configuration came from.
     Match,
@@ -92,6 +98,11 @@ pub(super) struct Session {
     saved: [Option<Name>; 3],
     notice: String,
     error: Option<&'static str>,
+    /// What the last look on disk found.
+    tools: Option<workload::Tools>,
+    hold: hold::Hold,
+    /// A suite finished or failed by itself since the window last asked.
+    ended: bool,
 }
 
 impl Session {
@@ -284,6 +295,13 @@ impl Manager {
 }
 
 impl FanApp {
+    /// Whether a suite finished or failed by itself since the last call.
+    pub(in crate::app) fn take_suite_end(&mut self) -> bool {
+        self.configurations
+            .as_mut()
+            .is_some_and(|m| std::mem::take(&mut m.tuning.ended))
+    }
+
     pub(in crate::app) fn tuning_recording(&self) -> bool {
         self.configurations
             .as_ref()
@@ -366,14 +384,15 @@ impl FanApp {
             Open => m.store.is_some() && m.open && m.form.is_none() && !s.open,
             _ if !m.open || !s.open => false,
             _ if s.preview.is_some() && !matches!(action, Save(_)) => false,
-            Load(_) | Less(_) | More(_) | Defaults => {
+            Preset(_) => s.options,
+            Load(_) | Less(_) | More(_) | Limit(_) | Defaults => {
                 s.options && self.settings.prefs.tuning.after(action).is_some()
             }
             _ if s.options => false,
             Options => s.recording.is_none() && !s.previous,
             Match => s.recording.is_none() && !s.previous && self.tune_match().is_some(),
             Cancel => s.recording.is_some(),
-            Noise(i) => s.recording.is_none() && s.round.results[i].is_some() && !s.previous,
+            Noise(i, _) => s.recording.is_none() && s.round.results[i].is_some() && !s.previous,
             Compare => s.round.parent.is_some() && s.recording.is_none(),
             _ if self.tune_ready().is_err() => false,
             Run => !s.previous && s.recording.is_none(),
@@ -393,8 +412,15 @@ impl FanApp {
         let key = m.tune_key(board);
         let session = &mut m.tuning;
         if session.round.key != key {
+            let stopped = session.recording.is_some();
             session.select(key);
-            session.notice = "Configuration changed. Showing its own measurements.".into();
+            session.ended |= stopped;
+            session.notice = if stopped {
+                "The configuration changed, so the suite stopped. Showing the new configuration's measurements."
+            } else {
+                "Configuration changed. Showing its own measurements."
+            }
+            .into();
         }
         if let Some(run) = &mut session.recording {
             let result = state.and_then(|b| {
@@ -408,6 +434,7 @@ impl FanApp {
             session.round.skipped = run.skipped;
             match result {
                 Ok(true) => {
+                    session.ended = true;
                     session.recording = None;
                     session.before = None;
                     session.trial = None;
@@ -416,10 +443,14 @@ impl FanApp {
                 }
                 Ok(false) => {}
                 Err(message) => {
+                    session.ended = true;
                     session.error = Some(message);
                     session.abandon();
                 }
             }
+        }
+        if session.recording.is_none() {
+            self.drop_question();
         }
         true
     }
@@ -434,12 +465,15 @@ impl FanApp {
             _ => self.settings.prefs.tuning.after(action),
         };
         if let Some(next) = next {
-            self.settings.prefs.tuning = next;
-            self.save_window_settings(|prefs| prefs.tuning = next);
-            let failed = self.settings.save_error.is_some();
-            self.configurations.as_mut().unwrap().tuning.error =
-                failed.then_some("Could not save these options. They last until mdfan closes.");
+            self.set_tuning(next);
+            self.save_tuning();
+            if matches!(action, Load(_) | Defaults | Match) {
+                self.configurations.as_mut().unwrap().tuning.tools = Some(workload::find_tools());
+            }
             return;
+        }
+        if matches!(action, Preset(_)) {
+            return; // already chosen
         }
         if matches!(action, Save(_) | Copy | Paste | Run) && self.poll_configurations() {
             self.tick_tuning();
@@ -454,6 +488,7 @@ impl FanApp {
         if action == Open {
             session.select(key);
             session.open = true;
+            session.tools = Some(workload::find_tools());
             return;
         }
         if key != session.round.key {
@@ -461,8 +496,13 @@ impl FanApp {
             return;
         }
         match action {
-            Open | Load(_) | Less(_) | More(_) | Defaults | Match => unreachable!(),
-            Options => session.options = true,
+            Open | Load(_) | Less(_) | More(_) | Limit(_) | Preset(_) | Defaults | Match => {
+                unreachable!()
+            }
+            Options => {
+                session.options = true;
+                session.tools = Some(workload::find_tools());
+            }
             Cancel => {
                 session.notice = if session.abandon() {
                     "Suite cancelled. Showing the results from before it."
@@ -472,13 +512,13 @@ impl FanApp {
                 .into();
             }
             Compare => session.previous = !session.previous,
-            Noise(i) => {
+            Noise(i, rating) => {
                 let report = session.round.results[i].as_mut().unwrap();
-                let n = NOISE
-                    .iter()
-                    .position(|&label| label == report.noise)
-                    .unwrap();
-                report.noise = NOISE[(n + 1) % NOISE.len()];
+                report.noise = if report.noise == NOISE[rating] {
+                    NOISE[0]
+                } else {
+                    NOISE[rating]
+                };
                 session.trial = None;
             }
             Run => {
@@ -492,7 +532,9 @@ impl FanApp {
                     session.error = Some("Run the mdfan window without administrator privileges.");
                     return;
                 }
-                let tasks = workload::plan(status.gpu_core.is_finite(), &options);
+                let tools = workload::find_tools();
+                let tasks = tools.plan(status.gpu_core.is_finite(), &options);
+                session.tools = Some(tools);
                 match session.begin(status, &self.saved, tasks, options) {
                     Ok(()) => _ = self.tick_tuning(),
                     Err(e) => session.error = Some(e),
@@ -503,7 +545,7 @@ impl FanApp {
                 if platform::set_clipboard_text(&text) {
                     session.trial = Some(trial);
                     session.notice =
-                        "Copied. Ask your AI, then copy its JSON block and choose Preview reply."
+                        "Copied. Ask your AI, copy its whole reply, then choose Preview reply."
                             .into();
                 } else {
                     session.error = Some("Could not write to the clipboard.");
@@ -511,7 +553,7 @@ impl FanApp {
             }
             Paste => {
                 let result = platform::clipboard_text()
-                    .ok_or("Copy the AI's JSON reply first.")
+                    .ok_or("Copy the AI's reply first.")
                     .and_then(|text| session.review(&text, &self.saved, board.unwrap()));
                 session.error = result.err();
             }

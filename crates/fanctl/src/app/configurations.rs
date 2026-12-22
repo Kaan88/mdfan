@@ -8,10 +8,12 @@ use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::dropdown::{Dropdown, draw_dropdown};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 
+use super::question::Leave;
 use super::{FanApp, Layout, Page, T, icon, ui};
 
 mod tuning;
 pub use tuning::TuneAction;
+pub(super) use tuning::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
 
 pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
 
@@ -166,12 +168,15 @@ impl FanApp {
             self.configurations.as_mut().unwrap().open = true;
             self.refresh_configuration_names(None);
             self.rail.set_selected(RAIL_ID);
-        } else if let Some(&page) = Page::ALL.get(id as usize) {
+        } else if let Some(&page) = Page::ALL.get(id as usize)
+            && !self.ask_to_leave(Leave::Page(page))
+        {
             self.go_to_page(page);
         }
     }
 
     pub(super) fn close_configurations(&mut self) {
+        self.save_tuning();
         if let Some(manager) = self.configurations.as_mut().filter(|manager| manager.open) {
             manager.open = false;
             manager.tuning.close();
@@ -255,6 +260,14 @@ impl FanApp {
         })
     }
 
+    /// Back from AI tuning, or from one of its views.
+    pub(super) fn leave_tuning(&mut self) {
+        self.save_tuning();
+        if let Some(manager) = &mut self.configurations {
+            manager.tuning.back();
+        }
+    }
+
     pub(super) fn configuration_action(&mut self, target: T) {
         let selected = self.picked_configuration().cloned();
         let Some(manager) = self.configurations.as_mut() else {
@@ -267,7 +280,9 @@ impl FanApp {
         }
         if target == T::ConfigCancel {
             if manager.tuning.open {
-                manager.tuning.back();
+                if !self.ask_to_leave(Leave::Back) {
+                    self.leave_tuning();
+                }
                 return;
             }
             if manager.form.take().is_none() {

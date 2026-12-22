@@ -65,6 +65,9 @@ fn sensors(cfg: &Config) -> Vec<Value> {
 const MAX_EDITS: usize = 4;
 const MAX_DELTA: u8 = 5;
 const LOCK_AT: f32 = 75.;
+/// Room for a long answer around the block, but not for a whole chat.
+pub(super) const MAX_REPLY: usize = 64 * 1024;
+const PROMPT_START: &str = "Help tune this mdfan configuration.";
 const PUMP: &str = "pump and dual-purpose headers are locked";
 
 struct Allowed {
@@ -252,7 +255,7 @@ pub(super) fn prompt(round: &Round, cfg: &Config, board: &BoardDescription) -> (
         format!("{note} Do not promise that goal, and use [] where it needs such a change.\n")
     });
     let text = format!(
-        r#"Help tune this mdfan configuration. Propose three independent alternatives to the current curve set.
+        r#"{PROMPT_START} Propose three independent alternatives to the current curve set.
 Silent: reduce audible speeds and surges where thermal headroom permits.
 Balanced: smooth needless changes without sacrificing sustained cooling.
 Cool: prioritize lower load temperatures over noise. Never stack alternatives.
@@ -276,7 +279,8 @@ gains have plateaued, recommend keeping the better measured configuration. Previ
 are [curve_id,point_id,old_duty,current_duty]. Do not keep
 ratcheting duty down. Explain the evidence, tradeoff and what to repeat in two sentences.
 
-End with ONE JSON code block for me to copy into mdfan, no other keys:
+I paste your whole reply into mdfan, which accepts exactly one such JSON block. Do not repeat
+or draft it elsewhere. End with ONE JSON code block, no other keys:
 {template}
 For each alternative use [] to keep the current settings. Otherwise give 1 to {MAX_EDITS} unique triples
 [curve_id, point_id, new_integer_duty]. Each point is [id, Celsius, current_duty,
@@ -311,23 +315,64 @@ pub(super) struct Preview {
     pub edits: Vec<[usize; 4]>,
 }
 
+/// The one block in a whole reply that is meant for mdfan. Other braces, such as {this}, and
+/// JSON without any of its keys are prose. A broken block still counts, so a draft next to
+/// the final answer is never settled by a guess.
+fn block(text: &str) -> Result<&str, &'static str> {
+    const KEYS: [&str; 4] = ["trial", "silent", "balanced", "cool"];
+    let mut found = None;
+    let mut at = 0;
+    while let Some(start) = text[at..].find('{').map(|i| at + i) {
+        let rest = &text[start..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let (candidate, end) = match values.next() {
+            Some(Ok(value)) => (
+                KEYS.iter().any(|key| value.get(key).is_some()),
+                values.byte_offset(),
+            ),
+            _ => {
+                let first = rest[1..].trim_start();
+                let broken = KEYS.iter().any(|key| {
+                    first
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_prefix(key))
+                        .is_some_and(|s| s.starts_with('"'))
+                });
+                (broken, 1)
+            }
+        };
+        if candidate {
+            // A broken block reaches to the end, so it cannot pass as a valid one.
+            let whole = if end == 1 { rest } else { &rest[..end] };
+            if found.replace(whole).is_some() {
+                return Err(
+                    "The reply has more than one JSON block for mdfan. Copy only the final one, or ask for a single block.",
+                );
+            }
+        }
+        at = start + end;
+    }
+    found.ok_or(
+        "No JSON block with trial, silent, balanced and cool was found. Copy the AI's whole reply.",
+    )
+}
+
 pub(super) fn preview(
     text: &str,
     trial: &str,
     cfg: &Config,
     board: &BoardDescription,
 ) -> Result<[Option<Preview>; 3], &'static str> {
-    if text.len() > 4096 {
-        return Err("Copy only the JSON block (4 KB maximum).");
+    // The clipboard still holds the prompt until the user copies the answer.
+    if text.contains(PROMPT_START) {
+        return Err("The clipboard holds the prompt. Copy only the AI's reply to it.");
     }
-    let text = text.trim();
-    let body = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text);
-    let reply: Reply = serde_json::from_str(body)
-        .map_err(|_| "Copy just the JSON block with trial, silent, balanced and cool.")?;
+    if text.len() > MAX_REPLY {
+        return Err("The copied text is too long (64 KB maximum). Copy only the AI's last reply.");
+    }
+    let reply: Reply = serde_json::from_str(block(text)?).map_err(
+        |_| "The JSON block is not valid. It needs exactly trial, silent, balanced and cool. Ask for it again.",
+    )?;
     if reply.trial != trial {
         return Err("This reply belongs to another prompt. Copy a fresh prompt.");
     }

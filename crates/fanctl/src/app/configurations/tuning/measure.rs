@@ -221,6 +221,31 @@ impl Runner for Worker {
     }
 }
 
+/// Where a running suite is, over the loads that run at all.
+pub(super) struct Progress {
+    pub load: usize,
+    pub loads: usize,
+    /// Until the last measurement ends, without a wait below a stop limit.
+    pub seconds: u64,
+    /// The cooldown is over, but a reading is still at a stop limit.
+    pub waiting: bool,
+}
+
+impl Progress {
+    pub fn text(&self) -> String {
+        let left = match self.seconds {
+            0..60 => "less than 1 min left".into(),
+            s => format!("about {} min left", s.div_ceil(60)),
+        };
+        let wait = if self.waiting {
+            "waiting to cool, then "
+        } else {
+            ""
+        };
+        format!("Load {} of {} · {wait}{left}", self.load, self.loads)
+    }
+}
+
 pub(super) struct Recording<W = Worker> {
     pub load: usize,
     /// Fixed for the whole run. Options are locked while it records.
@@ -293,6 +318,34 @@ impl<W: Runner> Recording<W> {
             limited: false,
             awake: None,
         }
+    }
+
+    pub fn progress(&self) -> Progress {
+        let runs = |i: &usize| self.tasks[*i].is_some();
+        let phase = self.options.phase_seconds();
+        let cooldown = u64::from(self.options.cooldown_seconds);
+        let current = if self.cooling {
+            cooldown.saturating_sub(self.elapsed()) + phase
+        } else {
+            phase.saturating_sub(self.elapsed())
+        };
+        let later = (self.load + 1..LOADS.len()).filter(runs).count() as u64;
+        Progress {
+            load: (0..LOADS.len().min(self.load + 1)).filter(runs).count(),
+            loads: (0..LOADS.len()).filter(runs).count(),
+            seconds: current + later * (cooldown + phase),
+            waiting: self.cooling
+                && (0..2).any(|i| self.options.limited(i))
+                && self.elapsed() >= cooldown.max(1),
+        }
+    }
+
+    /// A suite that is `seconds` into `load`, without running anything.
+    #[cfg(test)]
+    pub fn at(mut self, load: usize, seconds: u64) -> Self {
+        self.load = load;
+        self.start_ms = self.last_ms.saturating_sub(seconds * 1000);
+        self
     }
 
     pub fn elapsed(&self) -> u64 {

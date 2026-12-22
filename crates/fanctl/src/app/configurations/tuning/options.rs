@@ -11,7 +11,16 @@ pub(super) const FIELDS: [&str; TUNING_RANGES.len()] = [
     "CPU stop limit",
     "GPU stop limit",
 ];
-const FIRST_LIMIT: usize = 3;
+pub(super) const FIRST_LIMIT: usize = 3;
+/// Where the CPU and GPU limits start when they are turned on.
+const LIMITS_ON: [u16; 2] = [95, 85];
+
+/// Warm-up, measurement and cooldown in seconds. Workloads and limits are not part of a preset.
+pub(super) const PRESETS: [(&str, [u16; 3]); 3] = [
+    ("Quick", [30, 90, 15]),
+    ("Standard", [60, 180, 30]),
+    ("Thorough", [120, 300, 60]),
+];
 
 impl Options {
     /// Idle is the baseline every comparison needs, so it always runs.
@@ -25,14 +34,26 @@ impl Options {
         ][i]
     }
 
+    fn timing(&self) -> [u16; 3] {
+        [
+            self.warmup_seconds,
+            self.measure_seconds,
+            self.cooldown_seconds,
+        ]
+    }
+
+    /// The preset these times match, if any.
+    pub(super) fn preset(&self) -> Option<usize> {
+        PRESETS.iter().position(|(_, t)| *t == self.timing())
+    }
+
     /// What would make a run with these options incomparable to one with `other`. Stop limits
     /// do not change what is measured.
     pub(super) fn differs(&self, other: &Self) -> Option<&'static str> {
         if (1..5).any(|i| self.load(i) != other.load(i)) {
             return Some("Workloads");
         }
-        let timing = |o: &Self| (o.warmup_seconds, o.measure_seconds, o.cooldown_seconds);
-        (timing(self) != timing(other)).then_some("Times")
+        (self.timing() != other.timing()).then_some("Times")
     }
 
     /// The loads and timing of `other` with this user's current stop limits.
@@ -67,28 +88,46 @@ impl Options {
         (1..5).any(|i| self.load(i)).then_some(self)
     }
 
-    /// A limit that is off sits above its highest value.
+    /// The CPU (0) or GPU (1) stop limit is set.
+    pub(super) fn limited(&self, i: usize) -> bool {
+        [self.cpu_limit_c, self.gpu_limit_c][i] != 0
+    }
+
+    /// A limit that is off has its own switch and no steps.
     fn step(mut self, i: usize, up: bool) -> Option<Self> {
         let (min, max, step) = TUNING_RANGES[i];
-        let limit = i >= FIRST_LIMIT;
         let value = self.slot(i);
         let old = *value;
-        *value = match (up, old) {
-            (true, 0) if limit => 0,
-            (false, 0) if limit => max,
-            (true, _) if limit && old == max => 0,
-            (true, _) => (old + step).min(max),
-            (false, _) => old.saturating_sub(step).max(min),
+        if i >= FIRST_LIMIT && old == 0 {
+            return None;
+        }
+        *value = if up {
+            (old + step).min(max)
+        } else {
+            old.saturating_sub(step).max(min)
         };
         (*value != old).then_some(self)
     }
 
     /// The options after this action, or `None` when it would change nothing.
-    pub(super) fn after(self, action: TuneAction) -> Option<Self> {
+    pub(super) fn after(mut self, action: TuneAction) -> Option<Self> {
         match action {
             TuneAction::Load(i) => self.flip(i),
             TuneAction::Less(i) => self.step(i, false),
             TuneAction::More(i) => self.step(i, true),
+            TuneAction::Limit(i) => {
+                *self.slot(FIRST_LIMIT + i) = if self.limited(i) { 0 } else { LIMITS_ON[i] };
+                Some(self)
+            }
+            TuneAction::Preset(i) => {
+                let old = self;
+                [
+                    self.warmup_seconds,
+                    self.measure_seconds,
+                    self.cooldown_seconds,
+                ] = PRESETS[i].1;
+                (self != old).then_some(self)
+            }
             TuneAction::Defaults => (self != Self::default()).then(Self::default),
             _ => None,
         }
@@ -96,7 +135,6 @@ impl Options {
 
     pub(super) fn text(mut self, i: usize) -> String {
         match *self.slot(i) {
-            0 if i >= FIRST_LIMIT => "Off".into(),
             v if i >= FIRST_LIMIT => format!("{v} °C"),
             v => duration(v),
         }

@@ -767,7 +767,8 @@ impl Layout {
     /// a target that is hit-tested elsewhere (the caption buttons, the rail, a chip's button).
     pub fn rect_of(&self, t: T) -> Option<Rect> {
         Some(match t {
-            T::Caption(_) | T::Rail | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
+            T::Caption(_) | T::Rail | T::ImportScope | T::ImportCancel | T::ImportUse
+            | T::LeaveScope | T::LeaveKeep | T::LeaveStop => return None,
             T::ChipSource(i) => self.s_chips.get(i).copied().unwrap_or_default(),
             T::Pause => self.pause,
             T::BannerAction => self.banner_action.unwrap_or_default(),

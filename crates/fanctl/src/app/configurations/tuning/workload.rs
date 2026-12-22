@@ -62,8 +62,63 @@ pub(super) fn unelevated() -> bool {
     }
 }
 
-pub(super) fn plan(gpu: bool, options: &Options) -> [Option<Task>; 5] {
-    let compiler = std::env::var_os("RUSTUP_HOME")
+/// The programs a suite can use, as found on disk. Finding them scans folders, so the window
+/// keeps the result and looks again only when it opens, its loads change or a run starts.
+#[derive(Clone, Default)]
+pub(super) struct Tools {
+    pub rustc: Option<PathBuf>,
+    pub blender: Option<PathBuf>,
+}
+
+impl Tools {
+    pub fn plan(&self, gpu: bool, options: &Options) -> [Option<Task>; 5] {
+        let render = |mode| self.blender.clone().map(|path| Task::Render(path, mode));
+        let mut tasks = [
+            Some(Task::Idle),
+            self.rustc.clone().map(Task::Rust),
+            render("CPU").or(Some(Task::Native)),
+            render("GPU").filter(|_| gpu),
+            render("MIXED").filter(|_| gpu),
+        ];
+        for (i, task) in tasks.iter_mut().enumerate() {
+            if !options.load(i) {
+                *task = None;
+            }
+        }
+        tasks
+    }
+
+    /// Which chosen loads [`plan`](Self::plan) leaves out, and why. Whether Blender finds one
+    /// usable NVIDIA device is known only once it runs, so it is not said here.
+    pub fn missing(&self, gpu: bool, options: &Options) -> Option<String> {
+        let tasks = self.plan(gpu, options);
+        let left_out = |i: usize| options.load(i) && tasks[i].is_none();
+        let mut parts = Vec::new();
+        if left_out(1) {
+            parts.push("Stable Rust not found: Rust build will be skipped.".to_owned());
+        }
+        let renders: Vec<_> = [3, 4]
+            .into_iter()
+            .filter(|&i| left_out(i))
+            .map(|i| super::LOADS[i])
+            .collect();
+        if !renders.is_empty() {
+            let why = if self.blender.is_none() {
+                "Blender 4.2 or newer not found"
+            } else {
+                "No GPU reading"
+            };
+            parts.push(format!(
+                "{why}: {} will be skipped.",
+                crate::logic::join_names(&renders)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+pub(super) fn find_tools() -> Tools {
+    let rustc = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".rustup")))
         .map(|root| root.join(r"toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe"))
@@ -84,20 +139,7 @@ pub(super) fn plan(gpu: bool, options: &Options) -> [Option<Task>; 5] {
         })
         .max()
         .map(|(_, exe)| exe);
-    let render = |mode| blender.clone().map(|path| Task::Render(path, mode));
-    let mut tasks = [
-        Some(Task::Idle),
-        compiler.map(Task::Rust),
-        render("CPU").or(Some(Task::Native)),
-        render("GPU").filter(|_| gpu),
-        render("MIXED").filter(|_| gpu),
-    ];
-    for (i, task) in tasks.iter_mut().enumerate() {
-        if !options.load(i) {
-            *task = None;
-        }
-    }
-    tasks
+    Tools { rustc, blender }
 }
 
 // The UI owns the only sender. Closing the window, cancellation or a stalled UI
@@ -330,7 +372,8 @@ mod tests {
     fn smoke_workloads() {
         assert!(unelevated());
         let mut failed = Vec::new();
-        let mut tasks = plan(true, &Options::default())
+        let mut tasks = find_tools()
+            .plan(true, &Options::default())
             .into_iter()
             .skip(1)
             .flatten()

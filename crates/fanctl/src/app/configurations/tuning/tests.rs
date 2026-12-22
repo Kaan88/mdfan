@@ -82,7 +82,85 @@ fn reply(id: &str) -> String {
 impl FanApp {
     pub(crate) fn tuning_options_shot(&mut self) {
         self.tune_action(TuneAction::Options);
+        self.tuning_tools_shot(false);
+        self.settings.prefs.tuning.cpu_limit_c = 95;
         assert!(self.configurations.as_ref().unwrap().tuning.options);
+    }
+
+    /// The detected tools, whatever this machine has installed.
+    pub(crate) fn tuning_tools_shot(&mut self, found: bool) {
+        let tool = |name: &str| found.then(|| name.into());
+        self.configurations.as_mut().unwrap().tuning.tools = Some(workload::Tools {
+            rustc: tool("rustc"),
+            blender: tool("blender"),
+        });
+    }
+
+    /// Before a first run, without Rust or Blender.
+    pub(crate) fn tuning_missing_shot(&mut self) {
+        self.tuning_shot(false);
+        self.configurations.as_mut().unwrap().tuning.round = Round {
+            key: self
+                .configurations
+                .as_ref()
+                .unwrap()
+                .tuning
+                .round
+                .key
+                .clone(),
+            ..Round::default()
+        };
+        self.tuning_tools_shot(false);
+    }
+
+    /// A suite in its third load; `ask` also shows the question before leaving it.
+    pub(crate) fn tuning_running_shot(&mut self, ask: bool) {
+        self.tuning_shot(false);
+        let status = self.status.unwrap();
+        let run = Recording::new(&status, &self.saved, all_tasks(), Options::default());
+        let session = &mut self.configurations.as_mut().unwrap().tuning;
+        for result in &mut session.round.results[2..] {
+            *result = None;
+        }
+        session.recording = Some(run.at(2, 100));
+        if ask {
+            self.configuration_action(T::ConfigCancel);
+            assert!(self.question.is_some());
+        }
+    }
+
+    /// Four edits per column on curves with many, long-named fans.
+    pub(crate) fn tuning_fans_shot(&mut self) {
+        for (i, c) in self.saved.channels.iter_mut().enumerate().skip(2) {
+            c.profile = Some("Case".into());
+            c.min_duty = c.min_duty.max(20);
+            c.stop_duty = 0;
+            c.name = [
+                "Radiator exhaust over the cage",
+                "Floor",
+                "Front intake, upper",
+            ][i % 3]
+                .into();
+        }
+        self.edit = self.saved.clone();
+        self.configurations.as_mut().unwrap().revision = self.saved.revision();
+        self.tuning_shot(false);
+        let cfg = self.saved.clone();
+        let session = &mut self.configurations.as_mut().unwrap().tuning;
+        let (trial, text) = proposal::prompt(&session.round, &cfg, BOARD);
+        let data: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let mut edits = vec![];
+        for curve in data["curves"].as_array().unwrap().iter().rev() {
+            for point in curve["points"].as_array().unwrap().iter().rev() {
+                if !point[3].is_null() && edits.len() < 4 {
+                    edits.push(serde_json::json!([curve["id"], point[0], point[3][1]]));
+                }
+            }
+        }
+        assert_eq!(edits.len(), 4);
+        let reply = serde_json::json!({"trial":trial,"silent":edits,"balanced":edits,"cool":edits});
+        session.trial = Some(trial);
+        session.review(&reply.to_string(), &cfg, BOARD).unwrap();
     }
 
     /// A finished repeat whose options no longer match its source, on fans that may stop.
@@ -92,6 +170,9 @@ impl FanApp {
             c.stop_duty = 45;
         }
         self.settings.prefs.tuning.measure_seconds = 60;
+        for (i, rating) in [1, 2, 3].into_iter().enumerate() {
+            self.tune_action(TuneAction::Noise(i, rating));
+        }
         let session = &mut self.configurations.as_mut().unwrap().tuning;
         session.round.parent = Some(Parent {
             name: "Default".into(),
@@ -107,6 +188,7 @@ impl FanApp {
         s.unix_ms = crate::logic::unix_now_ms();
         self.step_for_test(Some(s), s.unix_ms);
         self.tune_action(TuneAction::Open);
+        self.tuning_tools_shot(true);
         let session = &mut self.configurations.as_mut().unwrap().tuning;
         session.round.results = simulate(&cfg).results;
         session.round.complete = true;
@@ -231,6 +313,7 @@ fn reject_out_of_bounds_duplicates_decreases_and_protected_outputs_atomically() 
     }
     assert!(parse(&good.replace("\"trial\"", "\"extra\":1,\"trial\""), &cfg).is_err());
     assert!(parse(&" ".repeat(4097), &cfg).is_err());
+    assert!(parse("", &cfg).is_err());
     let mut other = cfg.clone();
     other.channels[1].profile = Some("CPU".into());
     assert!(parse(&good, &other).is_err());
@@ -378,7 +461,7 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
     let mut bmp = mdshared_text::Bitmap::new(MIN_W as u32, MIN_H as u32);
     let mut gfx = Gfx::new();
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
-    for stage in 0..6 {
+    for stage in 0..8 {
         match stage {
             1 => app.tuning_shot(false),
             2 => app.tuning_shot(true),
@@ -394,6 +477,8 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
             }
             4 => app.settings.prefs.tuning.measure_seconds = 60,
             5 => app.tuning_options_shot(),
+            6 => app.tune_action(TuneAction::Limit(0)),
+            7 => app.tune_action(TuneAction::Limit(1)),
             _ => {}
         }
         let layout = super::super::Layout::compute(&mut painter, &app, MIN_W, MIN_H);
@@ -824,7 +909,11 @@ fn chosen_timing_and_loads_drive_the_suite_and_its_estimate() {
     };
     assert_eq!(Options::default().suite_minutes(), 22);
     assert_eq!(options.suite_minutes(), 4); // 195 s
-    let tasks = workload::plan(true, &options);
+    let tools = workload::Tools {
+        rustc: Some("rustc".into()),
+        blender: Some("blender".into()),
+    };
+    let tasks = tools.plan(true, &options);
     assert!(tasks[0].is_some() && tasks[2].is_some());
     assert!(tasks[1].is_none() && tasks[3].is_none() && tasks[4].is_none());
     let mut run = Recording::<Fake>::new(&s, &cfg, tasks, options);
@@ -851,6 +940,7 @@ fn options_are_saved_locked_while_recording_and_keep_one_load() {
     app.tuning_shot(false);
     assert!(!app.tune_enabled(TuneAction::Load(1)), "only on its view");
     app.tuning_options_shot();
+    app.settings.prefs.tuning = Options::default();
     assert!(!app.tune_enabled(TuneAction::Run));
     assert!(!app.tune_enabled(TuneAction::Defaults));
     assert!(!app.tune_enabled(TuneAction::Load(0)), "idle always runs");
@@ -860,14 +950,15 @@ fn options_are_saved_locked_while_recording_and_keep_one_load() {
     assert!(!app.tune_enabled(TuneAction::Load(2)), "the last load");
     app.tune_action(TuneAction::More(1));
     assert!(!app.tune_enabled(TuneAction::More(3)), "a limit starts off");
-    app.tune_action(TuneAction::Less(3));
-    app.tune_action(TuneAction::Less(3));
+    assert!(!app.tune_enabled(TuneAction::Less(3)));
+    app.tune_action(TuneAction::Limit(0));
+    assert_eq!(app.settings.prefs.tuning.cpu_limit_c, 95);
+    app.tune_action(TuneAction::More(3));
     let saved = crate::window_settings::Preferences::load(&path).tuning;
     assert_eq!(saved, app.settings.prefs.tuning);
     assert!(saved.cpu_render && !saved.rust_build && !saved.gpu_render && !saved.combined);
     assert_eq!((saved.measure_seconds, saved.cpu_limit_c), (210, 100));
-    app.tune_action(TuneAction::More(3));
-    app.tune_action(TuneAction::More(3));
+    app.tune_action(TuneAction::Limit(0));
     assert_eq!(app.settings.prefs.tuning.cpu_limit_c, 0);
     app.tune_action(TuneAction::Defaults);
     assert_eq!(app.settings.prefs.tuning, Options::default());
@@ -1491,4 +1582,479 @@ fn an_impossible_goal_is_explained_from_the_ranges_and_fits_the_window() {
     }
     let intro = "Workloads differ from the previous run.";
     assert!(p.paragraph_height(Face::Ui, 13., 572. - 268., intro) <= 20.);
+}
+
+fn suite(app: &mut FanApp) -> StatusBlock {
+    begin(app, all_tasks()).unwrap();
+    let mut s = app.status.unwrap();
+    feed(app, &mut s, &|_| {});
+    assert!(app.tuning_recording());
+    s
+}
+
+#[test]
+fn leaving_a_running_suite_asks_and_keeps_recording_until_stop_is_chosen() {
+    use crate::logic::Page;
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let clean = app.status;
+    let leaves: [&dyn Fn(&mut FanApp); 3] = [
+        // Esc and the Back button share this action.
+        &|app| app.configuration_action(T::ConfigCancel),
+        &|app| app.choose_rail(Page::Fans.index() as u32),
+        &|app| {
+            assert!(!app.ask_before_close(true), "a session end never waits");
+            assert!(app.ask_before_close(false));
+        },
+    ];
+    for (i, leave) in leaves.into_iter().enumerate() {
+        app.status = clean;
+        let mut s = suite(&mut app);
+        leave(&mut app);
+        assert!(app.question.is_some() && app.tuning_recording(), "{i}");
+        let before = session(&mut app).recording.as_ref().unwrap().elapsed();
+        feed(&mut app, &mut s, &|_| {});
+        assert!(session(&mut app).recording.as_ref().unwrap().elapsed() > before);
+        assert!(!app.answer_leave(false));
+        assert!(app.tuning_recording() && app.question.is_none() && app.configurations_open());
+
+        leave(&mut app);
+        // Only closing the window is left to the host.
+        assert_eq!(app.answer_leave(true), i == 2);
+        assert_eq!(app.tuning_recording(), i == 2);
+        assert_eq!(app.page == Page::Fans, i > 0);
+        session(&mut app).abandon();
+        app.open_configurations_for_test();
+        session(&mut app).open = true;
+    }
+    // Nothing records: no question, and Cancel suite acts at once.
+    app.status = clean;
+    app.go_to_page(Page::Fans);
+    app.open_configurations_for_test();
+    session(&mut app).open = true;
+    suite(&mut app);
+    app.tune_action(TuneAction::Cancel);
+    assert!(!app.tuning_recording() && app.question.is_none());
+    app.choose_rail(Page::Curves.index() as u32);
+    assert!(app.question.is_none() && app.page == Page::Curves);
+}
+
+#[test]
+fn the_question_goes_away_when_the_suite_ends_and_an_accepted_import_is_kept() {
+    use super::super::super::question::Leave;
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let clean = app.status;
+    let mut s = suite(&mut app);
+    assert!(app.ask_to_leave(Leave::Close));
+    assert!(!app.take_suite_end());
+    feed(&mut app, &mut s, &|s| s.pid += 1);
+    assert!(!app.tuning_recording() && app.question.is_none());
+    assert!(session(&mut app).error.is_some());
+    assert!(app.take_suite_end(), "a failure is announced");
+    assert!(!app.take_suite_end(), "once");
+
+    let import = || {
+        fanctl_core::fancontrol_import::from_json(
+            br#"{"FanControl":{"FanCurves":[{"Name":"Flat","Percent":42}],"Controls":[]}}"#,
+            Some(BOARD),
+        )
+    };
+    for stop in [true, false] {
+        app.status = clean;
+        let mut s = suite(&mut app);
+        app.show_import(import());
+        app.finish_import(true);
+        assert!(app.question.is_some() && app.tuning_recording());
+        assert!(app.pending.is_empty(), "nothing is staged yet");
+        if stop {
+            app.answer_leave(true);
+            assert!(!app.tuning_recording());
+            assert_eq!(app.edit.profiles[0].name, "Flat");
+            app.do_revert();
+            app.open_configurations_for_test();
+            session(&mut app).open = true;
+        } else {
+            feed(&mut app, &mut s, &|s| s.pid += 1);
+            assert!(app.question.is_none() && app.import_dialog.is_some());
+        }
+    }
+    app.finish_import(false);
+
+    // A finished suite is announced; one the user cancels is not.
+    app.status = clean;
+    app.take_suite_end();
+    begin(&mut app, [Some(Task::Idle), None, None, None, None]).unwrap();
+    let mut s = clean.unwrap();
+    for _ in 0..240 {
+        assert!(!app.take_suite_end());
+        feed(&mut app, &mut s, &|_| {});
+    }
+    assert!(app.take_suite_end());
+    app.status = clean;
+    suite(&mut app);
+    app.tune_action(TuneAction::Cancel);
+    assert!(!app.take_suite_end());
+}
+
+#[test]
+fn the_question_draws_two_reachable_buttons_at_minimum_size() {
+    use crate::logic::{MIN_H, MIN_W, overlaps};
+    use mdshared_ui::gfx::{Gfx, Painter};
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    suite(&mut app);
+    app.configuration_action(T::ConfigCancel);
+    let mut bmp = mdshared_text::Bitmap::new(MIN_W as u32, MIN_H as u32);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    app.draw_all(&mut p, (MIN_W, MIN_H), false, true, |_, _| {});
+    let [keep, stop] = app.question.as_ref().unwrap().buttons();
+    assert!(keep.w > 0. && stop.w > 0. && !overlaps(keep, stop));
+    assert!(keep.right() <= MIN_W && keep.bottom() <= MIN_H);
+    assert_eq!(app.focus.focused(), Some(T::LeaveKeep));
+    app.focus.tab(false);
+    assert_eq!(
+        app.focus.focused(),
+        Some(T::LeaveStop),
+        "the keyboard stays inside"
+    );
+    app.focus.tab(false);
+    assert_eq!(app.focus.focused(), Some(T::LeaveKeep));
+}
+
+#[test]
+fn progress_counts_only_loads_that_run_and_never_goes_up() {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let mut tasks = all_tasks();
+    tasks[1] = None;
+    let mut run = Recording::<Fake>::new(&s, &cfg, tasks, Options::default());
+    assert_eq!(run.progress().text(), "Load 1 of 4 · about 18 min left");
+    let mut results = Results::default();
+    let mut last = run.progress().seconds;
+    assert_eq!(last, 4 * 240 + 3 * 30);
+    for n in 1.. {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        if run.push(&s, &cfg, BOARD, &mut results).unwrap() {
+            assert_eq!(n, 4 * 240 + 3 * 30);
+            break;
+        }
+        let progress = run.progress();
+        assert!(progress.seconds <= last && !progress.waiting, "{n}");
+        assert!(progress.load <= progress.loads && progress.loads == 4);
+        last = progress.seconds;
+        if n == 300 {
+            assert_eq!(progress.text(), "Load 2 of 4 · about 13 min left");
+        }
+    }
+    assert!(last <= 1);
+}
+
+#[test]
+fn progress_stays_sane_while_a_load_is_cut_short_or_waits_below_a_limit() {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let options = Options {
+        cpu_limit_c: 90,
+        ..Options::default()
+    };
+    let mut run = Recording::<Fake>::new(&s, &cfg, all_tasks(), options);
+    let mut results = Results::default();
+    let (mut last, mut waited) = (u64::MAX, false);
+    for n in 1..=600 {
+        s.tick = n;
+        s.unix_ms = n * 1000;
+        s.cpu_package = if run.load == 0 { 60. } else { 91. };
+        if run.push(&s, &cfg, BOARD, &mut results).unwrap() {
+            break;
+        }
+        let progress = run.progress();
+        assert!(progress.seconds <= last, "{n}");
+        assert!(progress.seconds >= 240 || !progress.waiting);
+        waited |= progress.waiting;
+        if progress.waiting {
+            assert!(progress.text().contains("waiting to cool"));
+        }
+        last = progress.seconds;
+    }
+    assert!(waited);
+}
+
+#[test]
+fn a_whole_reply_is_accepted_when_it_holds_exactly_one_block() {
+    let cfg = Config::example();
+    let good = reply("A");
+    let parse = |text: &str| {
+        proposal::preview(text, "A", &cfg, BOARD)
+            .map(|_| ())
+            .map_err(str::to_owned)
+    };
+    let error = |text: &str| parse(text).unwrap_err();
+    for whole in [
+        good.clone(),
+        format!("```\n{good}\n```"),
+        format!(
+            "The rear fan {{see SYS_FAN1}} surges.\n\n```json\n{good}\n```\nRepeat the same loads."
+        ),
+        format!("Set {{}} and {{\"note\":1}} aside. {good} Done {{:-}}"),
+        format!("{}{good}", "Reasoning. ".repeat(1000)),
+    ] {
+        assert_eq!(parse(&whole), Ok(()), "{}", &whole[..whole.len().min(80)]);
+    }
+    let draft = good.replace("[0,2,36]", "[0,2,37]");
+    let two = error(&format!("Draft: {draft}\nFinal: {good}"));
+    assert!(two.contains("more than one"), "{two}");
+    // A broken draft is never passed over for the block after it.
+    let broken = &good[..good.len() - 12];
+    assert_eq!(error(&format!("{broken}\n```\n{good}\n```")), two);
+    assert!(error(broken).contains("not valid"));
+    assert!(error("No change is needed {really}.").contains("No JSON block"));
+    // Still strict inside the block, wherever it stands.
+    assert!(error(&format!("Text {}", good.replace("\"cool\"", "\"warm\""))).contains("not valid"));
+    let stale = proposal::preview(&reply("B"), "A", &cfg, BOARD)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error(&format!("Text {}", reply("B"))), stale);
+    let long = format!("{}{good}", " ".repeat(proposal::MAX_REPLY));
+    assert!(error(&long).contains("too long"));
+    // The prompt itself is still on the clipboard.
+    let (_, prompt) = proposal::prompt(&simulate(&cfg), &cfg, BOARD);
+    assert!(error(&prompt).contains("holds the prompt"));
+}
+
+#[test]
+fn missing_tools_are_named_for_the_chosen_loads_only() {
+    let options = Options::default();
+    let none = workload::Tools::default();
+    let text = none.missing(true, &options).unwrap();
+    assert_eq!(
+        text,
+        "Stable Rust not found: Rust build will be skipped. Blender 4.2 or newer not found: GPU render and Combined will be skipped."
+    );
+    let all = workload::Tools {
+        rustc: Some("rustc".into()),
+        blender: Some("blender".into()),
+    };
+    assert_eq!(all.missing(true, &options), None);
+    assert!(
+        all.missing(false, &options)
+            .unwrap()
+            .starts_with("No GPU reading")
+    );
+    let chosen = Options {
+        rust_build: false,
+        gpu_render: false,
+        combined: false,
+        ..options
+    };
+    assert_eq!(
+        none.missing(false, &chosen),
+        None,
+        "the CPU render has a built-in fallback"
+    );
+    // What is announced is exactly what the run leaves out.
+    for tools in [&none, &all] {
+        for gpu in [true, false] {
+            let plan = tools.plan(gpu, &options);
+            let text = tools.missing(gpu, &options).unwrap_or_default();
+            for i in 1..5 {
+                assert_eq!(text.contains(LOADS[i]), plan[i].is_none(), "{i} {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn presets_set_only_times_inside_their_ranges() {
+    use crate::window_settings::TUNING_RANGES;
+    let mut custom = Options {
+        rust_build: false,
+        cpu_limit_c: 90,
+        ..Options::default()
+    };
+    assert_eq!(
+        Options::default().preset(),
+        Some(1),
+        "Standard is the default"
+    );
+    for (i, (_, times)) in options::PRESETS.into_iter().enumerate() {
+        for (value, (min, max, step)) in times.into_iter().zip(TUNING_RANGES) {
+            assert!(
+                (min..=max).contains(&value) && (value - min) % step == 0,
+                "{value}"
+            );
+        }
+        if let Some(next) = custom.after(TuneAction::Preset(i)) {
+            custom = next;
+        }
+        assert_eq!(custom.preset(), Some(i));
+        assert!(!custom.rust_build && custom.cpu_limit_c == 90 && custom.gpu_limit_c == 0);
+        assert_eq!(custom.after(TuneAction::Preset(i)), None);
+    }
+    custom = custom.after(TuneAction::Less(0)).unwrap();
+    assert_eq!(custom.preset(), None);
+}
+
+#[test]
+fn a_noise_rating_is_chosen_directly_and_cleared_by_choosing_it_again() {
+    let (_dir, _store, mut app) = fixture();
+    app.tuning_shot(false);
+    let noise = |app: &mut FanApp| session(app).round.results[2].as_ref().unwrap().noise;
+    for rating in [3, 1, 2] {
+        session(&mut app).trial = Some("old".into());
+        app.tune_action(TuneAction::Noise(2, rating));
+        assert_eq!(noise(&mut app), NOISE[rating]);
+        assert!(
+            session(&mut app).trial.is_none(),
+            "a new rating needs a new prompt"
+        );
+    }
+    app.tune_action(TuneAction::Noise(2, 2));
+    assert_eq!(noise(&mut app), NOISE[0]);
+}
+
+#[test]
+fn proposals_name_fans_in_the_window_and_never_in_the_prompt() {
+    use mdshared_ui::gfx::{Face, Gfx, Painter};
+    let mut cfg = Config::example();
+    let long = "Radiator exhaust above the drive cage";
+    for (i, c) in cfg.channels.iter_mut().enumerate() {
+        c.profile = Some(if i == 0 { "CPU" } else { "Case" }.into());
+        c.name = if i % 2 == 0 {
+            format!("{long} {i}")
+        } else {
+            " ".into()
+        };
+    }
+    let names = view::fans(&cfg, BOARD, 2);
+    assert_eq!(names.len(), cfg.channels.len() - 1);
+    assert_eq!(
+        names[0], BOARD.headers[1].name,
+        "an unnamed fan shows its header"
+    );
+    assert_eq!(names[1], format!("{long} 2"));
+    let (_, prompt) = proposal::prompt(&Round::default(), &cfg, BOARD);
+    assert!(!prompt.contains("Radiator"));
+
+    let mut bmp = mdshared_text::Bitmap::new(8, 8);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    let (one, more) = view::fan_line(&mut p, &names[1..], 180.);
+    assert!(one.starts_with("Fans: Radiator") && more.starts_with(" +") && more.ends_with(" more"));
+    let (all, more) = view::fan_line(&mut p, &["Rear", "Top"], 180.);
+    assert_eq!((all.as_str(), more.as_str()), ("Fans: Rear, Top", ""));
+    let width = p.measure(Face::Ui, 12., "Fans: Rear, Top");
+    assert_eq!(
+        view::fan_line(&mut p, &["Rear", "Top"], width - 1.).1,
+        " +1 more"
+    );
+}
+
+fn held_options() -> (tempfile::TempDir, std::path::PathBuf, FanApp) {
+    let (dir, _store, mut app) = fixture();
+    let path = dir.path().join("window.toml");
+    app.settings.path = Some(path.clone());
+    app.tuning_shot(false);
+    app.tuning_options_shot();
+    (dir, path, app)
+}
+
+#[test]
+fn a_held_button_repeats_to_the_end_and_saves_once_when_let_go() {
+    let (_dir, path, mut app) = held_options();
+    let on_disk = || {
+        crate::window_settings::Preferences::load(&path)
+            .tuning
+            .measure_seconds
+    };
+    let more = T::Tune(TuneAction::More(1));
+    app.pressed.press(more);
+    assert!(app.hold_press(more));
+    for step in 1..=5 {
+        assert!(app.hold_tick());
+        assert_eq!(app.settings.prefs.tuning.measure_seconds, 180 + 30 * step);
+    }
+    assert_eq!(on_disk(), 180, "nothing is written while it repeats");
+    assert!(app.hold_end(), "the release is no extra click");
+    assert_eq!(on_disk(), 330);
+    assert!(!app.hold_tick(), "a late timer does nothing");
+    assert_eq!(app.settings.prefs.tuning.measure_seconds, 330);
+
+    // Leaving the button stops and saves.
+    app.pressed.press(more);
+    app.hold_press(more);
+    assert!(app.hold_tick());
+    app.hover = Some(T::Tune(TuneAction::Less(1)));
+    app.hold_moved();
+    assert!(!app.pressed.is(&more) && !app.hold_tick());
+    assert_eq!(on_disk(), 360);
+    // So does losing the focus.
+    app.pressed.press(more);
+    app.hold_press(more);
+    assert!(app.hold_tick());
+    app.let_go();
+    assert!(!app.hold_tick());
+    assert_eq!(on_disk(), 390);
+    // And the end of the range, before the button is let go.
+    app.pressed.press(more);
+    app.hold_press(more);
+    while app.hold_tick() {}
+    assert_eq!(on_disk(), crate::window_settings::TUNING_RANGES[1].1);
+    // A plain click repeats nothing, so its release still acts.
+    let less = T::Tune(TuneAction::Less(1));
+    app.pressed.press(less);
+    app.hold_press(less);
+    assert!(!app.hold_end());
+    // Other buttons never repeat.
+    assert!(!app.hold_press(T::Tune(TuneAction::Preset(0))));
+}
+
+#[test]
+fn a_held_key_steps_at_a_bounded_rate_and_its_last_value_is_saved() {
+    use std::time::{Duration, Instant};
+    let (_dir, path, mut app) = held_options();
+    let on_disk = || {
+        crate::window_settings::Preferences::load(&path)
+            .tuning
+            .warmup_seconds
+    };
+    let more = T::Tune(TuneAction::More(0));
+    let start = Instant::now();
+    assert!(
+        !app.hold_key(more, true, start),
+        "a repeat that began elsewhere"
+    );
+    assert!(app.hold_key(more, false, start));
+    let first = app.settings.prefs.tuning.warmup_seconds;
+    assert!(!app.hold_key(more, true, start + Duration::from_millis(30)));
+    assert!(app.hold_key(more, true, start + EVERY));
+    assert!(app.settings.prefs.tuning.warmup_seconds > first);
+    assert!(!app.hold_key(T::Tune(TuneAction::Less(0)), true, start + EVERY * 2));
+    assert_eq!(on_disk(), 60);
+    // Leaving the page before the timer still keeps the value.
+    let last = app.settings.prefs.tuning.warmup_seconds;
+    app.configuration_action(T::ConfigCancel);
+    assert_eq!(on_disk(), last);
+}
+
+#[test]
+fn a_stop_limit_reads_as_off_until_its_switch_is_used() {
+    let off = Options::default();
+    for i in 0..2 {
+        assert!(!off.limited(i));
+        assert_eq!(off.after(TuneAction::Less(3 + i)), None);
+        assert_eq!(off.after(TuneAction::More(3 + i)), None);
+        let on = off.after(TuneAction::Limit(i)).unwrap();
+        assert!(on.limited(i) && !on.limited(1 - i));
+        assert!(on.after(TuneAction::Less(3 + i)).is_some());
+        assert_eq!(on.after(TuneAction::Limit(i)), Some(off));
+        // Steps end at the range and never switch the limit off.
+        let mut low = on;
+        while let Some(next) = low.after(TuneAction::Less(3 + i)) {
+            low = next;
+        }
+        assert!(low.limited(i));
+    }
 }

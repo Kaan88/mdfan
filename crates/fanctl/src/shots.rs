@@ -133,6 +133,19 @@ mod render {
         repeat.open_configurations_for_test();
         repeat.tuning_repeat_shot();
         render(&mut repeat, Page::Overview, &format!("ai-repeat{tag}"), dark, dir, size);
+        type Shot = (&'static str, fn(&mut FanApp));
+        let shots: [Shot; 4] = [
+            ("ai-running", |app| app.tuning_running_shot(false)),
+            ("ai-leave", |app| app.tuning_running_shot(true)),
+            ("ai-missing", |app| app.tuning_missing_shot()),
+            ("ai-preview-fans", |app| app.tuning_fans_shot()),
+        ];
+        for (name, stage) in shots {
+            let mut app = fresh_app().with_configurations(Some(store.clone()), Name::default());
+            app.open_configurations_for_test();
+            stage(&mut app);
+            render(&mut app, Page::Overview, &format!("{name}{tag}"), dark, dir, size);
+        }
         app.configuration_action_for_test(T::ConfigNew, 0);
         render(&mut app, Page::Overview, &format!("configuration-new{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigCancel, 0);

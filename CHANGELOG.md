@@ -4,6 +4,11 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Remove the fixed 95 °C CPU and 85 °C GPU cutoffs from **AI tuning**. The hardware throttles itself, and many CPUs normally reach 95 °C under a full render. Stop limits are now optional and off by default.
+- Add **AI tuning → Options**: choose the workloads, warm-up, measurement and cooldown times, and optional stop limits. The choices are saved.
+- Keep an AI tuning run going when a derived sensor really reads 100 °C, instead of treating it as a missing reading.
+- Tell the AI how to read results from a throttling CPU or GPU, and record each measurement's warm-up time in the prompt.
+
 ## 0.4.0 - 2026-12-17
 
 - Add **Configurations → AI tuning** with an automated workload suite, one clipboard prompt for Silent, Balanced and Cool, and a side-by-side preview that saves separate configurations for repeat testing.

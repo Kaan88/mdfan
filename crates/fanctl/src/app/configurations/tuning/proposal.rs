@@ -175,7 +175,6 @@ pub(super) fn prompt(round: &Round, cfg: &Config, board: &BoardDescription) -> (
         cool: vec![],
     })
     .unwrap();
-    let warmup = super::measure::WARMUP;
     let text = format!(
         r#"Help tune this mdfan configuration. Propose three independent alternatives to the current curve set.
 Silent: reduce audible speeds and surges where thermal headroom permits.
@@ -183,7 +182,12 @@ Balanced: smooth needless changes without sacrificing sustained cooling.
 Cool: prioritize lower load temperatures over noise. Never stack alternatives.
 
 These are automated workloads, not verified utilization. Compare only matching workloads,
-similar durations, throughput and ambient conditions. Each phase excludes {warmup} s warm-up.
+warmup_seconds, durations and ambient conditions. Measurements exclude the warm-up.
+The user chooses the workloads; "Turned off in Options" is not a failure.
+CPUs and GPUs throttle themselves near their limits, and this suite does not stop them there.
+A component held at its limit stops getting hotter while throughput falls. When a reading
+plateaus there, compare completed_units per second, treat cooling as already insufficient for
+that load, and do not propose lower duties for it.
 Completed units are compiled libraries or rendered frames. Combined is not a game.
 Window observations, not every engine tick. CPU, GPU and input_c are Celsius; duty is
 commanded percent. swing_per_min is total absolute sample change per minute. Null means

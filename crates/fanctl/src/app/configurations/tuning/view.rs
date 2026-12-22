@@ -1,11 +1,22 @@
 use super::super::{ConfigLayout, Layout, ui};
-use super::measure::{END, WARMUP};
+use super::options::{FIELDS, OFF, duration};
 use super::{FanApp, GOALS, LOADS, Session, T, TuneAction::*};
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::toggle::{self, Toggle};
 
 fn row(index: usize) -> f32 {
     98. + 44. * index as f32
+}
+
+fn option_row(index: usize) -> f32 {
+    72. + 44. * index as f32
+}
+
+/// The left and right edge of the workload column and of the timing column.
+fn option_columns(x: f32, w: f32) -> ((f32, f32), (f32, f32)) {
+    let col = w / 2. - 20.;
+    ((x, x + col), (x + w - col, x + w))
 }
 
 pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, session: &Session) {
@@ -23,6 +34,24 @@ pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, session: &
             );
         }
         return;
+    }
+    if session.options {
+        let (left, right) = option_columns(x, w);
+        for i in 0..LOADS.len() {
+            let cy = y + option_row(i);
+            if i > 0 {
+                let (tw, th) = (toggle::TOGGLE_W, toggle::TOGGLE_H);
+                let toggle = Rect::new(left.1 - tw, cy - th / 2., tw, th);
+                view.set(T::Tune(Load(i)), toggle);
+            }
+            view.set(T::Tune(Less(i)), Rect::new(right.1 - 150., cy - 15., 30., 30.));
+            view.set(T::Tune(More(i)), Rect::new(right.1 - 30., cy - 15., 30., 30.));
+        }
+        view.set(T::Tune(Defaults), Rect::new(r - 134., y + 418., 134., 32.));
+        return;
+    }
+    if session.recording.is_none() {
+        view.set(T::Tune(Options), Rect::new(r - 82., y + 14., 82., 30.));
     }
     for i in 0..LOADS.len() {
         let top = y + row(i) - 15.;
@@ -56,6 +85,8 @@ pub(in crate::app::configurations) fn draw(
     let before = parent.filter(|_| s.previous);
     let title = if s.preview.is_some() {
         "Compare proposals"
+    } else if s.options {
+        "AI tuning options"
     } else {
         "AI tuning"
     };
@@ -127,7 +158,10 @@ pub(in crate::app::configurations) fn draw(
                 .map_or("Save copy", |name| name.as_str());
             button(p, T::Tune(Save(i)), label, Kind::Secondary);
         }
+    } else if s.options {
+        draw_options(app, p, l, focused);
     } else {
+        let options = app.settings.prefs.tuning;
         let results = before.map_or(&s.round.results, |b| &b.results);
         let intro = if s.previous {
             "Previous readings for comparison. Choose Current to resume testing.".into()
@@ -137,9 +171,12 @@ pub(in crate::app::configurations) fn draw(
                 b.name
             )
         } else {
-            "A full run takes about 22 min. Leave the PC idle. mdfan starts available workloads in sequence and stops at 95 °C CPU or 85 °C GPU.".into()
+            format!(
+                "Runs up to {} min of workloads in sequence. Leave the PC idle meanwhile.",
+                options.suite_minutes()
+            )
         };
-        p.paragraph(Face::Ui, 13., x, y + 14., w, &intro, pal.muted);
+        p.paragraph(Face::Ui, 13., x, y + 14., w - 98., &intro, pal.muted);
         for (dx, label) in [
             (0., "WORKLOAD"),
             (112., "CPU P95"),
@@ -159,14 +196,17 @@ pub(in crate::app::configurations) fn draw(
             if let Some(run) = active {
                 let elapsed = run.elapsed();
                 let progress = if run.cooling {
-                    format!("Cooling down · {} s", 30u64.saturating_sub(elapsed))
+                    format!(
+                        "Cooling down · {} s",
+                        u64::from(run.options.cooldown_seconds).saturating_sub(elapsed)
+                    )
                 } else {
-                    let stage = if elapsed < WARMUP {
+                    let stage = if elapsed < u64::from(run.options.warmup_seconds) {
                         "Warming up"
                     } else {
                         "Measuring"
                     };
-                    let left = END.saturating_sub(elapsed);
+                    let left = run.options.phase_seconds().saturating_sub(elapsed);
                     format!("{stage} · {}:{:02} left", left / 60, left % 60)
                 };
                 p.text(
@@ -198,7 +238,11 @@ pub(in crate::app::configurations) fn draw(
             } else {
                 let hint = if s.previous {
                     "Not recorded"
-                } else if let Some(skip) = s.round.skipped[i] {
+                } else if s.recording.is_none() && !options.load(i) {
+                    OFF
+                } else if let Some(skip) =
+                    s.round.skipped[i].filter(|&skip| skip != OFF || s.recording.is_some())
+                {
                     skip
                 } else {
                     [
@@ -213,12 +257,17 @@ pub(in crate::app::configurations) fn draw(
             }
         }
         ui::divider(p, pal, x, y + 296., w);
-        let hint = if s.recording.is_some() {
-            "Each phase warms up for 60 s and measures for 3 min. Work counts completed builds or frames. Leaving AI tuning cancels the suite. You can minimize this window."
+        let hint = if let Some(run) = &s.recording {
+            format!(
+                "Each phase warms up for {} and measures for {}. Work counts completed builds or frames. Leaving AI tuning cancels the suite. You can minimize this window.",
+                duration(run.options.warmup_seconds),
+                duration(run.options.measure_seconds)
+            )
         } else {
-            "Duty is the mean across assigned headers. Measurements stay in this window. Copy sends nothing online: paste the prompt into your AI for Silent, Balanced and Cool proposals."
+            "Duty is the mean across assigned headers. Measurements stay in this window. Copy sends nothing online: paste the prompt into your AI for Silent, Balanced and Cool proposals.".into()
         };
-        p.paragraph(Face::Ui, 12.5, x, y + 310., w, hint, pal.muted);
+        p.paragraph(Face::Ui, 12.5, x, y + 310., w, &hint, pal.muted);
+        button(p, T::Tune(Options), "Options", Kind::Secondary);
         button(
             p,
             T::Tune(Compare),
@@ -249,7 +298,10 @@ pub(in crate::app::configurations) fn draw(
         );
         button(p, T::Tune(Paste), "Preview reply", Kind::Secondary);
     }
-    let error = s.error.or_else(|| app.tune_ready().err());
+    // Options stay editable while the engine is stopped, so its state is no error there.
+    let error = s
+        .error
+        .or_else(|| app.tune_ready().err().filter(|_| !s.options));
     p.paragraph(
         Face::Ui,
         13.,
@@ -264,4 +316,67 @@ pub(in crate::app::configurations) fn draw(
         },
     );
     button(p, T::ConfigCancel, "Back", Kind::Subtle);
+}
+
+fn draw_options(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
+    let pal = &app.pal;
+    let options = app.settings.prefs.tuning;
+    let card = l.configurations.body;
+    let (x, y, w) = (card.x + 20., card.y, card.w - 40.);
+    let (left, right) = option_columns(x, w);
+    ui::caption(p, left.0, y + 32., "WORKLOADS", pal.muted);
+    ui::caption(p, right.0, y + 32., "TIMING AND LIMITS", pal.muted);
+    for i in 0..LOADS.len() {
+        let cy = y + option_row(i);
+        let col = left.1 - left.0;
+        ui::divider(p, pal, left.0, cy - 22., col);
+        ui::divider(p, pal, right.0, cy - 22., col);
+        p.text(Face::Ui, 13., left.0, cy, LOADS[i], pal.text, col - 70.);
+        if i == 0 {
+            let tw = p.measure(Face::Ui, 12.5, "Always on");
+            p.text(Face::Ui, 12.5, left.1 - tw, cy, "Always on", pal.muted, tw + 1.);
+        } else {
+            let target = T::Tune(Load(i));
+            let look = app.button_look(target, l, focused);
+            toggle::draw_toggle(
+                p,
+                pal,
+                l.configurations.rect_of(target),
+                &Toggle::new(options.load(i)),
+                toggle::Look {
+                    hovered: look.hovered,
+                    pressed: look.pressed,
+                    focused: look.focused,
+                    disabled: look.disabled,
+                },
+            );
+        }
+        p.text(Face::Ui, 13., right.0, cy, FIELDS[i], pal.text, col - 156.);
+        let value = Rect::new(right.1 - 120., cy - 15., 90., 30.);
+        p.text_center(Face::Semibold, 13., value, &options.text(i), pal.text);
+        for (target, label) in [(T::Tune(Less(i)), "−"), (T::Tune(More(i)), "+")] {
+            button::draw(
+                p,
+                pal,
+                l.configurations.rect_of(target),
+                label,
+                Kind::Secondary,
+                app.button_look(target, l, focused),
+            );
+        }
+    }
+    let note = format!(
+        "The suite takes up to {} min with these options. Stop limits are optional: your CPU and GPU already throttle themselves when hot. Use the same options when you repeat a run, so the results compare.",
+        options.suite_minutes()
+    );
+    p.paragraph(Face::Ui, 12.5, x, y + 292., w, &note, pal.muted);
+    let target = T::Tune(Defaults);
+    button::draw(
+        p,
+        pal,
+        l.configurations.rect_of(target),
+        "Reset to defaults",
+        Kind::Secondary,
+        app.button_look(target, l, focused),
+    );
 }

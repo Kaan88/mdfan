@@ -18,7 +18,7 @@ def require_single_gpu(nvml):
     finally:
         nvml.nvmlShutdown()
 
-mode = sys.argv[-1]
+mode, limit = sys.argv[-2:]
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
 scene.render.resolution_percentage = 100
@@ -41,7 +41,7 @@ if mode != "CPU":
         raise RuntimeError("No CPU device for combined render")
     scene.cycles.device = "GPU"
 
-deadline = time.monotonic() + 300
+deadline = time.monotonic() + int(limit)
 while time.monotonic() < deadline:
     if "FINISHED" not in bpy.ops.render.render(write_still=False):
         raise RuntimeError("Render failed")

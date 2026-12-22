@@ -1,14 +1,46 @@
 //! The window samples published ticks only. A worker must complete real work during measurement.
+use super::options::{OFF, Options};
 use super::workload::{Task, Worker};
 use crate::logic;
 use fanctl_core::board::BoardDescription;
-use fanctl_core::config::{Config, SOURCE_GPU_CORE};
+use fanctl_core::config::{Config, MixFunction, SOURCE_GPU_CORE, SensorKind};
 use fanctl_core::status::StatusBlock;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-// The v3 status block can show 100 °C for an invalid derived sensor. Follow
-// each active dependency to the raw reading and reject ambiguous failsafe values.
+/// The engine shows 100 °C for a derived sensor without a value. Whether its sources, all
+/// finite here, really produce that reading: a CPU held at 100 °C must not look like a fault.
+fn explains_100(kind: &SensorKind, sources: &[f32]) -> bool {
+    let near = |v: f32| (v - 100.).abs() < 0.05;
+    let sum = |v: &[f32]| v.iter().sum::<f32>();
+    let max = sources.iter().copied().fold(f32::MIN, f32::max);
+    let min = sources.iter().copied().fold(f32::MAX, f32::min);
+    match kind {
+        // These publish a missing value as NaN.
+        SensorKind::BoardTemperature { .. } | SensorKind::File { .. } => true,
+        SensorKind::Offset {
+            degrees,
+            proportional,
+            ..
+        } => {
+            let add = *degrees as f32 * if *proportional { max / 100. } else { 1. };
+            near(if max >= 100. { max } else { max + add })
+        }
+        // The window's older samples are not published. Only a hot source can average 100 °C.
+        SensorKind::TimeAverage { .. } | SensorKind::ExponentialMovingAvg { .. } => max >= 90.,
+        SensorKind::Mix { mix_function, .. } => near(match mix_function {
+            MixFunction::Min => min,
+            MixFunction::Max => max,
+            MixFunction::Delta => max - min,
+            MixFunction::Avg => sum(sources) / sources.len() as f32,
+            MixFunction::Sum => sum(sources),
+            MixFunction::Subtract => sources[0] - sum(&sources[1..]),
+        }),
+    }
+}
+
+// Follow each active dependency to the raw reading and reject the engine's stand-in values.
 pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
     let active = super::proposal::active(cfg);
     let mut needed: Vec<bool> = cfg
@@ -24,13 +56,15 @@ pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
     for (i, sensor) in cfg.sensors.iter().enumerate().rev() {
         if needed[i] {
             let value = logic::sensor_value(s, &sensor.name);
-            if !value.is_finite() || value == 100. {
+            let names = sensor.kind.sources();
+            let sources: Vec<f32> = names.iter().map(|n| logic::sensor_value(s, n)).collect();
+            if !value.is_finite()
+                || sources.iter().any(|v| !v.is_finite())
+                || (value == 100. && !explains_100(&sensor.kind, &sources))
+            {
                 return false;
             }
-            for name in sensor.kind.sources() {
-                if !logic::sensor_value(s, name).is_finite() {
-                    return false;
-                }
+            for name in names {
                 if let Some(j) = cfg.sensors[..i].iter().position(|v| v.name == name) {
                     needed[j] = true;
                 }
@@ -41,20 +75,28 @@ pub(super) fn inputs_valid(cfg: &Config, s: &StatusBlock) -> bool {
         !used || p.curve.composed() || logic::sensor_value(s, &p.sensor).is_finite()
     })
 }
-pub(super) fn check_temperatures(s: &StatusBlock, require_gpu: bool) -> Result<(), &'static str> {
+pub(super) fn check_readings(s: &StatusBlock, require_gpu: bool) -> Result<(), &'static str> {
     if !s.cpu_package.is_finite() || (require_gpu && !s.gpu_core.is_finite()) {
         return Err("Missing CPU or GPU reading. Suite stopped.");
     }
-    if s.cpu_package >= 95. || s.gpu_core >= 85. {
-        return Err("Suite stopped at the CPU (95 °C) or GPU (85 °C) temperature limit.");
+    Ok(())
+}
+
+/// Off unless the user sets a limit. The CPU and GPU throttle themselves.
+pub(super) fn check_limits(s: &StatusBlock, options: &Options) -> Result<(), &'static str> {
+    let reached = |limit: u16, value: f32| limit != 0 && value >= f32::from(limit);
+    if reached(options.cpu_limit_c, s.cpu_package) {
+        return Err("Your CPU stop limit was reached. Change it in Options.");
+    }
+    if reached(options.gpu_limit_c, s.gpu_core) {
+        return Err("Your GPU stop limit was reached. Change it in Options.");
     }
     Ok(())
 }
 
 pub(super) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
 pub(super) const NOISE: [&str; 4] = ["Unrated", "Quiet", "Audible", "Loud"];
-pub(super) const WARMUP: u64 = 60;
-pub(super) const END: u64 = WARMUP + 180;
+
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Stats {
@@ -92,6 +134,7 @@ pub(super) struct Fan {
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Report {
     load: &'static str,
+    warmup_seconds: u16,
     pub seconds: u64,
     pub workload: &'static str,
     pub completed_units: Option<u64>,
@@ -108,13 +151,13 @@ impl Report {
 }
 
 pub(super) trait Runner: Sized {
-    fn start(task: Task) -> Option<Self>;
+    fn start(task: Task, limit: Duration) -> Option<Self>;
     fn progress(&mut self) -> Option<u64>;
 }
 
 impl Runner for Worker {
-    fn start(task: Task) -> Option<Self> {
-        Worker::start(task).ok()
+    fn start(task: Task, limit: Duration) -> Option<Self> {
+        Worker::start(task, limit).ok()
     }
     fn progress(&mut self) -> Option<u64> {
         self.poll()
@@ -123,6 +166,8 @@ impl Runner for Worker {
 
 pub(super) struct Recording<W = Worker> {
     pub load: usize,
+    /// Fixed for the whole run. Options are locked while it records.
+    pub options: Options,
     start_ms: u64,
     last_ms: u64,
     pid: u32,
@@ -137,7 +182,12 @@ pub(super) struct Recording<W = Worker> {
 }
 
 impl<W: Runner> Recording<W> {
-    pub fn new(first: &StatusBlock, cfg: &Config, tasks: [Option<Task>; 5]) -> Self {
+    pub fn new(
+        first: &StatusBlock,
+        cfg: &Config,
+        tasks: [Option<Task>; 5],
+        options: Options,
+    ) -> Self {
         let derived = logic::sensors_reading(cfg, SOURCE_GPU_CORE);
         let mut gpu_profiles = Vec::new();
         for p in &cfg.profiles {
@@ -156,6 +206,7 @@ impl<W: Runner> Recording<W> {
             || cfg.nvidia_profile.is_some();
         Self {
             load: 0,
+            options,
             start_ms: first.unix_ms,
             last_ms: first.unix_ms,
             pid: first.pid,
@@ -163,7 +214,9 @@ impl<W: Runner> Recording<W> {
             require_gpu: needs_gpu || first.gpu_core.is_finite(),
             samples: Vec::new(),
             skipped: std::array::from_fn(|i| {
-                tasks[i].is_none().then_some(if i == 1 {
+                tasks[i].is_none().then_some(if !options.load(i) {
+                    OFF
+                } else if i == 1 {
                     "Stable rustc not found"
                 } else {
                     "Needs Blender + GPU readings"
@@ -195,7 +248,8 @@ impl<W: Runner> Recording<W> {
             return Err("Engine restart or gap in readings. Suite stopped.");
         }
         self.require_gpu |= s.gpu_core.is_finite();
-        check_temperatures(s, self.require_gpu)?;
+        check_readings(s, self.require_gpu)?;
+        check_limits(s, &self.options)?;
         let units = match &mut self.worker {
             Some(w) => match w.progress() {
                 Some(count) => count,
@@ -212,10 +266,13 @@ impl<W: Runner> Recording<W> {
         self.tick = s.tick;
         self.last_ms = s.unix_ms;
         if self.cooling {
-            if self.elapsed() >= 30 {
+            if self.elapsed() >= u64::from(self.options.cooldown_seconds) {
                 self.start_ms = self.last_ms;
                 self.cooling = false;
-                self.worker = W::start(self.tasks[self.load].clone().unwrap());
+                self.worker = W::start(
+                    self.tasks[self.load].clone().unwrap(),
+                    Duration::from_secs(self.options.phase_seconds() + 30),
+                );
                 if self.worker.is_none() {
                     self.skipped[self.load] = Some("Could not start workload");
                     return Ok(self.advance());
@@ -223,15 +280,15 @@ impl<W: Runner> Recording<W> {
             }
             return Ok(false);
         }
-        if self.elapsed() < WARMUP {
+        if self.elapsed() < u64::from(self.options.warmup_seconds) {
             return Ok(false);
         }
         let initial = *self.initial_units.get_or_insert(units);
-        if self.samples.len() >= 512 {
+        if self.samples.len() >= 3 * usize::from(self.options.measure_seconds) {
             return Err("Unexpected sampling rate. Suite stopped.");
         }
         self.samples.push(*s);
-        if self.elapsed() < END {
+        if self.elapsed() < self.options.phase_seconds() {
             return Ok(false);
         }
         if self.worker.is_some() && units <= initial {
@@ -263,7 +320,7 @@ impl<W: Runner> Recording<W> {
     ) -> Result<Report, &'static str> {
         let first = self.samples.first().ok_or("No readings yet.")?;
         let seconds = (self.last_ms - first.unix_ms) / 1000;
-        if seconds < 170
+        if seconds + 10 < u64::from(self.options.measure_seconds)
             || self.samples.len()
                 < (seconds * 750) as usize / cfg.poll_interval_ms.max(1000) as usize
         {
@@ -306,6 +363,7 @@ impl<W: Runner> Recording<W> {
             load: LOADS[self.load],
             workload: self.tasks[self.load].as_ref().unwrap().label(),
             completed_units: self.worker.as_ref().map(|_| units),
+            warmup_seconds: self.options.warmup_seconds,
             seconds,
             cpu: summarize(&|s| s.cpu_package).ok_or("No CPU readings.")?,
             gpu: summarize(&|s| s.gpu_core),

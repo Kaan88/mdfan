@@ -124,6 +124,9 @@ mod render {
         tuning.open_configurations_for_test();
         tuning.tuning_shot(false);
         render(&mut tuning, Page::Overview, &format!("ai-tuning{tag}"), dark, dir, size);
+        tuning.tuning_options_shot();
+        render(&mut tuning, Page::Overview, &format!("ai-options{tag}"), dark, dir, size);
+        tuning.configuration_action_for_test(T::ConfigCancel, 0);
         tuning.tuning_shot(true);
         render(&mut tuning, Page::Overview, &format!("ai-preview{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigNew, 0);

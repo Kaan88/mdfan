@@ -27,7 +27,7 @@ class DeviceChecks(unittest.TestCase):
         context = NS(scene=scene, preferences=NS(addons={"cycles": NS(preferences=prefs)}))
         bpy = NS(context=context, ops=NS(render=NS(render=Mock(side_effect=RenderStarted))))
         script = Path(__file__).resolve().parents[1] / "crates/fanctl/src/app/configurations/tuning/blender.py"
-        with (patch.dict(sys.modules, bpy=bpy), patch.object(sys, "argv", ["bench.py", mode]),
+        with (patch.dict(sys.modules, bpy=bpy), patch.object(sys, "argv", ["bench.py", mode, "270"]),
               patch.object(ctypes, "WinDLL", return_value=nvml) as load):
             try:
                 runpy.run_path(str(script))

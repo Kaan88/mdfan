@@ -28,14 +28,27 @@ Open **Configurations → AI tuning** with a saved configuration the engine has 
 | GPU render | Blender Cycles on one CUDA device. Requires a GPU reading and exactly one NVIDIA device reported by NVML. |
 | Combined | Blender Cycles with both CPU and CUDA enabled. This measures rendering under mixed load. |
 
-mdfan looks for Blender 4.2 or newer in its standard Program Files folder and uses a factory scene in background mode. It uses temporary working folders. Missing tools and failed workloads appear as skipped. The full sequence takes about 22 minutes: 60 seconds of warm-up and three minutes of measurement per phase, with 30 seconds between phases. **Work** counts completed compilations or frames during measurement. **Duty** averages the commands across assigned headers. **P95** is the temperature at or below which 95% of the observed samples fell. The window samples roughly once per second and can miss brief peaks. **Unrated** cycles through optional noise ratings by ear.
+mdfan looks for Blender 4.2 or newer in its standard Program Files folder and uses a factory scene in background mode. It uses temporary working folders. Missing tools and failed workloads appear as skipped. With the default options the full sequence takes about 22 minutes: 60 seconds of warm-up and three minutes of measurement per phase, with 30 seconds between phases. **Work** counts completed compilations or frames during measurement. **Duty** averages the commands across assigned headers. **P95** is the temperature at or below which 95% of the observed samples fell. The window samples roughly once per second and can miss brief peaks. **Unrated** cycles through optional noise ratings by ear.
 
-The suite requires a CPU reading even when no curve uses it. It refuses to start or stops if the window observes CPU at 95 °C or GPU at 85 °C, a required temperature disappears, a required derived sensor reads exactly 100 °C (also used to indicate missing data), readings go stale, the engine restarts, or there is a stall or engine warning. These are benchmark cutoffs. Hardware limits vary. Keep the usual cooling protections enabled and stop if the machine behaves unexpectedly. The benchmark leaves fan control with the running configuration.
+**Options** chooses the suite. The choices are saved for this Windows user and are locked while a suite runs.
+
+| Option | Default | Range |
+|---|---|---|
+| Rust build, CPU render, GPU render, Combined | On | At least one stays on. Idle always runs as the baseline. |
+| Warm-up | 1 min | 0 to 10 min |
+| Measurement | 3 min | 1 to 15 min |
+| Cooldown | 30 s | 0 to 5 min |
+| CPU stop limit | Off | 70 to 105 °C |
+| GPU stop limit | Off | 60 to 95 °C |
+
+No temperature stops the suite unless you set a stop limit. Current CPUs and GPUs throttle themselves near their own limits, and many CPUs are designed to reach 95 °C or more under a full render. A component held at its limit does not get hotter while its throughput falls, so compare **Work** as well as temperatures there. Keep the hardware's own protections enabled. Short measurements can finish without a completed frame on slow hardware, which appears as skipped.
+
+The suite requires a CPU reading even when no curve uses it. It refuses to start or stops if a required temperature disappears, a required derived sensor shows the 100 °C the engine uses for missing data while its sources do not explain that value, readings go stale, the engine restarts, or there is a stall or engine warning. The benchmark leaves fan control with the running configuration.
 
 1. After idle and at least one load succeed, choose **Copy AI prompt**. Review the text before sharing it with your chosen assistant. It includes the board model, physical and configured header roles, sensor definitions, fan settings, aggregated temperatures, RPM, duty and activity counts. User-defined names are replaced with IDs or physical header labels. No API key or upload is involved.
 2. Copy the JSON block from the answer and choose **Preview reply**. Compare **Silent**, **Balanced** and **Cool** side by side. An empty alternative means keep the current settings. Ratings are subjective; the app has no microphone or sound-level data.
 3. **Save copy** creates an inactive configuration. Use **Back** twice and **Switch** to test the selected copy. The original remains available for rollback. The proposals can change up to four existing Graph or Linear duty points by at most five percentage points each. Pump and dual-purpose headers, GPU fan curves, inputs to composed curves, zero floors and stop thresholds are excluded. Points at or above 75 °C and 0% or 100% anchors stay fixed. Reductions cannot extend past 75 °C through interpolation. The active configuration, fan assignments, response settings and limits are never edited by the reply.
-4. Keep this window open. Run the suite on the copy under similar ambient conditions. **Previous** shows the source measurements. The next prompt includes both runs and the edits, and requires the same successful workloads. Prefer repeatable improvements at similar throughput. If temperatures rise too much or the difference is within ordinary variation, switch back or keep the better measured copy. Saved configurations persist; measurement history is limited to the current window and its last 12 other rounds.
+4. Keep this window open. Run the suite on the copy with the same options under similar ambient conditions. **Previous** shows the source measurements. The next prompt includes both runs and the edits, and requires the same successful workloads. Prefer repeatable improvements at similar throughput. If temperatures rise too much or the difference is within ordinary variation, switch back or keep the better measured copy. Saved configurations persist; measurement history is limited to the current window and its last 12 other rounds.
 
 ## Fans and Find my fans
 

@@ -1,4 +1,5 @@
 use super::measure::Runner;
+use super::options::Options;
 use super::workload::Task;
 use super::*;
 use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
@@ -8,7 +9,7 @@ use fanctl_core::status::{EngineState, StatusBlock};
 
 struct Fake(u64);
 impl Runner for Fake {
-    fn start(_: Task) -> Option<Self> {
+    fn start(_: Task, _: std::time::Duration) -> Option<Self> {
         Some(Self(0))
     }
     fn progress(&mut self) -> Option<u64> {
@@ -51,7 +52,7 @@ fn simulate(cfg: &Config) -> Round {
         Some(Task::Render("fake".into(), "GPU")),
         Some(Task::Render("fake".into(), "MIXED")),
     ];
-    let mut run = Recording::<Fake>::new(&s, cfg, plan);
+    let mut run = Recording::<Fake>::new(&s, cfg, plan, Options::default());
     let mut round = Round::default();
     for second in 1..=1320 {
         s.tick = second;
@@ -79,6 +80,11 @@ fn reply(id: &str) -> String {
 }
 
 impl FanApp {
+    pub(crate) fn tuning_options_shot(&mut self) {
+        self.tune_action(TuneAction::Options);
+        assert!(self.configurations.as_ref().unwrap().tuning.options);
+    }
+
     pub(crate) fn tuning_shot(&mut self, preview: bool) {
         let cfg = self.saved.clone();
         let mut s = block(&cfg);
@@ -122,6 +128,7 @@ fn aborted_or_incomplete_work_is_not_a_baseline() {
         &s,
         &cfg,
         [Some(Task::Idle), None, Some(Task::Native), None, None],
+        Options::default(),
     );
     let mut r = Round::default();
     for n in 1..=270 {
@@ -134,11 +141,7 @@ fn aborted_or_incomplete_work_is_not_a_baseline() {
     assert!(!r.ready());
     for bad in [
         StatusBlock { pid: 13, ..s },
-        StatusBlock {
-            cpu_package: 95.,
-            ..s
-        },
-        StatusBlock { gpu_core: 85., ..s },
+
         StatusBlock {
             cpu_package: f32::NAN,
             ..s
@@ -178,6 +181,8 @@ fn prompt_omits_user_names_and_paths_and_binds_reply_to_results() {
         "rustc",
         "Combined",
         "completed_units",
+        "\"warmup_seconds\":60",
+        "throttle themselves",
     ] {
         assert!(text.contains(key), "{key}");
     }
@@ -305,6 +310,7 @@ fn running_requires_clean_confirmed_status_and_stops_on_stall_or_switch() {
             &original,
             &app.saved,
             [Some(Task::Idle), None, None, None, None],
+            Options::default(),
         ));
         app.status = Some(s);
         assert!(app.tick_tuning());
@@ -316,7 +322,7 @@ fn running_requires_clean_confirmed_status_and_stops_on_stall_or_switch() {
 fn suite_skips_failed_workers_and_does_not_claim_an_idle_only_baseline() {
     struct Failed;
     impl Runner for Failed {
-        fn start(_: Task) -> Option<Self> {
+        fn start(_: Task, _: std::time::Duration) -> Option<Self> {
             Some(Self)
         }
         fn progress(&mut self) -> Option<u64> {
@@ -330,6 +336,7 @@ fn suite_skips_failed_workers_and_does_not_claim_an_idle_only_baseline() {
         &s,
         &cfg,
         [Some(Task::Idle), None, Some(Task::Native), None, None],
+        Options::default(),
     );
     let mut round = Round::default();
     for n in 1..=271 {
@@ -355,7 +362,7 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
     let mut bmp = mdshared_text::Bitmap::new(MIN_W as u32, MIN_H as u32);
     let mut gfx = Gfx::new();
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
-    for stage in 0..4 {
+    for stage in 0..5 {
         match stage {
             1 => app.tuning_shot(false),
             2 => app.tuning_shot(true),
@@ -368,6 +375,7 @@ fn keyboard_and_pointer_share_distinct_visible_targets_at_minimum_size() {
                     edits: vec![],
                 });
             }
+            4 => app.tuning_options_shot(),
             _ => {}
         }
         let layout = super::super::Layout::compute(&mut painter, &app, MIN_W, MIN_H);
@@ -641,7 +649,7 @@ fn saving_an_edit_does_not_add_spare_channels_or_reorder_the_file() {
 }
 
 #[test]
-fn run_preflight_preserves_results_when_cpu_is_missing_or_already_hot() {
+fn run_preflight_preserves_results_when_cpu_is_missing_or_over_a_chosen_limit() {
     let (_dir, store, mut app) = fixture();
     let mut cfg = Config::generic();
     for p in &mut cfg.profiles {
@@ -652,15 +660,182 @@ fn run_preflight_preserves_results_when_cpu_is_missing_or_already_hot() {
     assert!(app.poll_configurations());
     app.tuning_shot(false);
     assert!(app.tune_enabled(TuneAction::Run));
-    for (cpu, gpu) in [(f32::NAN, 40.), (95., 40.), (40., 85.)] {
+    for (cpu, gpu, limited) in [
+        (f32::NAN, 40., false),
+        (95., 40., true),
+        (40., 85., true),
+        (100., 90., false),
+    ] {
         let status = app.status.as_mut().unwrap();
         status.cpu_package = cpu;
         status.gpu_core = gpu;
-        assert!(!app.tune_enabled(TuneAction::Run));
+        app.settings.prefs.tuning = Options::default();
+        // Heat alone never blocks a run, or copying the finished one.
+        assert_eq!(app.tune_enabled(TuneAction::Run), cpu.is_finite());
+        assert_eq!(app.tune_enabled(TuneAction::Copy), cpu.is_finite());
+        if limited {
+            app.settings.prefs.tuning.cpu_limit_c = 95;
+            app.settings.prefs.tuning.gpu_limit_c = 85;
+        } else if cpu.is_finite() {
+            continue;
+        }
         app.tune_action(TuneAction::Run);
-        assert!(app.configurations.as_ref().unwrap().tuning.round.ready());
+        let session = &app.configurations.as_ref().unwrap().tuning;
+        assert!(session.round.ready());
+        assert_eq!(session.error.is_some(), limited);
         assert!(!app.tuning_recording());
     }
+}
+
+#[test]
+fn a_cpu_held_at_its_limit_keeps_recording_unless_the_user_set_a_stop_limit() {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let tasks = || [Some(Task::Idle), None, Some(Task::Native), None, None];
+    let mut results = Results::default();
+    let mut run = Recording::<Fake>::new(&s, &cfg, tasks(), Options::default());
+    (s.tick, s.unix_ms, s.cpu_package, s.gpu_core) = (1, 1000, 100., 90.);
+    assert_eq!(run.push(&s, &cfg, BOARD, &mut results), Ok(false));
+    for (cpu_limit_c, gpu_limit_c) in [(100, 0), (0, 90)] {
+        let options = Options {
+            cpu_limit_c,
+            gpu_limit_c,
+            ..Options::default()
+        };
+        let mut run = Recording::<Fake>::new(&s, &cfg, tasks(), options);
+        s.tick += 1;
+        assert!(run.push(&s, &cfg, BOARD, &mut results).is_err());
+    }
+}
+
+#[test]
+fn a_real_100_degree_reading_is_told_apart_from_a_missing_one() {
+    use fanctl_core::config::{
+        CustomSensor, MixFunction, SOURCE_CPU_PACKAGE, SOURCE_GPU_CORE, SensorKind,
+    };
+    let cpu = || SOURCE_CPU_PACKAGE.to_owned();
+    let mix = |mix_function| SensorKind::Mix {
+        mix_function,
+        sources: vec![cpu(), SOURCE_GPU_CORE.into()],
+    };
+    // (sensor, CPU, GPU) whose true value is 100 °C.
+    let real = [
+        (mix(MixFunction::Max), 100., 60.),
+        (mix(MixFunction::Avg), 105., 95.),
+        (mix(MixFunction::Sum), 55., 45.),
+        (
+            SensorKind::TimeAverage {
+                source: cpu(),
+                time_window_seconds: 10,
+            },
+            100.,
+            60.,
+        ),
+        (
+            SensorKind::Offset {
+                source: cpu(),
+                degrees: 5.,
+                proportional: false,
+            },
+            95.,
+            60.,
+        ),
+    ];
+    for (kind, cpu, gpu) in real {
+        let mut cfg = Config::generic();
+        cfg.sensors = vec![CustomSensor {
+            name: "Derived".into(),
+            kind,
+        }];
+        for p in &mut cfg.profiles {
+            p.sensor = "Derived".into();
+        }
+        let mut s = block(&cfg);
+        s.sensors[0].value = 100.;
+        (s.cpu_package, s.gpu_core) = (cpu, gpu);
+        assert!(measure::inputs_valid(&cfg, &s), "{:?}", cfg.sensors[0]);
+        // The engine's stand-in while a source has only just come back.
+        (s.cpu_package, s.gpu_core) = (50., 40.);
+        assert!(!measure::inputs_valid(&cfg, &s), "{:?}", cfg.sensors[0]);
+        s.cpu_package = f32::NAN;
+        assert!(!measure::inputs_valid(&cfg, &s), "{:?}", cfg.sensors[0]);
+    }
+}
+
+#[test]
+fn chosen_timing_and_loads_drive_the_suite_and_its_estimate() {
+    let cfg = Config::example();
+    let mut s = block(&cfg);
+    let options = Options {
+        rust_build: false,
+        gpu_render: false,
+        combined: false,
+        warmup_seconds: 30,
+        measure_seconds: 60,
+        cooldown_seconds: 15,
+        ..Options::default()
+    };
+    assert_eq!(Options::default().suite_minutes(), 22);
+    assert_eq!(options.suite_minutes(), 4); // 195 s
+    let tasks = workload::plan(true, &options);
+    assert!(tasks[0].is_some() && tasks[2].is_some());
+    assert!(tasks[1].is_none() && tasks[3].is_none() && tasks[4].is_none());
+    let mut run = Recording::<Fake>::new(&s, &cfg, tasks, options);
+    assert_eq!(run.skipped[1], Some(options::OFF));
+    let mut round = Round::default();
+    for second in 1..=195 {
+        s.tick = second;
+        s.unix_ms = second * 1000;
+        let done = run.push(&s, &cfg, BOARD, &mut round.results).unwrap();
+        assert_eq!(done, second == 195, "{second}");
+    }
+    round.complete = true;
+    assert!(round.ready());
+    let data = serde_json::to_value(round.results[2].as_ref().unwrap()).unwrap();
+    assert_eq!(data["warmup_seconds"], 30);
+    assert_eq!(data["seconds"], 60);
+}
+
+#[test]
+fn options_are_saved_locked_while_recording_and_keep_one_load() {
+    let (dir, _store, mut app) = fixture();
+    let path = dir.path().join("window.toml");
+    app.settings.path = Some(path.clone());
+    app.tuning_shot(false);
+    assert!(!app.tune_enabled(TuneAction::Load(1)), "only on its view");
+    app.tuning_options_shot();
+    assert!(!app.tune_enabled(TuneAction::Run));
+    assert!(!app.tune_enabled(TuneAction::Defaults));
+    assert!(!app.tune_enabled(TuneAction::Load(0)), "idle always runs");
+    for i in [1, 3, 4] {
+        app.tune_action(TuneAction::Load(i));
+    }
+    assert!(!app.tune_enabled(TuneAction::Load(2)), "the last load");
+    app.tune_action(TuneAction::More(1));
+    assert!(!app.tune_enabled(TuneAction::More(3)), "a limit starts off");
+    app.tune_action(TuneAction::Less(3));
+    app.tune_action(TuneAction::Less(3));
+    let saved = crate::window_settings::Preferences::load(&path).tuning;
+    assert_eq!(saved, app.settings.prefs.tuning);
+    assert!(saved.cpu_render && !saved.rust_build && !saved.gpu_render && !saved.combined);
+    assert_eq!((saved.measure_seconds, saved.cpu_limit_c), (210, 100));
+    app.tune_action(TuneAction::More(3));
+    app.tune_action(TuneAction::More(3));
+    assert_eq!(app.settings.prefs.tuning.cpu_limit_c, 0);
+    app.tune_action(TuneAction::Defaults);
+    assert_eq!(app.settings.prefs.tuning, Options::default());
+
+    // Back returns to the results, which an option change leaves alone.
+    let session = &mut app.configurations.as_mut().unwrap().tuning;
+    session.back();
+    assert!(session.open && !session.options && session.round.ready());
+    session.recording = Some(Recording::new(
+        app.status.as_ref().unwrap(),
+        &app.saved,
+        [Some(Task::Idle), None, None, None, None],
+        Options::default(),
+    ));
+    assert!(!app.tune_enabled(TuneAction::Options));
 }
 
 #[test]

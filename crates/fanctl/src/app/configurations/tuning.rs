@@ -1,5 +1,6 @@
 //! In-memory measurements and a clipboard-only exchange with the user's assistant.
 mod measure;
+mod options;
 mod proposal;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,11 @@ pub enum TuneAction {
     Copy,
     Paste,
     Save(usize),
+    Options,
+    Load(usize),
+    Less(usize),
+    More(usize),
+    Defaults,
 }
 
 type Results = [Option<Report>; LOADS.len()];
@@ -66,6 +72,7 @@ impl Round {
 #[derive(Default)]
 pub(super) struct Session {
     pub(super) open: bool,
+    options: bool,
     round: Round,
     history: VecDeque<Round>,
     recording: Option<Recording>,
@@ -80,6 +87,7 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn close(&mut self) {
         self.open = false;
+        self.options = false;
         self.recording = None;
         self.previous = false;
         self.preview = None;
@@ -88,7 +96,9 @@ impl Session {
     }
 
     pub(super) fn back(&mut self) {
-        if self.preview.take().is_none() {
+        if self.options {
+            self.options = false;
+        } else if self.preview.take().is_none() {
             self.close();
         }
         self.error = None;
@@ -227,7 +237,7 @@ impl FanApp {
         if !s.message().is_empty() || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0) {
             return Err("Resolve engine warnings and finish Identify before recording.");
         }
-        measure::check_temperatures(s, self.saved.nvidia_profile.is_some())?;
+        measure::check_readings(s, self.saved.nvidia_profile.is_some())?;
         if !measure::inputs_valid(&self.saved, s) {
             return Err("A fan's temperature input is unavailable. Check Sensors.");
         }
@@ -264,6 +274,11 @@ impl FanApp {
             Open => m.store.is_some() && m.open && m.form.is_none() && !s.open,
             _ if !m.open || !s.open => false,
             _ if s.preview.is_some() && !matches!(action, Save(_)) => false,
+            Load(_) | Less(_) | More(_) | Defaults => {
+                s.options && self.settings.prefs.tuning.after(action).is_some()
+            }
+            _ if s.options => false,
+            Options => s.recording.is_none() && !s.previous,
             Cancel => s.recording.is_some(),
             Noise(i) => s.recording.is_none() && s.round.results[i].is_some() && !s.previous,
             Compare => s.round.parent.is_some() && s.recording.is_none(),
@@ -302,7 +317,7 @@ impl FanApp {
                 Ok(true) => {
                     session.recording = None;
                     session.round.complete = true;
-                    session.notice = if session.round.ready() { "Suite complete. Rate noise if you like, then copy one prompt for all three goals." } else { "Missing required loads. Check skipped workloads and repeat the suite." }.into();
+                    session.notice = if session.round.ready() { "Suite complete. Rate noise if you like, then copy one prompt for all three goals." } else { "Missing required loads. Check Options and skipped workloads, then repeat the suite." }.into();
                 }
                 Ok(false) => {}
                 Err(message) => {
@@ -317,6 +332,14 @@ impl FanApp {
     pub(super) fn tune_action(&mut self, action: TuneAction) {
         use TuneAction::*;
         if !self.tune_enabled(action) {
+            return;
+        }
+        if let Some(next) = self.settings.prefs.tuning.after(action) {
+            self.settings.prefs.tuning = next;
+            self.save_window_settings(|prefs| prefs.tuning = next);
+            let failed = self.settings.save_error.is_some();
+            self.configurations.as_mut().unwrap().tuning.error =
+                failed.then_some("Could not save these options. They last until mdfan closes.");
             return;
         }
         if matches!(action, Save(_) | Copy | Paste | Run) && self.poll_configurations() {
@@ -339,7 +362,8 @@ impl FanApp {
             return;
         }
         match action {
-            Open => unreachable!(),
+            Open | Load(_) | Less(_) | More(_) | Defaults => unreachable!(),
+            Options => session.options = true,
             Cancel => {
                 session.recording = None;
                 session.notice = "Suite cancelled. Run again for a complete baseline.".into();
@@ -355,18 +379,24 @@ impl FanApp {
                 session.trial = None;
             }
             Run => {
+                let options = self.settings.prefs.tuning;
+                let status = self.status.as_ref().unwrap();
+                if let Err(e) = measure::check_limits(status, &options) {
+                    session.error = Some(e);
+                    return;
+                }
                 if !workload::unelevated() {
                     session.error = Some("Run the mdfan window without administrator privileges.");
                     return;
                 }
-                let status = self.status.as_ref().unwrap();
                 session.round.complete = false;
                 session.round.results = Default::default();
                 session.trial = None;
                 session.recording = Some(Recording::new(
                     status,
                     &self.saved,
-                    workload::plan(status.gpu_core.is_finite()),
+                    workload::plan(status.gpu_core.is_finite(), &options),
+                    options,
                 ));
                 self.tick_tuning();
             }

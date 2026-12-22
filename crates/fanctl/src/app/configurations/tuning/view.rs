@@ -399,7 +399,7 @@ pub(in crate::app::configurations) fn draw(
             .and_then(|board| proposal::note(&app.saved, board));
         texts.push(if let Some(run) = &s.recording {
             (format!(
-                "Each phase warms up for {} and measures for {}. Work counts completed builds or frames. You can minimize this window. mdfan asks before leaving AI tuning stops the suite.",
+                "Each phase warms up for {} and measures for {}. Work counts builds, CPU frames or GPU sample blocks. You can minimize this window. mdfan asks before leaving AI tuning stops the suite.",
                 duration(run.options.warmup_seconds),
                 duration(run.options.measure_seconds)
             ), pal.muted)

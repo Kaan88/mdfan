@@ -435,10 +435,22 @@ impl FanApp {
             match result {
                 Ok(true) => {
                     session.ended = true;
+                    session.round.complete = true;
+                    // A repeat that measured too little never costs a usable suite.
+                    if !session.round.ready() && session.before.as_ref().is_some_and(Round::ready) {
+                        let why = session.round.skipped.iter().flatten();
+                        let why = why.copied().find(|&s| s != options::OFF);
+                        session.notice = format!(
+                            "The repeat is missing required loads{}. Showing the earlier results.",
+                            why.map_or_else(String::new, |s| format!(" ({s})"))
+                        );
+                        session.abandon();
+                        self.drop_question();
+                        return true;
+                    }
                     session.recording = None;
                     session.before = None;
                     session.trial = None;
-                    session.round.complete = true;
                     session.notice = if session.round.ready() { "Suite complete. Rate noise if you like, then copy one prompt for all three goals." } else { "Missing required loads. Check Options and skipped workloads, then repeat the suite." }.into();
                 }
                 Ok(false) => {}

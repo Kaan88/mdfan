@@ -12,7 +12,8 @@ Each release's section below is published as its GitHub release notes. The relea
 - Keep the PC awake while an AI tuning suite runs. The display can still turn off.
 - Continue an AI tuning suite through brief gaps in temperature or RPM readings instead of stopping at the first missed one.
 - End only the current load when it reaches your stop limit, then cool down and continue the suite.
-- Keep finished AI tuning results until a new suite completes. Cancelling or an error brings them back.
+- Load the GPU properly in the AI tuning **GPU render** and **Combined** phases. The old scene left a fast card mostly idle between frames. **Work** now counts fixed blocks of samples there. The renders were measured with Blender 5.3 on one NVIDIA card; the other AI tuning changes in this section are built and unit-tested, without a full suite on hardware.
+- Keep finished AI tuning results until a new suite completes. Cancelling, an error or a repeat without enough successful loads brings them back.
 - Reset only the AI tuning options when one of their saved values is invalid, not every window preference.
 - Let AI tuning proposals raise duty at 75 °C and above. Those points still cannot be lowered.
 - Let AI tuning change a curve when a fan's stop threshold is below its minimum duty and so has no effect.
@@ -27,7 +28,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Give each AI tuning stop limit its own switch and show an unset one as "Off (hardware protection only)".
 - Repeat − and + in the AI tuning options while they are held.
 - Mark the active entry in **Configurations** and explain why **Switch** or **Delete** is unavailable.
-- Offer **Pause** in the window while the engine is still starting, also when it waits for headers left by an earlier run after **Resume**.
+- Offer **Pause** in the window while the engine is still starting, also when it waits for headers left by an earlier run after **Resume**. When Overview shows **Header recovery needed**, use **Pause control** in the tray.
 - Stop NVIDIA fans surging when the card settles around 75 °C: full speed now holds until it cools to 70 °C. Built and unit-tested, not run on hardware.
 - Show NVIDIA fan control errors in full instead of cutting them to their first four letters. Built and unit-tested, not run on hardware.
 - Resume control by itself once headers left by an earlier run are confirmed on BIOS control, instead of staying paused after **Resume**. Built and unit-tested, not run on hardware.

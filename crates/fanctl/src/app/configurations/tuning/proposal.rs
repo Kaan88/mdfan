@@ -268,7 +268,9 @@ CPUs and GPUs throttle themselves near their limits, and this suite does not sto
 A component held at its limit stops getting hotter while throughput falls. When a reading
 plateaus there, compare completed_units per second, treat cooling as already insufficient for
 that load, and do not propose lower duties for it.
-Completed units are compiled libraries or rendered frames. Combined is not a game.
+Completed units are compiled libraries, CPU frames, or fixed blocks of render samples for the GPU
+render and Combined loads. Never compare them between different loads. Combined
+reports about every 15 seconds, so small differences there mean nothing. Combined is not a game.
 Window observations, not every engine tick. CPU, GPU and input_c are Celsius; duty is
 commanded percent. swing_per_min is total absolute sample change per minute. Null means
 unavailable. Noise is subjective. RPM and duty are not sound levels. No fan calibration

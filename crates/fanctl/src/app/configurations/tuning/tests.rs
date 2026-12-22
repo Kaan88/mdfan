@@ -1478,15 +1478,31 @@ fn old_results_and_the_power_request_survive_exactly_until_the_suite_ends() {
         session(&mut app).open = true;
     }
 
-    // A completed suite replaces them.
+    // A completed suite that measured too little brings them back too.
     app.status = clean;
     app.settings.prefs.tuning = Options::default();
-    begin(&mut app, [Some(Task::Idle), None, None, None, None]).unwrap();
-    let mut s = clean.unwrap();
-    for _ in 0..240 {
-        assert_eq!(held(), 1);
-        feed(&mut app, &mut s, &|_| {});
+    session(&mut app).trial = Some("kept".into());
+    let idle_suite = |app: &mut FanApp| {
+        begin(app, [Some(Task::Idle), None, None, None, None]).unwrap();
+        let mut s = clean.unwrap();
+        for _ in 0..240 {
+            assert_eq!(held(), 1);
+            feed(app, &mut s, &|_| {});
+        }
+    };
+    idle_suite(&mut app);
+    let s = session(&mut app);
+    assert!(s.ended && s.trial.as_deref() == Some("kept"));
+    assert!(s.notice.contains("Showing the earlier results"), "{}", s.notice);
+    restored(&mut app);
+
+    // It replaces results that were no more useful.
+    app.status = clean;
+    for result in &mut session(&mut app).round.results[1..4] {
+        *result = None;
     }
+    session(&mut app).round.results[0] = None;
+    idle_suite(&mut app);
     let done = session(&mut app);
     assert!(done.recording.is_none() && done.round.complete && done.before.is_none());
     assert!(done.round.results[4].is_none() && done.trial.is_none());

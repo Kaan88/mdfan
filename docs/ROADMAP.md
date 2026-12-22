@@ -3,21 +3,6 @@
 Open work only. Remove an item when it ships and describe it in [CHANGELOG.md](../CHANGELOG.md).
 Sizes are S, M or L. IDs stay the same when the order changes.
 
-## Next: AI tuning fixes
-
-| ID | Fix | Done when | Size |
-|---|---|---|---|
-| F1 | Repeat runs must match the source run. | Each round stores its options, and the prompt includes the cooldown. A repeat with different loads or timing is caught before any result is cleared, with a choice to use the previous run's options. | M |
-| F2 | Keep the PC awake during a suite. | A system-required power request is held while recording and released on finish, cancel, error and window close. | S |
-| F3 | Tolerate brief missing readings. | Gaps up to about 3 s in CPU, GPU, derived sensor or RPM readings drop the sample. A longer gap still stops the suite, and so do stalls and engine restarts. | M |
-| F4 | A stop limit ends one load, not the suite. | The load shows "Stopped at your limit" and the suite cools down and continues. Reaching a limit during idle stops the suite. | S |
-| F5 | Keep finished results until a new run completes. | Cancel or an error restores the previous round. | S |
-| F6 | One bad `[tuning]` value must not reset other window preferences. | An out-of-range or mistyped value resets only that table. | S |
-| F7 | Close the test gaps. | Tests check the worker time limit, every sensor kind in the 100 °C check, and a repeat with different timing. | S |
-| F11 | Let the AI raise duty at 75 °C and above. | Those points accept increases within the usual step, never reductions. Prompt and validator share the rule, and the every-duty test covers it. Pump, dual-purpose and 100% points stay locked. | S |
-| F12 | Ignore stop thresholds that cannot trigger. | A header whose minimum duty is above its stop threshold no longer locks its whole curve. A threshold that can stop the fan still does. | S |
-| F13 | Say when a goal is not possible. | Before the prompt is copied, the window says when no point can be lowered or raised, and why. The prompt says the same. | S |
-
 ## Next: engine fixes
 
 | ID | Fix | Done when | Size |
@@ -40,10 +25,10 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 | Q8 | Label an unset stop limit "Off (hardware protection only)" and make turning it on obvious. | S |
 | Q9 | Repeat + and − while they are held. | S |
 | Q10 | In Configurations, mark the active entry and explain why Switch or Delete is disabled. | S |
-| Q11 | Add **Save and switch**, then **Run same test**, to the preview. Builds on F1. | M |
-| Q12 | Show previous and current results with the difference in one table. Builds on F1. | M |
-| Q13 | Add **Retry this load** and **Continue suite** after a skip or failure. Builds on F1 and F5. | M |
-| Q14 | Keep finished measurements after the window closes, with a clear button. Builds on F1. | M |
+| Q11 | Add **Save and switch**, then **Run same test**, to the preview. | M |
+| Q12 | Show previous and current results with the difference in one table. | M |
+| Q13 | Add **Retry this load** and **Continue suite** after a skip or failure. | M |
+| Q14 | Keep finished measurements after the window closes, with a clear button. | M |
 | Q15 | Give the Curves graph more height at minimum window size by collapsing Response. | M |
 
 ## Later: features
@@ -77,6 +62,7 @@ Not ordered yet:
 ## Hardware checks still open
 
 - An AI tuning proposal saved, switched to and compared with a repeat run
+- A full AI tuning suite with sleep enabled, a stop limit reached under load and a brief GPU reading gap
 - Restarting a fan from 0 RPM
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
 - Upgrade to 0.4.0 and uninstall

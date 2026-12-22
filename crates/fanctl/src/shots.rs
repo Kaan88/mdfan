@@ -129,6 +129,10 @@ mod render {
         tuning.configuration_action_for_test(T::ConfigCancel, 0);
         tuning.tuning_shot(true);
         render(&mut tuning, Page::Overview, &format!("ai-preview{tag}"), dark, dir, size);
+        let mut repeat = fresh_app().with_configurations(Some(store.clone()), Name::default());
+        repeat.open_configurations_for_test();
+        repeat.tuning_repeat_shot();
+        render(&mut repeat, Page::Overview, &format!("ai-repeat{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigNew, 0);
         render(&mut app, Page::Overview, &format!("configuration-new{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigCancel, 0);

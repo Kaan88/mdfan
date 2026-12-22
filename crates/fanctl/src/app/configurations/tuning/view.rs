@@ -1,6 +1,6 @@
 use super::super::{ConfigLayout, Layout, ui};
 use super::options::{FIELDS, OFF, duration};
-use super::{FanApp, GOALS, LOADS, T, TuneAction::*};
+use super::{FanApp, GOALS, LOADS, T, TuneAction::*, proposal};
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::toggle::{self, Toggle};
@@ -283,12 +283,18 @@ pub(in crate::app::configurations) fn draw(
             }
         }
         ui::divider(p, pal, x, y + 296., w);
+        let note = app
+            .description()
+            .filter(|_| s.recording.is_none() && !s.previous)
+            .and_then(|board| proposal::note(&app.saved, board));
         let hint = if let Some(run) = &s.recording {
             format!(
                 "Each phase warms up for {} and measures for {}. Work counts completed builds or frames. Leaving AI tuning cancels the suite. You can minimize this window.",
                 duration(run.options.warmup_seconds),
                 duration(run.options.measure_seconds)
             )
+        } else if let Some(note) = &note {
+            format!("{note} Copy sends nothing online.")
         } else {
             "Duty is the mean across assigned headers. Measurements stay in this window. Copy sends nothing online: paste the prompt into your AI for Silent, Balanced and Cool proposals.".into()
         };
@@ -299,7 +305,7 @@ pub(in crate::app::configurations) fn draw(
             y + 310.,
             w,
             &hint,
-            pal.muted,
+            if note.is_some() { pal.text } else { pal.muted },
         );
         button(p, T::Tune(Options), "Options", Kind::Secondary);
         button(p, T::Tune(Match), "Use previous options", Kind::Secondary);

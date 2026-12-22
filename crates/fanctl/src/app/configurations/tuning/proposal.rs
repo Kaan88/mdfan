@@ -65,54 +65,120 @@ fn sensors(cfg: &Config) -> Vec<Value> {
 const MAX_EDITS: usize = 4;
 const MAX_DELTA: u8 = 5;
 const LOCK_AT: f32 = 75.;
-fn bounds(cfg: &Config, board: &BoardDescription, id: usize, point: usize) -> Option<[u8; 2]> {
-    let p = cfg.profiles.get(id)?;
-    let &(temp, old) = p.speed_profile.get(point)?;
-    if !matches!(p.curve, Curve::Graph | Curve::Linear)
-        || temp >= LOCK_AT
-        || old == 0
-        || old == 100
-        || cfg.nvidia_profile.as_ref() == Some(&p.name)
-        || cfg
-            .profiles
-            .iter()
-            .any(|other| other.curve.inputs().any(|name| name == p.name))
-        || p.speed_profile.windows(2).any(|w| w[0].1 > w[1].1)
-    {
-        return None;
+const PUMP: &str = "pump and dual-purpose headers are locked";
+
+struct Allowed {
+    range: [u8; 2],
+    /// Why the range has no lower duty.
+    held: Option<&'static str>,
+}
+
+/// The one rule for the prompt, the validator and the window's note. `Err` says why a point
+/// is locked.
+fn bounds(
+    cfg: &Config,
+    board: &BoardDescription,
+    id: usize,
+    point: usize,
+) -> Result<Allowed, &'static str> {
+    use fanctl_core::board::HeaderRole;
+    let p = cfg.profiles.get(id).ok_or("unknown curve")?;
+    let &(temp, old) = p.speed_profile.get(point).ok_or("unknown point")?;
+    if !matches!(p.curve, Curve::Graph | Curve::Linear) {
+        return Err("only Graph and Linear curves can change");
     }
-    let mut floors = Vec::new();
+    if cfg.nvidia_profile.as_ref() == Some(&p.name) {
+        return Err("the GPU fan curve is locked");
+    }
+    if cfg
+        .profiles
+        .iter()
+        .any(|other| other.curve.inputs().any(|name| name == p.name))
+    {
+        return Err("curves used by another curve are locked");
+    }
+    if p.speed_profile.windows(2).any(|w| w[0].1 > w[1].1) {
+        return Err("curves that fall as temperature rises are locked");
+    }
+    let mut floor = None;
     for c in cfg
         .channels
         .iter()
         .filter(|c| cfg.profile_for(c) == Some(&p.name))
     {
-        let header = board.headers.get(usize::from(c.index))?;
+        let header = board
+            .headers
+            .get(usize::from(c.index))
+            .ok_or("unknown header")?;
         // Even a dual-purpose header marked as a case fan stays outside AI tuning.
-        if !matches!(
-            header.role,
-            fanctl_core::board::HeaderRole::Cpu | fanctl_core::board::HeaderRole::System
-        ) || header.min_duty() > 0
-            || c.stop_duty != 0
-            || c.min_duty == 0
-        {
-            return None;
+        if !matches!(header.role, HeaderRole::Cpu | HeaderRole::System) || header.min_duty() > 0 {
+            return Err(PUMP);
         }
-        floors.push(c.min_duty);
+        // The engine applies the minimum after the stop threshold, so a minimum above the
+        // threshold always wins and the threshold has no effect.
+        if c.min_duty == 0 || c.stop_duty >= c.min_duty {
+            return Err("fans that may stop are locked");
+        }
+        floor = Some(floor.map_or(c.min_duty, |f: u8| f.min(c.min_duty)));
     }
-    let floor = floors.into_iter().min()?;
-    // A reduction affects interpolation all the way up to the next anchor.
-    let low = if p
-        .speed_profile
-        .get(point + 1)
-        .is_some_and(|v| v.0 <= LOCK_AT)
-    {
-        old.saturating_sub(MAX_DELTA).max(floor).min(old)
-    } else {
-        old
-    };
+    let floor = floor.ok_or("curves without a fan are locked")?;
+    if old == 0 || old == 100 {
+        return Err("0% and 100% points are fixed");
+    }
     let high = (old + MAX_DELTA).min(100);
-    (high > floor).then_some([low, high])
+    if high <= floor {
+        return Err("points are below the fan minimum");
+    }
+    // A reduction affects interpolation all the way up to the next anchor.
+    let hot = temp >= LOCK_AT || p.speed_profile.get(point + 1).is_none_or(|v| v.0 > LOCK_AT);
+    let low = if hot {
+        old
+    } else {
+        old.saturating_sub(MAX_DELTA).max(floor).min(old)
+    };
+    let held = (low == old).then_some(if hot {
+        "cooling from 75 °C up may only rise"
+    } else {
+        "points are at the fan minimum"
+    });
+    Ok(Allowed {
+        range: [low, high],
+        held,
+    })
+}
+
+/// Says when no point can be lowered, or none can change at all, with the main reasons. Every
+/// range allows an increase, so a curve set that can be lowered can also be raised.
+pub(super) fn note(cfg: &Config, board: &BoardDescription) -> Option<String> {
+    let mut reasons: Vec<(&str, usize)> = Vec::new();
+    let mut raise = false;
+    for (id, used) in active(cfg).into_iter().enumerate() {
+        for point in 0..cfg.profiles[id].speed_profile.len() {
+            if !used {
+                continue;
+            }
+            let reason = match bounds(cfg, board, id, point) {
+                Err(reason) => reason,
+                Ok(Allowed { held, .. }) => {
+                    raise = true;
+                    held? // this point can be lowered, and raised
+                }
+            };
+            match reasons.iter_mut().find(|r| r.0 == reason) {
+                Some(r) => r.1 += 1,
+                None => reasons.push((reason, 1)),
+            }
+        }
+    }
+    // Nearly every board has a locked pump, which rarely explains the other fans.
+    reasons.sort_by_key(|&(reason, count)| (reason == PUMP, std::cmp::Reverse(count)));
+    let why: Vec<_> = reasons.iter().take(2).map(|r| r.0).collect();
+    let what = if raise {
+        "No curve point can be lowered"
+    } else {
+        "No curve point can be lowered or raised"
+    };
+    (!why.is_empty()).then(|| format!("{what}: {}.", why.join("; ")))
 }
 
 fn curves(cfg: &Config, board: &BoardDescription) -> Vec<Value> {
@@ -138,7 +204,7 @@ fn curves(cfg: &Config, board: &BoardDescription) -> Vec<Value> {
                 .speed_profile
                 .iter()
                 .enumerate()
-                .map(|(i, (t, d))| json!([i, t, d, bounds(cfg, board, id, i)]))
+                .map(|(i, (t, d))| json!([i, t, d, bounds(cfg, board, id, i).ok().map(|a| a.range)]))
                 .collect();
             let details = match &p.curve {
                 Curve::Graph => json!({"kind":"graph"}),
@@ -182,6 +248,9 @@ pub(super) fn prompt(round: &Round, cfg: &Config, board: &BoardDescription) -> (
         cool: vec![],
     })
     .unwrap();
+    let limits = note(cfg, board).map_or_else(String::new, |note| {
+        format!("{note} Do not promise that goal, and use [] where it needs such a change.\n")
+    });
     let text = format!(
         r#"Help tune this mdfan configuration. Propose three independent alternatives to the current curve set.
 Silent: reduce audible speeds and surges where thermal headroom permits.
@@ -213,8 +282,9 @@ For each alternative use [] to keep the current settings. Otherwise give 1 to {M
 [curve_id, point_id, new_integer_duty]. Each point is [id, Celsius, current_duty,
 allowed_inclusive_range]. Null range = locked. Change only within ranges, keep duties
 nondecreasing and change each selected duty by 1 to {MAX_DELTA} percentage points.
-Only Graph and Linear points below {LOCK_AT} °C of their own input may have editable ranges.
-Use input_c, not raw CPU/GPU temperature, to locate those points. Offsets, averaging and
+Only Graph and Linear points may have editable ranges. A point at or above {LOCK_AT} °C of its own
+input, or leading to a point above it, can only be raised.
+{limits}Use input_c, not raw CPU/GPU temperature, to locate those points. Offsets, averaging and
 mixing can hide hotter components. Never reduce cooling when peak CPU/GPU data is concerning.
 curve_inputs lists curve IDs in evaluation order. Fan floors clamp each header independently.
 board_role is the physical connector role; role is its configured use. FanOrPump connectors
@@ -283,7 +353,8 @@ fn candidate(
     let mut edits = Vec::new();
     for (id, i, duty) in changes {
         let [low, high] = bounds(cfg, board, id, i)
-            .ok_or("Unknown or protected curve point. Ask for a revised reply.")?;
+            .map(|a| a.range)
+            .map_err(|_| "Unknown or protected curve point. Ask for a revised reply.")?;
         if duty < low || duty > high {
             return Err("Duty outside the allowed range. Ask for a revised reply.");
         }

@@ -85,6 +85,22 @@ impl FanApp {
         assert!(self.configurations.as_ref().unwrap().tuning.options);
     }
 
+    /// A finished repeat whose options no longer match its source, on fans that may stop.
+    pub(crate) fn tuning_repeat_shot(&mut self) {
+        self.tuning_shot(false);
+        for c in &mut self.saved.channels {
+            c.stop_duty = 45;
+        }
+        self.settings.prefs.tuning.measure_seconds = 60;
+        let session = &mut self.configurations.as_mut().unwrap().tuning;
+        session.round.parent = Some(Parent {
+            name: "Default".into(),
+            options: Options::default(),
+            results: session.round.results.clone(),
+            edits: vec![],
+        });
+    }
+
     pub(crate) fn tuning_shot(&mut self, preview: bool) {
         let cfg = self.saved.clone();
         let mut s = block(&cfg);
@@ -222,7 +238,7 @@ fn reject_out_of_bounds_duplicates_decreases_and_protected_outputs_atomically() 
     other.nvidia_profile = Some("CPU".into());
     assert!(parse(&good, &other).is_err());
     other = cfg.clone();
-    other.channels[2].stop_duty = 10;
+    other.channels[2].stop_duty = 35;
     assert!(parse(&good, &other).is_err());
     other = cfg.clone();
     other.profiles.push(fanctl_core::config::Profile {
@@ -505,22 +521,25 @@ fn every_board_prompt_agrees_with_preview_for_every_integer_duty() {
         assert_eq!(data["board"], board.name);
         assert_eq!(data["mdfan"], env!("CARGO_PKG_VERSION"));
         let mut accepted = 0;
+        let mut hot = 0;
         for profile in data["curves"].as_array().unwrap() {
             let i = profile["id"].as_u64().unwrap() as usize;
             let points = &cfg.profiles[i].speed_profile;
             assert_eq!(profile["points"].as_array().unwrap().len(), points.len());
             for (j, &(temp, old)) in points.iter().enumerate() {
                 let range = &profile["points"][j][3];
-                if temp >= 75.
-                    || old == 0
+                let locked = old == 0
                     || old == 100
                     || profile["headers"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|h| h["role"] == "Pump")
-                {
-                    assert!(range.is_null());
+                        .any(|h| h["role"] == "Pump");
+                assert_eq!(range.is_null(), locked, "{} {i}:{j}", board.name);
+                if temp >= 75. && !locked {
+                    assert_eq!(range[0], old, "a hot point never goes down");
+                    assert_eq!(range[1], (old + 5).min(100));
+                    hot += 1;
                 }
                 for duty in 0u8..=100 {
                     let allowed = range.as_array().is_some_and(|r| {
@@ -540,7 +559,7 @@ fn every_board_prompt_agrees_with_preview_for_every_integer_duty() {
                 }
             }
         }
-        assert!(accepted > 0);
+        assert!(accepted > 0 && hot > 0);
     }
 }
 
@@ -1115,6 +1134,47 @@ fn a_cpu_that_stays_at_the_limit_ends_the_suite_after_a_bounded_wait() {
 }
 
 #[test]
+fn stop_thresholds_below_the_minimum_leave_the_curve_editable_and_hot_points_only_rise() {
+    use serde_json::{Value, json};
+    let mut cfg = Config::example();
+    cfg.profiles[2].speed_profile = vec![
+        (20., 30),
+        (50., 30),
+        (60., 35),
+        (70., 45),
+        (78., 58),
+        (85., 75),
+        (92., 100),
+    ];
+    cfg.channels[5].profile = Some("Case".into());
+    cfg.channels[5].min_duty = 30;
+    cfg.channels[3].start_duty = 45;
+    let ranges = |stop| {
+        let mut cfg = cfg.clone();
+        cfg.channels[3].stop_duty = stop;
+        cfg.validate_for_board(Some(BOARD)).unwrap();
+        let (_, text) = proposal::prompt(&Round::default(), &cfg, BOARD);
+        let data: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let points = data["curves"][2]["points"].as_array().unwrap().clone();
+        points.into_iter().map(|p| p[3].clone()).collect::<Vec<_>>()
+    };
+    let open = json!([
+        [30, 35],
+        [30, 35],
+        [30, 40],
+        [45, 50],
+        [58, 63],
+        [75, 80],
+        null
+    ]);
+    assert_eq!(json!(ranges(19)), open);
+    assert_eq!(json!(ranges(0)), open);
+    for stop in [30, 31, 45] {
+        assert!(ranges(stop).iter().all(Value::is_null), "{stop}");
+    }
+}
+
+#[test]
 fn file_and_board_sensors_report_a_real_100_and_a_missing_value_apart() {
     use fanctl_core::config::{CustomSensor, SensorKind};
     for kind in [
@@ -1347,4 +1407,88 @@ fn old_results_and_the_power_request_survive_exactly_until_the_suite_ends() {
     assert_eq!(held(), 1);
     drop(app);
     assert_eq!(held(), 0);
+}
+
+#[test]
+fn a_stop_threshold_below_the_minimum_never_changes_a_duty() {
+    use fanctl_core::config::{Curve, SOURCE_CPU_PACKAGE};
+    use fanctl_engine::{Engine, Inputs};
+    let mut cfg = Config::example();
+    let case = &mut cfg.profiles[2];
+    case.sensor = SOURCE_CPU_PACKAGE.into();
+    case.speed_profile = vec![(20., 0), (50., 12), (60., 25), (70., 45), (90., 100)];
+    cfg.channels[2].start_duty = 45;
+    for curve in [Curve::Graph, Curve::Linear] {
+        cfg.profiles[2].curve = curve;
+        let duties = |stop: u8| {
+            let mut cfg = cfg.clone();
+            cfg.channels[2].stop_duty = stop;
+            let mut engine = Engine::new(&cfg);
+            (0..900)
+                .map(|t: i32| {
+                    let temp = 20 + (t % 140 - 70).abs();
+                    let inputs = Inputs {
+                        cpu_package: Some(temp as f32),
+                        gpu_core: Some(40.),
+                    };
+                    engine.tick(f64::from(t), &inputs).channels[2].applied_duty
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = duties(0);
+        for stop in 1..30 {
+            assert_eq!(duties(stop), plain, "{stop}");
+        }
+        assert_ne!(duties(44), plain, "a threshold above the minimum does act");
+    }
+}
+
+#[test]
+fn an_impossible_goal_is_explained_from_the_ranges_and_fits_the_window() {
+    use mdshared_ui::gfx::{Face, Gfx, Painter};
+    let note = |cfg: &Config| {
+        let note = proposal::note(cfg, BOARD);
+        let (_, text) = proposal::prompt(&Round::default(), cfg, BOARD);
+        let data: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let ranges: Vec<_> = data["curves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["points"].as_array().unwrap())
+            .filter(|p| !p[3].is_null())
+            .collect();
+        let lower = ranges.iter().any(|p| p[3][0].as_u64() < p[2].as_u64());
+        assert_eq!(note.is_none(), lower);
+        if let Some(note) = &note {
+            assert!(text.contains(note.as_str()), "the prompt says the same");
+            assert_eq!(note.contains("or raised"), ranges.is_empty());
+        }
+        note
+    };
+    let mut cfg = Config::example();
+    assert_eq!(note(&cfg), None);
+    for p in &mut cfg.profiles {
+        p.speed_profile = vec![(20., 30), (60., 30), (80., 55), (90., 100)];
+    }
+    let at_minimum = note(&cfg).unwrap();
+    assert!(at_minimum.contains("fan minimum") && at_minimum.contains("75 °C"));
+    for c in &mut cfg.channels {
+        c.stop_duty = 60;
+    }
+    let stops = note(&cfg).unwrap();
+    assert!(stops.contains("may stop"), "{stops}");
+
+    let mut bmp = mdshared_text::Bitmap::new(8, 8);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    let longest = "No curve point can be lowered or raised: curves that fall as temperature rises are locked; only Graph and Linear curves can change.";
+    for text in [&at_minimum, &stops, longest] {
+        let text = format!("{text} Copy sends nothing online.");
+        assert!(
+            p.paragraph_height(Face::Ui, 12.5, 572., &text) <= 52.,
+            "{text}"
+        );
+    }
+    let intro = "Workloads differ from the previous run.";
+    assert!(p.paragraph_height(Face::Ui, 13., 572. - 268., intro) <= 20.);
 }

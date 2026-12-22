@@ -14,6 +14,9 @@ Each release's section below is published as its GitHub release notes. The relea
 - End only the current load when it reaches your stop limit, then cool down and continue the suite.
 - Keep finished AI tuning results until a new suite completes. Cancelling or an error brings them back.
 - Reset only the AI tuning options when one of their saved values is invalid, not every window preference.
+- Let AI tuning proposals raise duty at 75 °C and above. Those points still cannot be lowered.
+- Let AI tuning change a curve when a fan's stop threshold is below its minimum duty and so has no effect.
+- Say in the AI tuning window and prompt when no curve point can be lowered or raised, and why.
 
 ## 0.4.0 - 2026-12-17
 

@@ -13,8 +13,11 @@ a supported board. This feature targets all fans reported by NVML for device 0.
    Switching the profile to another sensor clears the assignment.
 
 Positive commands use the card's reported minimum and maximum. At 75 °C or
-higher the engine requests the maximum immediately. A missing GPU reading
-requests automatic control immediately. Existing manual policies block takeover.
+higher the engine requests the maximum immediately and holds it until the card
+reads 70 °C or lower, then follows the curve again. Reloading or switching the
+configuration, pausing or sleeping does not end the hold early. A missing GPU
+reading requests automatic control immediately. If the card is still above 70 °C
+when readings return, the hold continues. Existing manual policies block takeover.
 Pause, suspend, shutdown and Fan Control detection request automatic mode for
 each acquired fan. Check the log for unsupported operations or failed restores.
 
@@ -59,7 +62,8 @@ Windows subprocess tests simulate a native failure exit code, stalled initializa
 
 Synthetic devices cover multiple fans, range clamping, external ownership,
 partial failure and restoration retries. The daemon tests cover cooling,
-missing samples, pause, sleep, Fan Control takeover and exit. On the MSI Z790 system the owner confirmed both fans entered manual policy at
+missing samples, pause, sleep, Fan Control takeover and exit. The hold between
+75 °C and 70 °C is built and unit-tested, not run on hardware. On the MSI Z790 system the owner confirmed both fans entered manual policy at
 60%, responded audibly and returned to automatic on pause and normal exit.
 A separate combined build recorded automatic policy and zero RPM on a modified-VBIOS
 RTX 4060. This does not verify a manual-to-stop transition. Hardware checks of

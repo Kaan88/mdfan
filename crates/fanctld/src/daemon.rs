@@ -230,11 +230,24 @@ fn gpu_curve(config: &Config) -> Option<Engine> {
     Some(Engine::new(&isolated))
 }
 
+/// From this GPU temperature its fans run at full duty whatever the curve says, until it falls to
+/// [`GPU_COOL`]: without the gap a card settling here would flip between the two every few ticks.
+const GPU_HOT: f32 = 75.0;
+const GPU_COOL: f32 = 70.0;
+
+fn gpu_hot(was: bool, temp: f32) -> bool {
+    temp >= GPU_HOT || (was && temp > GPU_COOL)
+}
+
 pub struct Daemon<B: Board> {
     board: B,
     description: Option<&'static BoardDescription>,
     engine: Engine,
     gpu_curve: Option<Engine>,
+    /// The GPU reached [`GPU_HOT`] and has not been read at [`GPU_COOL`] or below since. It
+    /// follows valid readings in every mode, and nothing else clears it: a reload, a pause, sleep
+    /// or a missing reading says nothing about the card having cooled.
+    gpu_hot: bool,
     gpu_checked: bool,
     gpu_pending: bool,
     gpu_error: Option<String>,
@@ -359,6 +372,7 @@ impl<B: Board> Daemon<B> {
             description,
             engine: Engine::with_headers(&config, Some(headers)),
             gpu_curve: gpu_curve(&config),
+            gpu_hot: false,
             gpu_checked: false,
             gpu_pending: false,
             gpu_error: None,
@@ -700,11 +714,15 @@ impl<B: Board> Daemon<B> {
         } else {
             self.stalls = [StallWatch::default(); CHANNEL_COUNT];
         }
-        let gpu_duty = match (&mut self.gpu_curve, inputs.gpu_core) {
-            (Some(curve), Some(t)) if self.mode == Mode::Controlling && (1.0..=110.0).contains(&t) => {
+        let gpu_temp = inputs.gpu_core.filter(|t| (1.0..=110.0).contains(t));
+        if let Some(t) = gpu_temp {
+            self.gpu_hot = gpu_hot(self.gpu_hot, t);
+        }
+        let gpu_duty = match (&mut self.gpu_curve, gpu_temp) {
+            (Some(curve), Some(_)) if self.mode == Mode::Controlling => {
                 let cmd = curve.tick(elapsed.as_secs_f64(), &inputs).channels[0];
                 // Never hold a low manual command through a hot reading or sensor loss.
-                if t >= 75.0 { Some(100) } else { cmd.applied_duty.filter(|d| *d != 0) }
+                if self.gpu_hot { Some(100) } else { cmd.applied_duty.filter(|d| *d != 0) }
             }
             _ => None,
         };
@@ -1486,8 +1504,8 @@ mod tests {
         assert_eq!(run.board().gpu_commands, [Some(60)]);
     }
 
-    #[test]
-    fn nvidia_is_opt_in_and_yields_on_stop_loss_pause_sleep_and_competing_writer() {
+    /// A GPU curve that is off at 45 °C, 60% at 65 °C and 100% from 80 °C; not yet assigned.
+    fn graphics_config() -> Config {
         let mut cfg = Config::generic();
         let mut gpu = cfg.profiles[0].clone();
         gpu.name = "Graphics".into();
@@ -1495,6 +1513,81 @@ mod tests {
         gpu.function = Default::default();
         gpu.speed_profile = vec![(45.0, 0), (65.0, 60), (80.0, 100)];
         cfg.profiles.push(gpu);
+        cfg
+    }
+
+    /// Control with the graphics curve assigned, already at 76 °C and full duty.
+    fn hot_gpu() -> (Run, Config) {
+        let mut cfg = graphics_config();
+        cfg.nvidia_profile = Some("Graphics".into());
+        cfg.validate().unwrap();
+        let mut run = Run::with_config(cfg.clone(), warm());
+        assert_eq!(gpu_duty_at(&mut run, 74.0), Some(84), "the curve decides on the way up");
+        assert_eq!(gpu_duty_at(&mut run, 76.0), Some(100));
+        (run, cfg)
+    }
+
+    /// Ticks once at this GPU temperature and returns the duty commanded last.
+    fn gpu_duty_at(run: &mut Run, temp: impl Into<Option<f32>>) -> Option<u8> {
+        run.board().gpu = temp.into();
+        run.tick();
+        *run.board().gpu_commands.last().unwrap()
+    }
+
+    #[test]
+    fn a_gpu_settling_around_75_degrees_holds_full_duty_until_70() {
+        let (mut run, _) = hot_gpu();
+        for temp in [74.0, 75.0, 74.0, 73.0, 75.0, 71.0, 70.5] {
+            assert_eq!(gpu_duty_at(&mut run, temp), Some(100), "{temp} °C");
+        }
+        assert_eq!(gpu_duty_at(&mut run, 70.0), Some(73), "the curve again");
+        assert_eq!(gpu_duty_at(&mut run, 74.0), Some(84), "released until 75 °C again");
+        assert_eq!(gpu_duty_at(&mut run, 75.0), Some(100));
+        assert_eq!(gpu_duty_at(&mut run, 45.0), None, "0% is still the card's own Fan Stop");
+    }
+
+    #[test]
+    fn a_missing_gpu_reading_hands_back_and_the_hold_continues_when_it_returns() {
+        let (mut run, _) = hot_gpu();
+        for missing in [None, Some(0.0), Some(120.0), Some(f32::NAN)] {
+            assert_eq!(gpu_duty_at(&mut run, missing), None, "{missing:?}: automatic at once");
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "after {missing:?}");
+        }
+        gpu_duty_at(&mut run, None);
+        assert_eq!(gpu_duty_at(&mut run, 70.0), Some(73));
+    }
+
+    #[test]
+    fn reload_reassignment_pause_and_sleep_neither_drop_the_gpu_hold_nor_make_it_bounce() {
+        let (mut run, cfg) = hot_gpu();
+        for mtime in 1..=5 {
+            run.daemon.apply_config(Ok((cfg.clone(), mtime, Name::default())));
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "reload {mtime}");
+        }
+        // The curve is unassigned and assigned again.
+        run.daemon.apply_config(Ok((graphics_config(), 6, Name::default())));
+        assert_eq!(gpu_duty_at(&mut run, 72.0), None);
+        run.daemon.apply_config(Ok((cfg, 7, Name::default())));
+        assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100));
+        for (stop, resume) in [(Request::Pause, Request::Resume), (Request::Suspending, Request::ResumedFromSleep)] {
+            run.daemon.request(stop, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), None, "{stop:?} hands back");
+            run.daemon.request(resume, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), Some(100), "after {resume:?}");
+        }
+        // Readings are followed while paused: a card that cooled there starts on its curve, and
+        // one that got hot there starts at full duty.
+        for (paused_at, after) in [(65.0, Some(79)), (80.0, Some(100))] {
+            run.daemon.request(Request::Pause, run.now());
+            assert_eq!(gpu_duty_at(&mut run, paused_at), None);
+            run.daemon.request(Request::Resume, run.now());
+            assert_eq!(gpu_duty_at(&mut run, 72.0), after, "paused at {paused_at} °C");
+        }
+    }
+
+    #[test]
+    fn nvidia_is_opt_in_and_yields_on_stop_loss_pause_sleep_and_competing_writer() {
+        let mut cfg = graphics_config();
         let mut off = Run::with_config(cfg.clone(), warm());
         off.tick();
         assert!(off.board().gpu_commands.is_empty());

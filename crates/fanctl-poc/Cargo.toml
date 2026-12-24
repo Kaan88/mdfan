@@ -9,6 +9,8 @@ license.workspace = true
 fanctl-core = { path = "../fanctl-core" }
 fanctl-hw = { path = "../fanctl-hw" }
 crossterm = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]

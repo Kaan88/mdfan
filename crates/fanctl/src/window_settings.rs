@@ -119,6 +119,20 @@ impl Default for Preferences {
     }
 }
 
+/// Also true for a check in the future: the clock was wrong then and has been set back.
+fn day_passed(last: u64, now: u64) -> bool {
+    now < last || now - last >= DAY
+}
+
+/// Whether the file can be read as it is, or does not exist yet. [`Preferences::load`] gives
+/// defaults for one that cannot, which nobody chose.
+pub fn intact(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<Preferences>(&text).is_ok(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 pub fn path() -> Option<PathBuf> {
     let store = fanctl_core::configurations::Configurations::for_user().ok()?;
     Some(store.root().join("window.toml"))
@@ -169,7 +183,7 @@ impl Preferences {
     }
 
     pub fn claim_automatic_check(&mut self, now: u64) -> bool {
-        if !self.automatic_updates || now.saturating_sub(self.last_automatic_check) < DAY {
+        if !self.automatic_updates || !day_passed(self.last_automatic_check, now) {
             return false;
         }
         self.last_automatic_check = now;
@@ -177,7 +191,7 @@ impl Preferences {
     }
 
     pub fn tray_check_due(&self, now: u64) -> bool {
-        self.automatic_updates && now.saturating_sub(self.last_tray_check) >= DAY
+        self.automatic_updates && day_passed(self.last_tray_check, now)
     }
 
     /// Called only after a check that worked, so a failed one is tried again at the next poll.
@@ -390,6 +404,9 @@ mod tests {
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
         assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + DAY - 1)).unwrap());
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now + DAY)).unwrap());
+        // The clock was ahead at the last check and is right again.
+        assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + 1)).unwrap());
     }
 
     #[test]

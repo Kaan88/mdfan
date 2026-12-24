@@ -16,7 +16,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, SetThreadToken,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK, STARTUPINFOW, SetThreadToken,
     TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -134,6 +134,8 @@ pub fn start_as_user(exe: &Path, argument: &str, watched: bool) -> io::Result<St
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         lpDesktop: desktop.as_mut_ptr(),
+        // The hourly check shows no window, so it must not show the busy pointer either.
+        dwFlags: if watched { STARTF_FORCEOFFFEEDBACK } else { 0 },
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();

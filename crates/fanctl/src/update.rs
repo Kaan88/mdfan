@@ -103,6 +103,9 @@ pub fn tray_check() -> u8 {
 
 /// `look` goes online: `None` when that failed, else the newer version if there is one.
 fn tray_answer(path: &Path, now: u64, current: &Version, look: impl FnOnce() -> Option<Option<String>>) -> u8 {
+    if !window_settings::intact(path) {
+        return UPDATE_NONE; // it may say no to checks, and must not be replaced from here
+    }
     // Not under the preferences' lock: the window saves its settings through the same one.
     if window_settings::Preferences::load(path).tray_check_due(now)
         && let Some(found) = look()
@@ -520,6 +523,12 @@ windows-x86_64.size: 3\n";
         // Turned off: no check and no notice.
         window_settings::edit(&path, |prefs| prefs.automatic_updates = false).unwrap();
         assert_eq!(tray_answer(&path, start + 500 * hour, &current, offline), UPDATE_NONE);
+        // A file that cannot be read may say so too, and is left alone.
+        let kept = fs::read(&path).unwrap();
+        fs::write(&path, "automatic_updates = false\nbackdrop = [").unwrap();
+        assert_eq!(tray_answer(&path, start + 500 * hour, &current, offline), UPDATE_NONE);
+        assert_eq!(fs::read(&path).unwrap(), b"automatic_updates = false\nbackdrop = [");
+        fs::write(&path, kept).unwrap();
         // A withdrawn release is forgotten.
         window_settings::edit(&path, |prefs| prefs.automatic_updates = true).unwrap();
         assert_eq!(tray_answer(&path, start + 500 * hour, &current, || Some(None)), UPDATE_NONE);

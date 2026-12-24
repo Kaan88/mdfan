@@ -3227,8 +3227,7 @@ impl App for FanApp {
         if let Some(saved) = &self.settings.prefs.place {
             cx.restore_place(saved);
         }
-        self.check_updates_at_start(cx);
-        if self.show_update && !self.settings.result_at_start {
+        if self.check_updates_at_start(cx) && self.show_update {
             self.show_update(cx);
         }
         // The first status now, so the first visible frame has values in it.

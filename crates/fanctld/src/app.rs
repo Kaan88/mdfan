@@ -247,7 +247,7 @@ fn open_update() {
         win::raise_window(hwnd);
         return;
     }
-    std::thread::spawn(|| {
+    let opener = std::thread::Builder::new().name("open-update".into()).spawn(|| {
         let started = std::env::current_exe()
             .and_then(|exe| crate::user_io::start_as_user(&exe.with_file_name(WINDOW_EXE), SHOW_UPDATE_ARG, false));
         if let Err(error) = started {
@@ -255,6 +255,9 @@ fn open_update() {
             open_window();
         }
     });
+    if opener.is_err() {
+        open_window();
+    }
 }
 
 fn update_notice_clicked() -> bool {
@@ -405,7 +408,6 @@ fn on_config_tick(hwnd: HWND) {
     });
     let identify = DAEMON.with_borrow_mut(|d| d.as_mut().and_then(|d| d.identify_tick(Instant::now(), unix_ms())));
     if let Some(block) = identify { publish(&block); }
-    poll_updates();
     if let Some(load) = CONFIG_FILE.with_borrow_mut(|file| file.as_mut().and_then(ConfigWorker::poll)) {
 
         DAEMON.with_borrow_mut(|daemon| {
@@ -433,6 +435,8 @@ fn on_config_tick(hwnd: HWND) {
         TIMER_MS.set(0);
         on_tick(hwnd);
     }
+    // Last, as in a tick: it may call the shell.
+    poll_updates();
 }
 
 /// When the next control tick is due. A configuration reload with a new poll interval re-arms

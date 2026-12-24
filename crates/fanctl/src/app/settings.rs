@@ -165,6 +165,8 @@ pub(super) struct State {
     managed: bool,
     busy: bool,
     offer: Option<update::Offer>,
+    /// This window checked already, so the version the tray found causes no further one.
+    looked: bool,
     status: String,
     error: bool,
     pub save_error: Option<String>,
@@ -675,10 +677,11 @@ impl FanApp {
         was != self.settings.managed
     }
 
-    pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
+    /// Returns whether this start may check for updates, so not when it shows an update result.
+    pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) -> bool {
         self.refresh_hub();
         if self.settings.demo {
-            return;
+            return false;
         }
         cx.timer_at(CHECK_TIMER, cx.now() + CHECK_POLL);
         let records = StartRecords {
@@ -686,9 +689,11 @@ impl FanApp {
             relaunch: update::failed_relaunch(),
             pawnio: pawnio::last_report(),
         };
-        if self.show_record_at_start(records) {
+        let may_check = self.show_record_at_start(records);
+        if may_check {
             self.automatic_check(cx);
         }
+        may_check
     }
 
     /// Shows the first result record no window showed yet, each one once. Returns whether the
@@ -736,13 +741,16 @@ impl FanApp {
         let Some(path) = &self.settings.path else { return };
         let now = updater::unix_now();
         // Also when the tray's check found a version this window does not offer yet.
-        let look = self.settings.can_update() && self.settings.offer.is_none();
+        let look = self.settings.can_update() && self.settings.offer.is_none() && !self.settings.looked;
         let current = mdshared_app::update::Version::parse(env!("CARGO_PKG_VERSION")).ok();
         let due = |prefs: &mut window_settings::Preferences| {
             prefs.claim_automatic_check(now) || look && current.is_some_and(|current| prefs.update_waiting(&current))
         };
         match window_settings::edit(path, due) {
-            Ok(true) => self.begin_checks(cx),
+            Ok(true) => {
+                self.settings.looked = true;
+                self.begin_checks(cx);
+            }
             Ok(false) => {}
             Err(err) => self.settings.save_error = Some(format!("Could not save window settings. {err}")),
         }

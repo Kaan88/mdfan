@@ -1002,3 +1002,6 @@ pub fn generate(
         Ok(Preset { style, config: new, notes, expected })
     }).collect()
 }
+
+#[cfg(test)]
+mod tests;

@@ -702,3 +702,407 @@ impl Maps {
         crate::configurations::write_atomic(&root.join(FILE), &bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+    use crate::calibration::Fan;
+    use crate::config::FanGroup;
+    use crate::status::{EngineState, HELD};
+
+    /// A machine under a steady load: each header adds its rise at 0% and nothing at full
+    /// duty, the temperatures follow with a lag, and holds apply on the next tick.
+    struct Sim {
+        poll_ms: u64,
+        ms: u64,
+        tick: u64,
+        base: (f32, Option<f32>),
+        cpu_rise: [f32; CHANNEL_COUNT],
+        gpu_rise: [f32; CHANNEL_COUNT],
+        now: (f32, f32),
+        noise: f32,
+        /// Every different set of duties asked for, in order.
+        asked: Vec<[Option<u8>; CHANNEL_COUNT]>,
+    }
+
+    const LAG_S: f32 = 20.0;
+
+    impl Sim {
+        fn new(cpu: f32, gpu: Option<f32>) -> Self {
+            Self {
+                poll_ms: 1000, ms: 1_700_000_000_000, tick: 0, base: (cpu, gpu), cpu_rise: [0.0; CHANNEL_COUNT],
+                gpu_rise: [0.0; CHANNEL_COUNT], now: (40.0, 40.0), noise: 0.0, asked: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, holds: [Option<u8>; CHANNEL_COUNT]) -> StatusBlock {
+            self.tick += 1;
+            self.ms += self.poll_ms;
+            if self.asked.last() != Some(&holds) {
+                self.asked.push(holds);
+            }
+            let slow = |index: usize| holds[index].map_or(0.0, |duty| 1.0 - f32::from(duty) / 100.0);
+            let rise = |rises: &[f32; CHANNEL_COUNT]| (0..CHANNEL_COUNT).map(|index| rises[index] * slow(index)).sum::<f32>();
+            let share = 1.0 - (-(self.poll_ms as f32) / 1000.0 / LAG_S).exp();
+            self.now.0 += (self.base.0 + rise(&self.cpu_rise) - self.now.0) * share;
+            self.now.1 += (self.base.1.unwrap_or(0.0) + rise(&self.gpu_rise) - self.now.1) * share;
+            let noise = ((self.tick * 7 % 5) as f32 - 2.0) / 2.0 * self.noise;
+            let mut block = StatusBlock {
+                state: EngineState::Running as u32, tick: self.tick, unix_ms: self.ms, cpu_package: self.now.0 + noise,
+                gpu_core: if self.base.1.is_some() { self.now.1 } else { f32::NAN }, ..StatusBlock::default()
+            };
+            for (channel, duty) in block.channels.iter_mut().zip(holds) {
+                let Some(duty) = duty else { continue };
+                (channel.identify, channel.controlled, channel.applied_duty) = (HELD, 1, f32::from(duty));
+                (channel.rpm, channel.rpm_valid) = (300 + 12 * u16::from(duty), 1);
+            }
+            block
+        }
+    }
+
+    fn group(name: &str, headers: &[u8], steps: &[u8]) -> Group {
+        Group { name: name.into(), headers: headers.to_vec(), steps: steps.to_vec() }
+    }
+
+    fn plan(limit_c: f32) -> Plan {
+        Plan { load: "CPU load".into(), groups: vec![group("CPU", &[0], &[80, 50]), group("Case", &[2, 4], &[70, 40])], limit_c }
+    }
+
+    /// Runs to the end. `change` may alter each block before the run sees it.
+    fn drive(sim: &mut Sim, run: &mut Run, mut change: impl FnMut(u64, &mut StatusBlock)) -> Result<LoadMap, String> {
+        for _ in 0..20_000 {
+            let mut block = sim.step(run.holds());
+            change(sim.tick, &mut block);
+            let before = run.progress();
+            let next = run.tick(&block);
+            assert!(run.progress() >= before && run.progress() <= 1.0, "{before} then {}", run.progress());
+            assert_eq!(run.tick(&block), next, "the same tick again");
+            match next {
+                Next::Hold(holds) => assert_eq!(holds, run.holds()),
+                Next::Done(map) => {
+                    assert_eq!((run.holds(), run.progress()), ([None; CHANNEL_COUNT], 1.0));
+                    return Ok(map);
+                }
+                Next::Failed(why) => {
+                    assert_eq!(run.holds(), [None; CHANNEL_COUNT]);
+                    return Err(why);
+                }
+            }
+        }
+        panic!("the run never ended");
+    }
+
+    fn duties(map: &GroupMap) -> Vec<u8> {
+        map.readings.iter().map(|reading| reading.duty).collect()
+    }
+
+    #[test]
+    fn each_group_is_stepped_down_with_every_other_fan_at_full_speed() {
+        for (poll_ms, noise) in [(500, 3.0), (1000, 3.0), (5000, 0.5)] {
+            let mut sim = Sim { poll_ms, noise, ..Sim::new(60.0, Some(50.0)) };
+            sim.cpu_rise[0] = 20.0;
+            (sim.gpu_rise[2], sim.gpu_rise[4]) = (10.0, 10.0);
+            sim.cpu_rise[5] = 0.8;
+            let mut plan = plan(90.0);
+            plan.groups.push(group("Top", &[5], &[65, 30]));
+            let map = drive(&mut sim, &mut Run::new(plan).unwrap(), |_, _| {}).unwrap();
+
+            let held = |cpu, case, top| {
+                let mut holds = [None; CHANNEL_COUNT];
+                (holds[0], holds[2], holds[4], holds[5]) = (Some(cpu), Some(case), Some(case), Some(top));
+                holds
+            };
+            assert_eq!(sim.asked, [held(100, 100, 100), held(80, 100, 100), held(50, 100, 100), held(100, 100, 100),
+                held(100, 70, 100), held(100, 40, 100), held(100, 100, 100), held(100, 100, 65), held(100, 100, 30)]);
+            assert_eq!((map.load.as_str(), map.limit_c, map.unix_s), ("CPU load", 90.0, sim.ms / 1000));
+            let near = |value: f32, truth: f32| assert!((value - truth).abs() < 1.0, "{poll_ms} ms: {value}, not {truth}");
+            let [cpu, case, top] = &map.groups[..] else { panic!("{:?}", map.groups) };
+            assert_eq!((duties(cpu), duties(case), duties(top)), (vec![100, 80, 50], vec![100, 70, 40], vec![100, 65, 30]));
+            for (reading, truth) in cpu.readings.iter().zip([60.0, 64.0, 70.0]) {
+                near(reading.cpu, truth);
+                near(reading.gpu.unwrap(), 50.0);
+            }
+            for (reading, truth) in case.readings.iter().zip([50.0, 56.0, 62.0]) {
+                near(reading.cpu, 60.0);
+                near(reading.gpu.unwrap(), truth);
+            }
+            assert_eq!(case.readings[2].rpm, Some(780));
+            assert!(map.groups.iter().all(|group| !group.limited));
+            // More speed helps the CPU's fan and the case fans, and not the top one.
+            let effect = |group: &GroupMap| group.effect().unwrap();
+            near(effect(cpu).cpu_rise, 10.0);
+            near(effect(case).gpu_rise.unwrap(), 12.0);
+            assert_eq!((effect(cpu).knee, effect(case).knee, effect(top).knee), (100, 100, 30));
+            for (position, reading) in map.groups.iter().flat_map(|group| group.readings.iter().enumerate()).collect::<Vec<_>>().into_iter().enumerate() {
+                let (step, reading) = reading;
+                let lead = if position == 0 { 120 } else if step == 0 { 60 } else { 0 };
+                assert!((lead + 90..=lead + 185).contains(&reading.seconds), "{poll_ms} ms: {reading:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_at_the_limit_ends_its_group_and_a_hot_reference_is_still_a_reading() {
+        // 88 °C at 80%, over the limit at 50%. The case fans change nothing.
+        let mut sim = Sim::new(80.0, None);
+        sim.cpu_rise[0] = 40.0;
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+        assert_eq!((duties(&map.groups[0]), map.groups[0].limited), (vec![100, 80], true));
+        assert_eq!((duties(&map.groups[1]), map.groups[1].limited), (vec![100, 70, 40], false));
+
+        // Over it at the first step already: only the reference is left, which has no effect.
+        let mut sim = Sim::new(86.0, None);
+        sim.cpu_rise[0] = 40.0;
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+        assert_eq!((duties(&map.groups[0]), map.groups[0].limited, map.groups[0].effect()), (vec![100], true, None));
+        assert_eq!(duties(&map.groups[1]), [100, 70, 40]);
+
+        // Some CPUs run past the limit with every fan at full speed. That is no failure.
+        let mut sim = Sim::new(96.0, Some(60.0));
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+        for group in &map.groups {
+            assert_eq!((duties(group), group.limited), (vec![100], true));
+            assert!((group.readings[0].cpu - 96.0).abs() < 1.0);
+        }
+        assert!(sim.asked.iter().flatten().flatten().all(|duty| *duty == 100));
+
+        // The GPU counts too, and one spike does not.
+        let mut sim = Sim::new(60.0, Some(80.0));
+        sim.gpu_rise[2] = 30.0;
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+        assert_eq!((duties(&map.groups[1]), map.groups[1].limited), (vec![100, 70], true));
+        let mut sim = Sim::new(60.0, None);
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |tick, block| {
+            if tick == 260 { block.cpu_package = 99.0; }
+        }).unwrap();
+        assert!(map.groups.iter().all(|group| !group.limited && group.readings.len() == 3));
+    }
+
+    #[test]
+    fn a_run_fails_with_the_reason_and_keeps_the_groups_it_finished() {
+        let start = || (Sim::new(60.0, Some(50.0)), Run::new(plan(90.0)).unwrap());
+        let (mut sim, mut run) = start();
+        let why = drive(&mut sim, &mut run, |_, block| {
+            block.state = EngineState::Paused as u32;
+            for channel in &mut block.channels { channel.identify = 0; }
+        }).unwrap_err();
+        assert_eq!(why, "Mapping CPU load stopped: the engine is not controlling the fans, so there is nothing to hold.");
+        assert_eq!((sim.tick, run.partial()), (13, None));
+
+        // One hold ends while the second group is tested: the first group's map is still there.
+        let (mut sim, mut run) = start();
+        let mut second = 0;
+        let why = drive(&mut sim, &mut run, |_, block| {
+            second += u32::from(block.channels[2].applied_duty == 70.0);
+            if second > 10 {
+                block.channels[4].identify = 0;
+                block.set_message("Holds ended: a temperature reached 100 °C.");
+            }
+        }).unwrap_err();
+        assert_eq!(why, "Mapping CPU load stopped: the engine ended the hold. Holds ended: a temperature reached 100 °C.");
+        let partial = run.partial().unwrap();
+        assert_eq!(partial.groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(), ["CPU"]);
+
+        let (mut sim, mut run) = start();
+        let why = drive(&mut sim, &mut run, |tick, block| if tick >= 50 { block.cpu_package = f32::NAN }).unwrap_err();
+        assert_eq!((why.as_str(), sim.tick), ("Mapping CPU load stopped: the CPU temperature reading is missing.", 58));
+        let (mut sim, mut run) = start();
+        let why = drive(&mut sim, &mut run, |tick, block| if tick >= 300 { block.gpu_core = f32::NAN }).unwrap_err();
+        assert_eq!(why, "Mapping CPU load stopped: the GPU temperature reading is missing.");
+        // A short gap is bridged, and a machine without a GPU reading is mapped without one.
+        let (mut sim, mut run) = start();
+        assert!(drive(&mut sim, &mut run, |tick, block| if (50..55).contains(&tick) { block.cpu_package = f32::NAN }).is_ok());
+        let mut sim = Sim::new(60.0, None);
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+        assert!(map.groups.iter().flat_map(|group| &group.readings).all(|reading| reading.gpu.is_none()));
+        assert_eq!((map.groups[0].effect().unwrap().gpu_rise, map.groups[0].gpu_at(80)), (None, None));
+    }
+
+    #[test]
+    fn identify_starts_a_step_again_and_too_many_of_them_end_the_run() {
+        let undisturbed = {
+            let mut sim = Sim::new(60.0, None);
+            drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |_, _| {}).unwrap();
+            sim.tick
+        };
+        let identify = |block: &mut StatusBlock| block.channels[0].identify = HELD | 4;
+        let mut sim = Sim::new(60.0, None);
+        let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |tick, block| if (100..105).contains(&tick) { identify(block) }).unwrap();
+        assert_eq!(map.groups.len(), 2);
+        assert!(sim.tick >= undisturbed + 90, "{} after {undisturbed}", sim.tick);
+        let mut sim = Sim::new(60.0, None);
+        let why = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |tick, block| if tick >= 20 && tick % 20 < 3 { identify(block) }).unwrap_err();
+        assert_eq!((why.as_str(), sim.tick), ("Mapping CPU load stopped: Identify is running on CPU. Try again when it is over.", 80));
+    }
+
+    #[test]
+    fn a_changed_wall_clock_cuts_no_step_short() {
+        for jump in [3_600_000_i64, -3_600_000] {
+            let mut sim = Sim::new(60.0, None);
+            let mut first = 0;
+            let map = drive(&mut sim, &mut Run::new(plan(90.0)).unwrap(), |tick, block| {
+                if tick >= 30 { block.unix_ms = block.unix_ms.checked_add_signed(jump).unwrap(); }
+                if block.channels[0].applied_duty == 100.0 && first == tick - 1 { first = tick; }
+            }).unwrap();
+            assert_eq!(map.groups.iter().map(duties).collect::<Vec<_>>(), [vec![100, 80, 50], vec![100, 70, 40]]);
+            assert!(first >= 195, "{jump}: the first step took {first} s");
+        }
+    }
+
+    #[test]
+    fn a_plan_that_cannot_run_is_refused() {
+        let refused = |change: fn(&mut Plan)| {
+            let mut plan = plan(90.0);
+            change(&mut plan);
+            Run::new(plan).unwrap_err()
+        };
+        assert!(refused(|plan| plan.groups.clear()).contains("no group"));
+        assert!(refused(|plan| plan.limit_c = f32::NAN).contains("not a number"));
+        assert!(refused(|plan| plan.groups[0].headers.clear()).contains("no fan"));
+        assert!(refused(|plan| plan.groups[0].headers = vec![CHANNEL_COUNT as u8]).contains("does not exist"));
+        assert!(refused(|plan| plan.groups[1].headers = vec![0]).contains("twice"));
+        assert!(refused(|plan| plan.groups[0].steps.clear()).contains("no duty"));
+        assert!(refused(|plan| plan.groups[0].steps = vec![100, 50]).contains("not below 100%"));
+        assert!(refused(|plan| plan.groups[0].steps = vec![50, 80]).contains("falling order"));
+        assert!(refused(|plan| plan.groups[0].steps = vec![50, 50]).contains("falling order"));
+    }
+
+    fn fan(index: u8, min_duty: u8) -> Fan {
+        Fan {
+            index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 600, stops: true,
+            start_duty: Some(min_duty), table: vec![(100, 1500), (min_duty, 600)], unix_s: 0,
+        }
+    }
+
+    fn controlled(config: &Config) -> StatusBlock {
+        let mut block = StatusBlock::default();
+        for channel in &config.channels {
+            block.channels[usize::from(channel.index)].controlled = u8::from(config.profile_for(channel).is_some());
+        }
+        block
+    }
+
+    #[test]
+    fn a_plan_follows_the_configuration_the_floors_and_the_measurements() {
+        let mut config = Config::example();
+        let mut calibrations = Calibrations::new(BOARD);
+        let of = |config: &Config, calibrations: &Calibrations| Plan::for_config("CPU load", BOARD, config, calibrations, &controlled(config), 90.0);
+        let plan = of(&config, &calibrations).unwrap();
+        assert_eq!(plan.groups.iter().map(|group| group.headers.clone()).collect::<Vec<_>>(), [vec![0], vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!(plan.groups[0].name, config.channels[0].name);
+        assert_eq!(plan.groups[0].steps, [85, 65, 50, 30], "not measured: a cautious floor");
+        assert_eq!(plan.groups[1].steps, [90, 75, 65, 50], "a pump keeps its minimum");
+        assert!(Run::new(plan).is_ok());
+
+        // A fan group is stepped as one, down to the highest of its fans' floors.
+        config.fan_layout.push(FanGroup { name: Some("Chassis".into()), members: vec![2, 3], profile: Some("Case".into()), color: None });
+        for channel in &mut config.channels[2..=3] {
+            channel.profile = None;
+        }
+        calibrations.set(fan(2, 45));
+        calibrations.set(fan(3, 20));
+        calibrations.set(fan(1, 20));
+        // A fan that only turns at full speed has nothing to test.
+        calibrations.set(fan(4, 100));
+        let plan = of(&config, &calibrations).unwrap();
+        assert_eq!(plan.groups[1].steps, [90, 75, 65, 50]);
+        assert_eq!(plan.groups[2], group("Chassis", &[2, 3], &[85, 75, 60, 45]));
+        assert_eq!(plan.groups.len(), 3);
+        for index in 0..4 {
+            calibrations.set(fan(index, 100));
+        }
+        assert!(of(&config, &calibrations).unwrap_err().contains("below full speed"));
+        let none = Plan::for_config("CPU load", BOARD, &config, &calibrations, &StatusBlock::default(), 90.0);
+        assert!(none.unwrap_err().contains("controls no fan"));
+
+        // A dual-purpose header counts as a pump until the configuration says case fan.
+        let board = crate::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let mut config = Config::generic_for(board);
+        let mut block = StatusBlock::default();
+        block.channels[3].controlled = 1;
+        for (case_fan, lowest) in [(false, 50), (true, 30)] {
+            config.channels[3].case_fan = case_fan;
+            let plan = Plan::for_config("CPU load", board, &config, &Calibrations::new(board), &block, 90.0).unwrap();
+            assert_eq!(plan.groups[0].steps.last(), Some(&lowest));
+        }
+    }
+
+    #[test]
+    fn steps_fall_evenly_to_the_floor() {
+        for floor in 0..=100 {
+            let steps = steps_to(floor);
+            assert_eq!(steps.last().copied(), (floor < 100).then_some(floor));
+            assert!(steps.len() <= usize::from(STEPS) && steps.iter().all(|duty| (floor..REFERENCE).contains(duty)), "{floor}: {steps:?}");
+            assert!(steps.windows(2).all(|pair| pair[0] > pair[1]), "{floor}: {steps:?}");
+        }
+    }
+
+    fn reading(duty: u8, cpu: f32, gpu: Option<f32>) -> Reading {
+        Reading { duty, cpu, gpu, rpm: Some(900), settled: true, seconds: 90 }
+    }
+
+    fn mapped(name: &str, headers: &[u8], readings: Vec<Reading>) -> GroupMap {
+        GroupMap { name: name.into(), headers: headers.to_vec(), readings, limited: false }
+    }
+
+    #[test]
+    fn temperatures_between_readings_are_interpolated() {
+        let map = mapped("Case", &[2], vec![reading(100, 60.0, Some(50.0)), reading(60, 60.5, Some(50.8)), reading(40, 66.5, None)]);
+        assert_eq!((map.cpu_at(100), map.cpu_at(255), map.cpu_at(80)), (Some(60.0), Some(60.0), Some(60.25)));
+        assert_eq!((map.cpu_at(50), map.cpu_at(40), map.cpu_at(39)), (Some(63.5), Some(66.5), None));
+        assert_eq!((map.gpu_at(60), map.gpu_at(50), map.gpu_at(40)), (Some(50.8), None, None));
+        let effect = map.effect().unwrap();
+        assert_eq!((effect.cpu_rise, effect.gpu_rise, effect.knee), (6.5, None, 60));
+        // Settling cooler than the reference is no reason for more speed.
+        let cooler = mapped("Case", &[2], vec![reading(100, 60.0, None), reading(50, 57.0, None)]);
+        assert_eq!(cooler.effect().unwrap().knee, 50);
+        assert_eq!(mapped("Case", &[2], vec![]).effect(), None);
+    }
+
+    #[test]
+    fn maps_are_stored_per_board_and_groups_that_do_not_fit_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("mdfan-cooling-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Maps::load(&dir, BOARD).unwrap(), Maps::new(BOARD));
+        let good = || vec![reading(100, 60.0, None), reading(50, 65.0, Some(40.0))];
+        let load = |name: &str, groups: Vec<GroupMap>| LoadMap { load: name.into(), unix_s: 5, limit_c: 90.0, groups };
+        let mut maps = Maps::new(BOARD);
+        maps.set(load("Rust build", vec![mapped("CPU", &[0], good())]));
+        maps.set(load("CPU load", vec![mapped("Pump", &[1], good())]));
+        maps.set(LoadMap { unix_s: 9, ..load("Rust build", vec![mapped("CPU", &[0], good())]) });
+        maps.save(&dir).unwrap();
+        let stored = Maps::load(&dir, BOARD).unwrap();
+        assert_eq!(stored, maps);
+        assert_eq!(stored.loads().iter().map(|map| map.load.as_str()).collect::<Vec<_>>(), ["CPU load", "Rust build"]);
+        assert_eq!(stored.get("Rust build").map(|map| map.unix_s), Some(9));
+        let other = crate::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        assert_eq!(Maps::load(&dir, other).unwrap().loads(), []);
+        maps.remove("CPU load");
+        assert!(maps.get("CPU load").is_none());
+
+        maps.set(load("Mixed", vec![
+            mapped("CPU", &[0], good()),
+            mapped("CPU again", &[0], good()),
+            mapped("Nowhere", &[99], good()),
+            mapped("Slow pump", &[1], vec![reading(100, 60.0, None), reading(40, 65.0, None)]),
+            mapped("No reference", &[2], vec![reading(80, 60.0, None)]),
+            mapped("Out of order", &[3], vec![reading(100, 60.0, None), reading(40, 65.0, None), reading(60, 62.0, None)]),
+            mapped("Empty", &[4], vec![]),
+            mapped("Nobody", &[], good()),
+        ]));
+        maps.set(load("Nothing left", vec![mapped("Empty", &[4], vec![])]));
+        maps.save(&dir).unwrap();
+        let stored = Maps::load(&dir, BOARD).unwrap();
+        assert_eq!(stored.loads().iter().map(|map| map.load.as_str()).collect::<Vec<_>>(), ["Mixed", "Rust build"]);
+        assert_eq!(stored.get("Mixed").unwrap().groups, [mapped("CPU", &[0], good())]);
+
+        // A map too large to read back is refused and leaves the stored file alone.
+        maps.set(load(&"x".repeat(MAX_BYTES as usize), vec![mapped("CPU", &[0], good())]));
+        assert_eq!(maps.save(&dir).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(Maps::load(&dir, BOARD).unwrap(), stored);
+        std::fs::write(dir.join(FILE), "not json").unwrap();
+        assert_eq!(Maps::load(&dir, BOARD).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

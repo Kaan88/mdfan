@@ -151,13 +151,9 @@ impl Numbers {
                 None => write!(tip, "{name} · unavailable").unwrap(),
             }
             copy_tip(&mut data.szTip, tip);
+            let ok = publish_icon(&data);
             // SAFETY: Explorer copies the icon before return. Drop our copy on every path.
-            let ok = unsafe {
-                let ok = (cached.is_some() && Shell_NotifyIconW(NIM_MODIFY, &data) != 0)
-                    || Shell_NotifyIconW(NIM_ADD, &data) != 0;
-                DestroyIcon(icon);
-                ok
-            };
+            unsafe { DestroyIcon(icon) };
             if ok {
                 let previous = cached.get_or_insert_default();
                 previous.name.clone_from(&s.name);
@@ -246,5 +242,67 @@ mod tests {
         cfg.tray_sensors.clear();
         sample(&mut icons, &cfg, &inputs, engine.tick(1.0, &inputs));
         assert!(icons.is_empty());
+    }
+
+    #[test]
+    #[ignore = "uses the interactive Windows notification area with a temporary hidden window"]
+    fn shell_reconciles_retained_and_lost_icons() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+        use std::ptr::null_mut;
+
+        // SAFETY: STATIC is a system window class. The window stays hidden and
+        // lives on this test thread. No daemon or hardware access is involved.
+        let hwnd = unsafe {
+            CreateWindowExW(0, wide("STATIC").as_ptr(), null_mut(), 0, 0, 0, 0, 0,
+                null_mut(), null_mut(), null_mut(), null_mut())
+        };
+        assert!(!hwnd.is_null());
+        struct Cleanup(Tray);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.remove();
+                // SAFETY: this test owns the window on the current thread.
+                unsafe { DestroyWindow(self.0.hwnd) };
+            }
+        }
+        let mut guard = Cleanup(Tray::new(hwnd));
+        let tray = &mut guard.0;
+        let registered = |id| {
+            let key = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd, uID: id, ..Default::default()
+            };
+            // SAFETY: valid identifier and writable rectangle for this call.
+            unsafe { Shell_NotifyIconGetRect(&key, &mut RECT::default()) >= 0 }
+        };
+        let state = || [TRAY_ID, TRAY_ID + 1, TRAY_ID + 2].map(registered);
+        let mut samples = [
+            Sample { name: "Test CPU".into(), color: 0xff0000, value: Some(63) },
+            Sample { name: "Test GPU".into(), color: 0x00ff00, value: None },
+        ];
+        tray.add("Test starting");
+        tray.sync_sensors(&samples, "Test running");
+        assert_eq!(state(), [false, true, true]);
+
+        // A taskbar recreation notification does not guarantee all IDs disappeared.
+        tray.add("Test restarting");
+        samples[0].value = Some(47);
+        samples[1].value = Some(50);
+        tray.sync_sensors(&samples, "Test running");
+        assert_eq!(state(), [false, true, true], "Explorer retained the old numbers");
+        assert_eq!(tray.numbers.visible[1].as_ref().unwrap().value, Some(50));
+
+        tray.sync_sensors(&[], "Test paused");
+        assert_eq!(state(), [true, false, false]);
+        tray.add("Test still paused");
+        tray.sync_sensors(&samples, "Test resumed");
+        assert_eq!(state(), [false, true, true], "Explorer retained the main icon");
+
+        tray.remove();
+        assert_eq!(state(), [false, false, false]);
+        tray.add("Test clean restart");
+        tray.sync_sensors(&samples, "Test running");
+        assert_eq!(state(), [false, true, true]);
     }
 }

@@ -38,7 +38,7 @@ Not ordered yet:
 
 ## Waiting
 
-- AI tuning is hidden. To bring it back, set `SHOW_AI_TUNING` in `crates/fanctl/src/app/configurations.rs`, restore its README paragraph and changelog entries from commit `7fd7fd2`, remove the note in USING-MDFAN.md and render the screenshots. Q11 to Q14 and the AI tuning hardware checks below wait for this.
+- AI tuning is hidden. To bring it back, set `SHOW_AI_TUNING` in `crates/fanctl/src/app/configurations.rs`, restore its README paragraph and changelog entries from commit `7fd7fd2`, drop the "Hide AI tuning" changelog line if it is unreleased, remove the note in USING-MDFAN.md and render the screenshots. Q11 to Q14 and the AI tuning hardware checks below wait for this.
 - PWM/DC reporting (#27) and stopping PWM fans through DC mode: no documented way to detect or switch the mode at runtime on either supported board.
 - Tracked issues: #9 release signature, #17 named object security, #18 limited token at startup.
 

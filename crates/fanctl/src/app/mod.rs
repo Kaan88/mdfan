@@ -3900,6 +3900,14 @@ impl FanApp {
     }
 }
 
+/// What a target's activation asks of the window, besides a redraw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Effect {
+    None,
+    /// Start the engine's task (it needs the host's proxy).
+    StartEngine,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4422,12 +4430,4 @@ mod tests {
             }
         }
     }
-}
-
-/// What a target's activation asks of the window, besides a redraw.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Effect {
-    None,
-    /// Start the engine's task (it needs the host's proxy).
-    StartEngine,
 }

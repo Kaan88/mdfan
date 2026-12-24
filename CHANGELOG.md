@@ -14,6 +14,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Keep a lasting NVIDIA fan control error on screen instead of flickering, and log it once instead of every other reading. Built and unit-tested, not run on hardware.
 - Keep NVIDIA fans at their speed when a configuration is applied, unless it no longer controls them. Built and unit-tested, not run on hardware.
 - Stop saying Fan Control is running after it has exited while headers left by an earlier run are still being checked, and check them right away. Built and unit-tested, not run on hardware.
+- Refresh existing temperature icons when Windows recreates the taskbar so readings keep updating and the main icon stays hidden while numeric icons are active.
 
 ## 0.4.0 - 2026-12-17
 

@@ -19,6 +19,14 @@ use crate::{daemon::StallAlert, win::wide};
 pub const WM_TRAY: u32 = WM_APP + 10;
 const TRAY_ID: u32 = 1;
 
+/// TaskbarCreated can arrive while Explorer still owns the same HWND/ID.
+/// Refresh an existing registration first. A duplicate ADD alone would fail
+/// indefinitely once our local cache has been invalidated.
+fn publish_icon(data: &NOTIFYICONDATAW) -> bool {
+    // SAFETY: both calls synchronously consume the initialized notification data.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, data) != 0 || Shell_NotifyIconW(NIM_ADD, data) != 0 }
+}
+
 static ICON_FILE: &[u8] = include_bytes!("../../../assets/logo/mdfan.ico");
 
 /// One image of an `.ico` file: its pixel size and where its bytes are.
@@ -114,26 +122,16 @@ impl Tray {
         data
     }
 
-    /// Adds the icon; also after the taskbar restarted (its old icon is gone then).
+    /// Reconcile registrations after startup or a taskbar recreation notification.
     pub fn add(&mut self, tip: &str) {
         self.numbers.invalidated();
-        let data = self.data(tip);
-        // SAFETY: `data` is a fully initialised struct for our window.
-        self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+        self.set_tip(tip);
     }
 
-    /// New tooltip text; adds the icon if it is not there yet (the taskbar was not up at logon).
+    /// Update the status icon while no sensor icon is known to be visible.
     pub fn set_tip(&mut self, tip: &str) {
         if self.numbers.first_visible().is_some() { return; }
-        let data = self.data(tip);
-        // SAFETY: as in `add`.
-        let ok = unsafe { Shell_NotifyIconW(if self.shown { NIM_MODIFY } else { NIM_ADD }, &data) } != 0;
-        if !ok && self.shown {
-            // SAFETY: as in `add`.
-            self.shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
-        } else {
-            self.shown = ok;
-        }
+        self.shown = publish_icon(&self.data(tip));
     }
 
     pub fn stall_alert(&self, alert: &StallAlert) {

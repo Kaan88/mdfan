@@ -1015,10 +1015,14 @@ impl<B: Board> Daemon<B> {
             };
             // A header may gain tach monitoring while already under control.
             watch.taken_at.get_or_insert(now);
-            // A held fan runs at a duty chosen to test it: its sender watches the speed.
-            if watch.observe(now, rpm, duty, identifying == Some(channel) || self.held[channel].is_some()) {
+            let pump = header.configured(configured).role == HeaderRole::Pump;
+            // A hold below full duty may stop a fan on purpose, to find where it stops. It never
+            // stops a pump, and at full duty every fan turns: those stay watched, as a cooling
+            // map holds every header for an hour or more.
+            let testing = self.held[channel].is_some() && !pump && self.last_raw[channel] != Some(255);
+            if watch.observe(now, rpm, duty, identifying == Some(channel) || testing) {
                 let alert = StallAlert {
-                    pump: header.configured(configured).role == HeaderRole::Pump,
+                    pump,
                     fan: configured.unwrap().name.clone(),
                 };
                 (self.log)(&format!("{}: {} ({})", alert.title(), alert.fan, header.name));
@@ -3141,6 +3145,26 @@ mod tests {
         run.ticks(10);
         assert_eq!(run.tick().channels[2].stalled, 1);
         assert!(run.daemon.take_stall_alerts()[2].is_some());
+    }
+
+    #[test]
+    fn a_pump_and_a_fan_at_full_duty_stay_watched_under_a_hold() {
+        for (channel, duty, title) in [(1, 50, "The pump has stopped"), (1, 0, "The pump has stopped"), (2, 100, "A fan has stalled")] {
+            let mut run = Run::new(warm());
+            run.ticks(20);
+            for _ in 0..20 {
+                hold(&mut run, channel, Some(duty));
+                assert_eq!(run.tick().channels[channel].stalled, 0, "it turns");
+            }
+            run.board().stopped = 1 << channel;
+            for _ in 0..12 {
+                hold(&mut run, channel, Some(duty));
+                run.tick();
+            }
+            assert!(run.daemon.block.channels[channel].held(), "still held");
+            assert_eq!(run.daemon.block.channels[channel].stalled, 1, "{channel} at {duty}%");
+            assert_eq!(run.daemon.take_stall_alerts()[channel].as_ref().map(StallAlert::title), Some(title));
+        }
     }
 
     #[test]

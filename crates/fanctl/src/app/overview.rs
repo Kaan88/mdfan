@@ -34,7 +34,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, window_focused
         p.text_right(Face::Ui, 12.0, l.poll.right(), l.poll.cy(), &ov.poll, pal.muted);
     }
     if l.pause.w > 0.0 {
-        let label = layout::pause_label(ov.pausing, l.width < 700.0);
+        let label = layout::pause_label(ov.pausing, l.width < 700.0 || !app.view.controlling());
         button::draw_with_icon(
             p,
             &pal,

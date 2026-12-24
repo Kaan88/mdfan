@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 mod transport;
 use transport::Link;
 
-// Requests are one byte. Replies echo it, then a failure flag and either a
-// little-endian u32 (temperature or fan mask) or a bounded diagnostic.
+// Requests are one byte. Replies echo it, then a status byte and either a
+// little-endian u32 (temperature or fan mask) or, for FAILED, a bounded diagnostic.
 const TEMP: u8 = 101;
 const AUTO: u8 = 102;
 const READY: u8 = 103;
-// A missing TEMP can announce an unsolicited READY after reinitialization.
-const RELOADING: usize = 6;
+const STATUS: usize = 1;
+const FAILED: u8 = 1;
+// Like success, and an unsolicited READY follows after reinitialization. Only
+// for a missing TEMP. Sharing the byte with FAILED keeps the two exclusive.
+const RELOADING: u8 = 2;
 const SIZE: usize = 192;
 type Packet = [u8; SIZE];
 
@@ -24,12 +27,34 @@ fn reply(op: u8, result: Result<u32, String>) -> Packet {
     match result {
         Ok(value) => packet[2..6].copy_from_slice(&value.to_le_bytes()),
         Err(text) => {
-            packet[1] = 1;
-            let n = text.len().min(SIZE - 2);
+            packet[STATUS] = FAILED;
+            let n = text.floor_char_boundary(SIZE - 2);
             packet[2..2 + n].copy_from_slice(&text.as_bytes()[..n]);
         }
     }
     packet
+}
+
+/// A reply that also says whether the worker reloads NVML next.
+fn answer(op: u8, result: Result<u32, String>, reload: bool) -> Packet {
+    let mut packet = reply(op, result);
+    if reload && packet[STATUS] != FAILED {
+        packet[STATUS] = RELOADING;
+    }
+    packet
+}
+
+fn reloads(packet: &Packet) -> bool {
+    packet[0] == TEMP && packet[STATUS] == RELOADING
+}
+
+fn decode(packet: &Packet) -> Result<u32, String> {
+    if packet[STATUS] == FAILED {
+        return Err(String::from_utf8_lossy(&packet[2..])
+            .trim_end_matches('\0')
+            .into());
+    }
+    Ok(u32::from_le_bytes(packet[2..6].try_into().unwrap()))
 }
 
 #[derive(Default)]
@@ -91,10 +116,7 @@ impl Gpu {
                 self.failed(e);
                 Err("GPU worker lost; waiting for recovery".into())
             }
-            Ok(p) if p[1] != 0 => Err(String::from_utf8_lossy(&p[2..])
-                .trim_end_matches('\0')
-                .into()),
-            Ok(p) => Ok(u32::from_le_bytes(p[2..6].try_into().unwrap())),
+            Ok(packet) => decode(&packet),
         }
     }
 
@@ -301,11 +323,11 @@ fn serve() -> io::Result<()> {
             })(),
             _ => break,
         };
-        let reload =
-            op[0] == TEMP && source.reload_due(Instant::now(), &session, fans.owned_mask());
-        let mut packet = reply(op[0], result);
-        packet[RELOADING] = u8::from(reload);
-        output.write_all(&packet)?;
+        // The parent waits for READY only after a success reply.
+        let reload = op[0] == TEMP
+            && result.is_ok()
+            && source.reload_due(Instant::now(), &session, fans.owned_mask());
+        output.write_all(&answer(op[0], result, reload))?;
         output.flush()?;
         if reload {
             source.nvml.reinitialize();
@@ -368,6 +390,49 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_reply_keeps_its_whole_text_and_never_reads_as_a_reload() {
+        let room = SIZE - 2;
+        for (text, shown) in [
+            ("lost".to_string(), "lost".to_string()),
+            (
+                "missing GPU reading or cannot exclude Fan Control".into(),
+                "missing GPU reading or cannot exclude Fan Control".into(),
+            ),
+            ("Lüfter gesperrt °C".into(), "Lüfter gesperrt °C".into()),
+            ("x".repeat(room), "x".repeat(room)),
+            ("x".repeat(room + 50), "x".repeat(room)),
+            // The two bytes of ° would straddle the end of the packet.
+            (format!("{}°C", "x".repeat(room - 1)), "x".repeat(room - 1)),
+            // A 1 in every position a reload flag could be read from.
+            ("\u{1}".repeat(room), "\u{1}".repeat(room)),
+        ] {
+            for (op, reload) in [(60, false), (AUTO, false), (TEMP, false), (TEMP, true)] {
+                let packet = answer(op, Err(text.clone()), reload);
+                assert_eq!(packet[0], op);
+                assert!(!reloads(&packet), "{text:?}");
+                assert_eq!(decode(&packet), Err(shown.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_success_reply_keeps_its_value_with_and_without_a_reload() {
+        for value in [0, 1, 53, 0x0101_0101, u32::MAX] {
+            for reload in [false, true] {
+                let packet = answer(TEMP, Ok(value), reload);
+                assert_eq!(reloads(&packet), reload);
+                assert_eq!(decode(&packet), Ok(value));
+            }
+            for op in [60, AUTO] {
+                let packet = answer(op, Ok(value), false);
+                assert!(!reloads(&packet));
+                assert_eq!(decode(&packet), Ok(value));
+            }
+        }
+    }
+
     #[test]
     fn interrupted_control_gets_recovery_before_the_faulting_query_and_requires_a_new_sample() {
         let mut session = Session::new(true);

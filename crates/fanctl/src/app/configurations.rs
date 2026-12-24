@@ -8,12 +8,17 @@ use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::dropdown::{Dropdown, draw_dropdown};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 
+use super::question::Leave;
 use super::{FanApp, Layout, Page, T, icon, ui};
 
 mod tuning;
 pub use tuning::TuneAction;
+pub(super) use tuning::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
 
 pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
+
+/// Whether Configurations offers AI tuning. Hidden for now: this button is its only way in.
+const SHOW_AI_TUNING: bool = false;
 
 #[derive(Clone)]
 enum Form {
@@ -77,10 +82,10 @@ impl ConfigLayout {
         };
         let x = body.x + 20.0;
         let y = body.y;
-        let row = y + 252.0;
+        let row = y + 284.0;
         let w = (body.w - 40.0).min(420.0);
         if manager.tuning.open {
-            tuning::layout(&mut view, &manager.tuning);
+            tuning::layout(&mut view, app);
             return view;
         }
         if let Some(form) = &manager.form {
@@ -103,7 +108,9 @@ impl ConfigLayout {
                 view.set(target, Rect::new(x + offset, y + 130.0, width, 32.0));
             }
             view.set(T::ConfigCancel, Rect::new(x, row, 88.0, 32.0));
-            view.set(T::Tune(TuneAction::Open), Rect::new(body.right() - 166.0, row, 146.0, 32.0));
+            if SHOW_AI_TUNING {
+                view.set(T::Tune(TuneAction::Open), Rect::new(body.right() - 166.0, row, 146.0, 32.0));
+            }
         }
         view
     }
@@ -166,12 +173,15 @@ impl FanApp {
             self.configurations.as_mut().unwrap().open = true;
             self.refresh_configuration_names(None);
             self.rail.set_selected(RAIL_ID);
-        } else if let Some(&page) = Page::ALL.get(id as usize) {
+        } else if let Some(&page) = Page::ALL.get(id as usize)
+            && !self.ask_to_leave(Leave::Page(page))
+        {
             self.go_to_page(page);
         }
     }
 
     pub(super) fn close_configurations(&mut self) {
+        self.save_tuning();
         if let Some(manager) = self.configurations.as_mut().filter(|manager| manager.open) {
             manager.open = false;
             manager.tuning.close();
@@ -192,11 +202,15 @@ impl FanApp {
         }
         let prefer = prefer.or(manager.external.as_ref()).unwrap_or(&manager.current);
         let selected = manager.names.iter().position(|n| n == prefer).unwrap_or(0);
+        let active = manager.external.as_ref().unwrap_or(&manager.current);
         let options = manager
             .names
             .iter()
             .enumerate()
-            .map(|(index, name)| (index, name.to_string()))
+            .map(|(index, name)| {
+                let mark = if name == active { " · active" } else { "" };
+                (index, format!("{name}{mark}"))
+            })
             .collect::<Vec<_>>();
         self.dds[T::ConfigList.dd_slot().unwrap()] = Dropdown::new(options, selected);
     }
@@ -229,6 +243,36 @@ impl FanApp {
         }
     }
 
+    /// Why Switch or Delete is disabled for the selected configuration.
+    fn configuration_reason(&self) -> Option<String> {
+        let manager = self.configurations.as_ref()?;
+        if manager.store.is_none() {
+            return Some("The configuration folder is unavailable, so nothing can be changed here.".into());
+        }
+        let Some(name) = self.picked_configuration() else {
+            return Some("No saved configurations were found.".into());
+        };
+        let switch = self.configuration_action_enabled(T::ConfigSwitch);
+        if self.configuration_action_enabled(T::ConfigDelete) {
+            return None; // Switch is then available too
+        }
+        Some(if !switch {
+            format!("{name} is already active. Select another configuration to switch or delete.")
+        } else if manager.external.as_ref().is_some_and(|active| active != name) {
+            format!("{name} is open in this window, so it cannot be deleted.")
+        } else {
+            format!("{name} is active, so it cannot be deleted.")
+        })
+    }
+
+    /// Back from AI tuning, or from one of its views.
+    pub(super) fn leave_tuning(&mut self) {
+        self.save_tuning();
+        if let Some(manager) = &mut self.configurations {
+            manager.tuning.back();
+        }
+    }
+
     pub(super) fn configuration_action(&mut self, target: T) {
         let selected = self.picked_configuration().cloned();
         let Some(manager) = self.configurations.as_mut() else {
@@ -241,11 +285,15 @@ impl FanApp {
         }
         if target == T::ConfigCancel {
             if manager.tuning.open {
-                manager.tuning.back();
+                if !self.ask_to_leave(Leave::Back) {
+                    self.leave_tuning();
+                }
                 return;
             }
             if manager.form.take().is_none() {
                 self.close_configurations();
+            } else {
+                self.refresh_configuration_names(selected.as_ref()); // the active one may have changed
             }
             return;
         }
@@ -526,8 +574,8 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
         .or(app.load_error.as_deref())
         .or(engine_error)
     {
-        let clip = p.clip(Rect::new(x, y + 180.0, width, 65.0));
-        p.paragraph(Face::Ui, 12.5, x, y + 183.0, width, error, pal.danger);
+        let clip = p.clip(Rect::new(x, y + 194.0, width, 80.0));
+        p.paragraph(Face::Ui, 12.5, x, y + 197.0, width, error, pal.danger);
         p.restore(clip);
     }
     let confirm = manager.form.as_ref().map_or("", Form::confirm);
@@ -535,6 +583,9 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
     if manager.form.is_none() {
         let list = c.rect_of(T::ConfigList);
         ui::caption(p, x, list.y - 10.0, "SAVED CONFIGURATIONS", pal.muted);
+        if let Some(reason) = app.configuration_reason() {
+            p.paragraph(Face::Ui, 12.5, x, y + 171.0, width, &reason, pal.muted);
+        }
         let dd = &app.dds[T::ConfigList.dd_slot().unwrap()];
         draw_dropdown(
             p,
@@ -608,6 +659,46 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn ai_tuning_is_offered_only_when_shown() {
+        let f = Fixture::new("hidden-tuning");
+        let mut bmp = mdshared_text::Bitmap::new(860, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let layout = Layout::compute(&mut p, &f.app, 860.0, 600.0);
+        let targets: Vec<T> = layout.configurations.targets().collect();
+        assert!(targets.contains(&T::ConfigNew));
+        assert_eq!(targets.iter().any(|t| matches!(t, T::Tune(_))), SHOW_AI_TUNING);
+    }
+
+    #[test]
+    fn the_active_entry_is_marked_and_disabled_buttons_are_explained() {
+        let mut f = Fixture::new("reason");
+        let labels = |app: &FanApp| {
+            app.dds[T::ConfigList.dd_slot().unwrap()]
+                .options()
+                .iter()
+                .map(|o| o.1.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&f.app), ["Default · active", "Night"]);
+        let pick = |app: &mut FanApp, i| app.dds[T::ConfigList.dd_slot().unwrap()].select(i);
+        assert!(f.app.configuration_reason().unwrap().contains("Default is already active"));
+        pick(&mut f.app, 1);
+        assert_eq!(f.app.configuration_reason(), None);
+        // Another program chose Night while edits to Default wait here.
+        f.store.select(&f.night, None).unwrap();
+        assert!(f.app.poll_configurations());
+        f.app.refresh_configuration_names(None);
+        assert_eq!(labels(&f.app), ["Default", "Night · active"]);
+        for (i, text) in [(0, "open in this window"), (1, "is active, so it cannot be deleted")] {
+            pick(&mut f.app, i);
+            assert!(f.app.configuration_action_enabled(T::ConfigSwitch));
+            assert!(!f.app.configuration_action_enabled(T::ConfigDelete));
+            assert!(f.app.configuration_reason().unwrap().contains(text));
         }
     }
 

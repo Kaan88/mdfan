@@ -16,6 +16,7 @@ mod supervise;
 mod board;
 mod config_file;
 mod config_worker;
+mod update_check;
 mod user_io;
 mod daemon;
 mod file_inputs;

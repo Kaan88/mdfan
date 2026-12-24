@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::{Packet, READY, RELOADING};
+use super::{FAILED, Packet, READY, STATUS, reloads};
 
 const STARTUP: Duration = Duration::from_secs(5);
 const BUDGET: Duration = Duration::from_millis(80);
@@ -133,7 +133,7 @@ impl Link {
                     if output.read_exact(&mut packet).is_err() || replies.send(packet).is_err() {
                         break;
                     }
-                    if packet[0] == super::TEMP && packet[RELOADING] == 1 {
+                    if reloads(&packet) {
                         continue; // the worker will send READY without another request
                     }
                     let Ok(request) = requests.recv() else { break };
@@ -169,10 +169,10 @@ impl Link {
             return Err(io::Error::other("worker unavailable"));
         }
         let packet = self.rx.recv_timeout(BUDGET).map_err(io::Error::other)?;
-        if packet[0] != op || packet[1] > 1 {
+        if packet[0] != op || (packet[STATUS] > FAILED && !reloads(&packet)) {
             return Err(io::Error::other("invalid worker response"));
         }
-        if op == super::TEMP && packet[RELOADING] == 1 {
+        if reloads(&packet) {
             self.starting = Some(Instant::now());
         }
         Ok(packet)
@@ -187,9 +187,32 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{AUTO, Gpu, TEMP, reply};
+    use crate::gpu::{AUTO, Gpu, TEMP, answer, reply};
     use std::process::Stdio;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const REFUSED: &str = "missing GPU reading or cannot exclude Fan Control";
+    /// Bytes that would each say "reloading" if error text were read as a flag.
+    const ODD: &str = "\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}";
+
+    #[test]
+    fn a_refused_command_arrives_whole_and_leaves_the_link_usable() {
+        let mut gpu = Gpu {
+            link: Some(fake("refuse")),
+            ..Gpu::default()
+        };
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(gpu.read(now), Some(53.0));
+            assert_eq!(gpu.manual(60), Err(REFUSED.into()));
+            assert_eq!(gpu.call(AUTO), Err(REFUSED.into()));
+            assert_eq!(gpu.read(now), Some(53.0));
+            // An error reply to a reading is a missing reading, never a reload.
+            assert_eq!(gpu.read(now), None);
+            assert!(gpu.link.as_ref().unwrap().starting.is_none());
+        }
+        exited(&gpu.link.take().unwrap().retire());
+    }
 
     // This is the non-elevated Rust test harness, with a private test mutex,
     // no driver, no real writer lease and no recovery registry access.
@@ -219,9 +242,7 @@ mod tests {
                     1..=100 => owned = true,
                     AUTO => owned = false,
                     TEMP if sampled && !reloaded => {
-                        let mut packet = reply(TEMP, Ok(0));
-                        packet[RELOADING] = u8::from(!owned);
-                        output.write_all(&packet).unwrap();
+                        output.write_all(&answer(TEMP, Ok(0), !owned)).unwrap();
                         if !owned {
                             std::thread::sleep(Duration::from_millis(300));
                             output.write_all(&reply(READY, Ok(0))).unwrap();
@@ -231,6 +252,14 @@ mod tests {
                     }
                     _ => (),
                 }
+            }
+            if mode == "refuse" && (op != TEMP || sampled) {
+                sampled = false;
+                let text = if op == TEMP { ODD } else { REFUSED };
+                output
+                    .write_all(&answer(op, Err(text.into()), false))
+                    .unwrap();
+                continue;
             }
             if sampled && op == TEMP {
                 match mode.as_str() {

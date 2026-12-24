@@ -17,11 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::BoardIdentity;
 use fanctl_core::configurations::Name;
-use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, WINDOW_EXE};
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, SHOW_UPDATE_ARG, SHOW_UPDATE_PROPERTY, WINDOW_EXE};
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetPropW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
+    DefWindowProcW, GetPropW, SetPropW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -31,6 +32,7 @@ use crate::daemon::{ConfigLoad, Daemon, Mode, Request, StopOutcome};
 use crate::opening::{HardwareWait, OpenError};
 use crate::shm::{HistorySection, Section};
 use crate::tray::{self, Choice, Tray, WM_TRAY};
+use crate::update_check::{self, Answer};
 use crate::{log, win};
 
 const TICK_TIMER: usize = 1;
@@ -50,6 +52,9 @@ thread_local! {
     static WAITING: RefCell<Option<HardwareWait>> = const { RefCell::new(None) };
     /// Configurations loaded while waiting for the hardware, for the daemon once it exists.
     static PENDING_CONFIG: RefCell<Vec<ConfigLoad>> = const { RefCell::new(Vec::new()) };
+    /// The tray's update check, and whether its last answer was a newer version.
+    static UPDATES: RefCell<Option<std::sync::mpsc::Receiver<Answer>>> = const { RefCell::new(None) };
+    static UPDATE_AVAILABLE: Cell<bool> = const { Cell::new(false) };
     static TIP: RefCell<String> = const { RefCell::new(String::new()) };
     static TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static SCHEDULE: RefCell<TickSchedule> = const { RefCell::new(TickSchedule { last: None, due: None }) };
@@ -232,6 +237,45 @@ fn open_window() {
     }
 }
 
+/// Opens the window on its update. An open one is asked through a window property, which an
+/// unelevated window can read. Starting one can wait for a Windows service, so not here.
+fn open_update() {
+    if let Some(hwnd) = win::find_mdfan_window() {
+        let property = win::wide(SHOW_UPDATE_PROPERTY);
+        // SAFETY: a NUL-terminated name and an opaque non-null flag on a top-level window.
+        unsafe { SetPropW(hwnd, property.as_ptr(), std::ptr::dangling_mut()) };
+        win::raise_window(hwnd);
+        return;
+    }
+    let opener = std::thread::Builder::new().name("open-update".into()).spawn(|| {
+        let started = std::env::current_exe()
+            .and_then(|exe| crate::user_io::start_as_user(&exe.with_file_name(WINDOW_EXE), SHOW_UPDATE_ARG, false));
+        if let Err(error) = started {
+            log::write(&format!("opening the update failed, so the window opens as usual: {error}"));
+            open_window();
+        }
+    });
+    if opener.is_err() {
+        open_window();
+    }
+}
+
+fn update_notice_clicked() -> bool {
+    TRAY.with(|tray| tray.try_borrow().is_ok_and(|tray| tray.as_ref().is_some_and(Tray::take_update_notice)))
+}
+
+/// The tray's part of an answer from the update check.
+fn poll_updates() {
+    let answer = UPDATES.with_borrow(|updates| updates.as_ref().and_then(|updates| updates.try_recv().ok()));
+    let Some(answer) = answer else { return };
+    UPDATE_AVAILABLE.set(answer != Answer::None);
+    if answer == Answer::New {
+        TRAY.with_borrow(|tray| {
+            if let Some(tray) = tray { tray.update_balloon(); }
+        });
+    }
+}
+
 fn window_has_pending_edits() -> bool {
     win::find_mdfan_window().is_some_and(|hwnd| {
         let property = win::wide(CONFIG_EDITS_PROPERTY);
@@ -244,8 +288,9 @@ fn tray_menu(hwnd: HWND) {
     let (names, active) = CONFIG_FILE.with_borrow(|file| {
         file.as_ref().map(ConfigWorker::menu).unwrap_or_default()
     });
-    match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst), &names, active.as_ref(), window_has_pending_edits()) {
+    match tray::show_menu(hwnd, PAUSED.load(Ordering::SeqCst), UPDATE_AVAILABLE.get(), &names, active.as_ref(), window_has_pending_edits()) {
         Some(Choice::Open) => open_window(),
+        Some(Choice::Update) => open_update(),
         Some(Choice::Pause) => request(Request::Pause),
         Some(Choice::Resume) => request(Request::Resume),
         Some(Choice::Exit) => quit("exit from the tray", Stop::Deliberate),
@@ -306,6 +351,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
             WM_LBUTTONUP => open_window(),
             // The menu runs a modal loop; the tick timer keeps firing inside it.
             WM_RBUTTONUP => tray_menu(hwnd),
+            NIN_BALLOONUSERCLICK if update_notice_clicked() => open_update(),
             _ => {}
         },
         WM_POWERBROADCAST => {
@@ -389,6 +435,8 @@ fn on_config_tick(hwnd: HWND) {
         TIMER_MS.set(0);
         on_tick(hwnd);
     }
+    // Last, as in a tick: it may call the shell.
+    poll_updates();
 }
 
 /// When the next control tick is due. A configuration reload with a new poll interval re-arms
@@ -675,6 +723,7 @@ fn start(hwnd: HWND) {
     let identity = BoardIdentity::read();
     let config_file = ConfigWorker::start(identity.description);
     CONFIG_FILE.with_borrow_mut(|slot| *slot = Some(config_file));
+    UPDATES.with_borrow_mut(|slot| *slot = Some(update_check::start()));
     if let Err(error) = win::set_timer(hwnd, CONFIG_TIMER, CONFIG_POLL_MS) {
         timer_failed(error);
         return;

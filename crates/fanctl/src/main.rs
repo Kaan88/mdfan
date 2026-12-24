@@ -30,7 +30,7 @@ use std::ptr;
 use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
 use fanctl_core::config::Config;
 use fanctl_core::configurations::{Configurations, Name};
-use fanctl_core::control::{DEMO_WINDOW_MUTEX, WINDOW_MUTEX, WINDOW_TITLE};
+use fanctl_core::control::{CHECK_UPDATE_ARG, DEMO_WINDOW_MUTEX, SHOW_UPDATE_ARG, WINDOW_MUTEX, WINDOW_TITLE};
 use mdshared_ui::host;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
@@ -84,14 +84,17 @@ struct Args {
     demo: bool,
     missing: Option<BuiltIn>,
     seconds: Option<u64>,
+    /// The tray opened this window for an update.
+    show_update: bool,
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { demo: false, missing: Option::None, seconds: None };
+    let mut args = Args { demo: false, missing: Option::None, seconds: None, show_update: false };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--demo" => args.demo = true,
+            SHOW_UPDATE_ARG => args.show_update = true,
             "--demo-missing" => match iter.next().as_deref() {
                 Some("cpu") => args.missing = Some(BuiltIn::Cpu),
                 Some("gpu") => args.missing = Some(BuiltIn::Gpu),
@@ -116,6 +119,9 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some(CHECK_UPDATE_ARG) {
+        std::process::exit(update::tray_check().into());
     }
     if std::env::args().nth(1).as_deref() == Some(pawnio::HELPER_ARG) {
         // The window that started this shows the result from the helper's record.
@@ -162,7 +168,8 @@ fn main() {
     let mut app = FanApp::new(config, false, loaded.error, source, args.seconds)
         .with_window_settings(window_settings::path(), args.demo)
         // A real window may start a stopped engine as it opens; the demo and a smoke run never do.
-        .with_auto_start(!args.demo && args.seconds.is_none());
+        .with_auto_start(!args.demo && args.seconds.is_none())
+        .with_show_update(args.show_update);
     if let Some(store) = store {
         app = app.with_snapshot(store.ok(), loaded.name, loaded.bytes);
     }

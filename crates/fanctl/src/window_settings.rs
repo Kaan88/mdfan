@@ -4,7 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mdshared_app::{backdrop::Backdrop, settings};
+use fanctl_core::control::{UPDATE_KNOWN, UPDATE_NEW, UPDATE_NONE};
+use mdshared_app::{backdrop::Backdrop, settings, update::Version};
 use serde::{Deserialize, Serialize};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -26,6 +27,77 @@ pub struct Preferences {
     /// The fingerprint of the last failed-reopen record (`update-relaunch.txt`) this user was
     /// shown. Its own field: sharing the failed update's would show the two in turn forever.
     shown_relaunch_failure: String,
+    /// The last check made for the tray. Apart from the window's, which also covers PawnIO.
+    last_tray_check: u64,
+    /// The version that check found, empty for none, and the one the tray announced last.
+    available_update: String,
+    announced_update: String,
+    /// A TOML table, so it stays after every plain value.
+    #[serde(deserialize_with = "tuning_or_default")]
+    pub tuning: Tuning,
+}
+
+/// What the AI tuning suite runs and for how long. A temperature limit of 0 is off: the CPU
+/// and GPU already protect themselves, so mdfan only stops a run when the user asks it to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Tuning {
+    pub rust_build: bool,
+    pub cpu_render: bool,
+    pub gpu_render: bool,
+    pub combined: bool,
+    pub warmup_seconds: u16,
+    pub measure_seconds: u16,
+    pub cooldown_seconds: u16,
+    pub cpu_limit_c: u16,
+    pub gpu_limit_c: u16,
+}
+
+/// (minimum, maximum, step) of warm-up, measurement, cooldown, CPU limit and GPU limit.
+pub const TUNING_RANGES: [(u16, u16, u16); 5] =
+    [(0, 600, 30), (60, 900, 30), (0, 300, 15), (70, 105, 5), (60, 95, 5)];
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            rust_build: true,
+            cpu_render: true,
+            gpu_render: true,
+            combined: true,
+            warmup_seconds: 60,
+            measure_seconds: 180,
+            cooldown_seconds: 30,
+            cpu_limit_c: 0,
+            gpu_limit_c: 0,
+        }
+    }
+}
+
+impl Tuning {
+    /// A hand-edited file cannot produce an endless or empty suite.
+    fn clamped(mut self) -> Self {
+        let values = [
+            &mut self.warmup_seconds,
+            &mut self.measure_seconds,
+            &mut self.cooldown_seconds,
+            &mut self.cpu_limit_c,
+            &mut self.gpu_limit_c,
+        ];
+        for (i, (value, (min, max, _))) in values.into_iter().zip(TUNING_RANGES).enumerate() {
+            if i < 3 || *value != 0 {
+                *value = (*value).clamp(min, max);
+            }
+        }
+        if !(self.rust_build || self.cpu_render || self.gpu_render || self.combined) {
+            self.cpu_render = true;
+        }
+        self
+    }
+}
+
+/// A value this version cannot read resets these options, not the window's other preferences.
+fn tuning_or_default<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Tuning, D::Error> {
+    Ok(toml::Value::deserialize(deserializer).ok().and_then(|value| value.try_into().ok()).unwrap_or_default())
 }
 
 impl Default for Preferences {
@@ -39,7 +111,25 @@ impl Default for Preferences {
             shown_update_failure: String::new(),
             shown_pawnio_report: String::new(),
             shown_relaunch_failure: String::new(),
+            last_tray_check: 0,
+            available_update: String::new(),
+            announced_update: String::new(),
+            tuning: Tuning::default(),
         }
+    }
+}
+
+/// Also true for a check in the future: the clock was wrong then and has been set back.
+fn day_passed(last: u64, now: u64) -> bool {
+    now < last || now - last >= DAY
+}
+
+/// Whether the file can be read as it is, or does not exist yet. [`Preferences::load`] gives
+/// defaults for one that cannot, which nobody chose.
+pub fn intact(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<Preferences>(&text).is_ok(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
     }
 }
 
@@ -51,7 +141,11 @@ pub fn path() -> Option<PathBuf> {
 impl Preferences {
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Ok(text) => {
+                let mut prefs: Self = toml::from_str(&text).unwrap_or_default();
+                prefs.tuning = prefs.tuning.clamped();
+                prefs
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self {
                 place: legacy_place(),
                 ..Self::default()
@@ -89,11 +183,38 @@ impl Preferences {
     }
 
     pub fn claim_automatic_check(&mut self, now: u64) -> bool {
-        if !self.automatic_updates || now.saturating_sub(self.last_automatic_check) < DAY {
+        if !self.automatic_updates || !day_passed(self.last_automatic_check, now) {
             return false;
         }
         self.last_automatic_check = now;
         true
+    }
+
+    pub fn tray_check_due(&self, now: u64) -> bool {
+        self.automatic_updates && day_passed(self.last_tray_check, now)
+    }
+
+    /// Called only after a check that worked, so a failed one is tried again at the next poll.
+    pub fn record_tray_check(&mut self, now: u64, found: Option<String>) {
+        self.last_tray_check = now;
+        self.available_update = found.unwrap_or_default();
+    }
+
+    /// Whether the tray's check found a version newer than `current`.
+    pub fn update_waiting(&self, current: &Version) -> bool {
+        self.automatic_updates && Version::parse(&self.available_update).is_ok_and(|found| found > *current)
+    }
+
+    /// The tray's answer for `current`. Each version is new only once.
+    pub fn claim_update_notice(&mut self, current: &Version) -> u8 {
+        if !self.update_waiting(current) {
+            UPDATE_NONE
+        } else if self.announced_update == self.available_update {
+            UPDATE_KNOWN
+        } else {
+            self.announced_update.clone_from(&self.available_update);
+            UPDATE_NEW
+        }
     }
 }
 
@@ -185,6 +306,10 @@ mod tests {
             shown_update_failure: "a1".into(),
             shown_pawnio_report: "b2".into(),
             shown_relaunch_failure: "c3".into(),
+            last_tray_check: 1_700_000_001,
+            available_update: "1.2.3".into(),
+            announced_update: "1.2.2".into(),
+            tuning: Tuning { combined: false, cpu_limit_c: 95, ..Tuning::default() },
         };
         let text = toml::to_string(&prefs).unwrap();
         // Backslashes in the window place are written as a literal string.
@@ -192,10 +317,56 @@ mod tests {
             text,
             "backdrop = \"mica\"\nautomatic_updates = false\nstart_engine_on_open = false\nlast_automatic_check = 1700000000\n\
              place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
-             shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n"
+             shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n\
+             last_tray_check = 1700000001\navailable_update = \"1.2.3\"\nannounced_update = \"1.2.2\"\n\n\
+             [tuning]\nrust_build = true\ncpu_render = true\ngpu_render = true\ncombined = false\n\
+             warmup_seconds = 60\nmeasure_seconds = 180\ncooldown_seconds = 30\ncpu_limit_c = 95\ngpu_limit_c = 0\n"
         );
         let back: Preferences = toml::from_str(&text).unwrap();
         assert_eq!(toml::to_string(&back).unwrap(), text);
+    }
+
+    #[test]
+    fn tuning_options_default_without_limits_and_hand_edits_stay_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        // A file from 0.4.0 has no table.
+        fs::write(&path, "backdrop = \"mica\"\n").unwrap();
+        let prefs = Preferences::load(&path);
+        assert_eq!(prefs.tuning, Tuning::default());
+        assert_eq!((prefs.tuning.cpu_limit_c, prefs.tuning.gpu_limit_c), (0, 0));
+        fs::write(
+            &path,
+            "backdrop = \"mica\"\n[tuning]\nrust_build = false\ncpu_render = false\ngpu_render = false\ncombined = false\n\
+             warmup_seconds = 9999\nmeasure_seconds = 0\ncpu_limit_c = 20\n",
+        )
+        .unwrap();
+        let prefs = Preferences::load(&path);
+        assert_eq!(prefs.backdrop, Backdrop::Mica);
+        let t = prefs.tuning;
+        assert!(t.cpu_render && !t.rust_build);
+        assert_eq!((t.warmup_seconds, t.measure_seconds, t.cooldown_seconds), (600, 60, 30));
+        assert_eq!((t.cpu_limit_c, t.gpu_limit_c), (70, 0));
+    }
+
+    #[test]
+    fn a_bad_tuning_value_resets_only_the_tuning_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        for bad in [
+            "[tuning]\nwarmup_seconds = 70000\n",
+            "[tuning]\nwarmup_seconds = -1\n",
+            "[tuning]\nwarmup_seconds = 99999999999999999999\n",
+            "[tuning]\nrust_build = \"no\"\n",
+            "tuning = 3\n",
+        ] {
+            fs::write(&path, format!("backdrop = \"mica\"\nautomatic_updates = false\nshown_update_failure = \"a1\"\n{bad}")).unwrap();
+            let prefs = Preferences::load(&path);
+            assert_eq!(prefs.backdrop, Backdrop::Mica, "{bad}");
+            assert!(!prefs.automatic_updates, "{bad}");
+            assert_eq!(prefs.shown_update_failure, "a1", "{bad}");
+            assert_eq!(prefs.tuning, Tuning::default(), "{bad}");
+        }
     }
 
     #[test]
@@ -233,6 +404,9 @@ mod tests {
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
         assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + DAY - 1)).unwrap());
         assert!(edit(&path, |prefs| prefs.claim_automatic_check(now + DAY)).unwrap());
+        // The clock was ahead at the last check and is right again.
+        assert!(edit(&path, |prefs| prefs.claim_automatic_check(now)).unwrap());
+        assert!(!edit(&path, |prefs| prefs.claim_automatic_check(now + 1)).unwrap());
     }
 
     #[test]

@@ -1,0 +1,60 @@
+# Roadmap
+
+Open work only. Remove an item when it ships and describe it in [CHANGELOG.md](../CHANGELOG.md).
+Sizes are S, M or L. IDs stay the same when the order changes.
+
+## Then: quality of life
+
+| ID | Improvement | Size |
+|---|---|---|
+| Q11 | Add **Save and switch**, then **Run same test**, to the preview. | M |
+| Q12 | Show previous and current results with the difference in one table. | M |
+| Q13 | Add **Retry this load** and **Continue suite** after a skip or failure. | M |
+| Q14 | Keep finished measurements after the window closes, with a clear button. | M |
+| Q15 | Give the Curves graph more height at minimum window size by collapsing Response. | M |
+
+## Later: features
+
+In the preferred order:
+
+1. Automatic fan calibration: minimum sustainable speed, starting duty, maximum RPM and the duty-to-RPM relationship. Exclude pumps from stop tests. Needs supervised hardware checks.
+2. RPM-based curves.
+3. Weighted sensor averages, such as CPU 30% and GPU 70%.
+4. Graph-based offsets that vary with speed.
+5. Curve simulator that replays recorded temperatures before applying a change.
+6. Cooling diagnostics that explain why a fan runs at its current speed.
+
+Not ordered yet:
+
+- Alerts for temperature, low RPM, pump failure and sustained abnormal readings
+- Temporary manual fan adjustment
+- Automatic stall recovery: a controlled restart, then escalation
+- Noise avoidance zones that skip resonant RPM ranges
+- Behavior comparison between two configurations
+- Quiet, Balanced and Performance generation from fan roles, without an AI
+- Configuration switching by Windows power mode, hotkey or command line
+- More temperature sources: GPU hotspot, VRAM, VRM, SSD and coolant where supported
+- Custom dashboards for arranging and comparing live graphs
+
+## Waiting
+
+- AI tuning is hidden. To bring it back, set `SHOW_AI_TUNING` in `crates/fanctl/src/app/configurations.rs`, restore its README paragraph and changelog entries from commit `7fd7fd2`, drop the "Hide AI tuning" changelog line if it is unreleased, remove the note in USING-MDFAN.md and render the screenshots. Q11 to Q14 and the AI tuning hardware checks below wait for this.
+- PWM/DC reporting (#27) and stopping PWM fans through DC mode: no documented way to detect or switch the mode at runtime on either supported board.
+- Tracked issues: #9 release signature, #17 named object security, #18 limited token at startup.
+
+## Hardware checks still open
+
+- An AI tuning proposal saved, switched to and compared with a repeat run
+- A full AI tuning suite with sleep enabled, a stop limit reached under load and a brief GPU reading gap
+- Restarting a fan from 0 RPM
+- NVIDIA fans at full speed from 75 °C, holding until the card cools to 70 °C
+- NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
+- Upgrade to 0.4.0 and uninstall
+
+## Sources
+
+[Fan Control](https://getfancontrol.com/docs/) ·
+CoolerControl [calibration](https://docs.coolercontrol.org/cooling/calibration.html),
+[overlays](https://docs.coolercontrol.org/cooling/overlay-profiles.html),
+[custom sensors](https://docs.coolercontrol.org/monitoring/custom-sensors.html) and
+[alerts](https://docs.coolercontrol.org/monitoring/alerts.html)

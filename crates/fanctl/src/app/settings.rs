@@ -162,6 +162,8 @@ pub(super) struct State {
     signin_failed: bool,
     busy: bool,
     offer: Option<update::Offer>,
+    /// This window checked already, so the version the tray found causes no further one.
+    looked: bool,
     status: String,
     error: bool,
     pub save_error: Option<String>,
@@ -495,7 +497,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, focused: bool,
             12.0,
             x,
             a.automatic.cy() + 12.0,
-            "mdfan and PawnIO, at startup and every 24 hours.",
+            "mdfan and PawnIO every 24 hours. The tray checks for mdfan too.",
             pal.muted,
             label_width,
         );
@@ -661,9 +663,10 @@ impl FanApp {
         }
     }
 
-    pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
+    /// Returns whether this start may check for updates, so not when it shows an update result.
+    pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) -> bool {
         if self.settings.demo {
-            return;
+            return false;
         }
         cx.timer_at(CHECK_TIMER, cx.now() + CHECK_POLL);
         let records = StartRecords {
@@ -671,9 +674,11 @@ impl FanApp {
             relaunch: update::failed_relaunch(),
             pawnio: pawnio::last_report(),
         };
-        if self.show_record_at_start(records) {
+        let may_check = self.show_record_at_start(records);
+        if may_check {
             self.automatic_check(cx);
         }
+        may_check
     }
 
     /// Shows the first result record no window showed yet, each one once. Returns whether the
@@ -719,11 +724,32 @@ impl FanApp {
         }
         let Some(path) = &self.settings.path else { return };
         let now = updater::unix_now();
-        match window_settings::edit(path, |prefs| prefs.claim_automatic_check(now)) {
-            Ok(true) => self.begin_checks(cx),
+        // Also when the tray's check found a version this window does not offer yet.
+        let look = self.settings.can_update() && self.settings.offer.is_none() && !self.settings.looked;
+        let current = mdshared_app::update::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+        let due = |prefs: &mut window_settings::Preferences| {
+            prefs.claim_automatic_check(now) || look && current.is_some_and(|current| prefs.update_waiting(&current))
+        };
+        match window_settings::edit(path, due) {
+            Ok(true) => {
+                self.settings.looked = true;
+                self.begin_checks(cx);
+            }
             Ok(false) => {}
             Err(err) => self.settings.save_error = Some(format!("Could not save window settings. {err}")),
         }
+    }
+
+    /// The tray's update notice or menu item: Settings, with the offer looked up if this window
+    /// does not have it yet.
+    pub(super) fn show_update(&mut self, cx: &mut Cx<'_, Message>) {
+        self.go_to_page(super::Page::Settings);
+        // Past Appearance and Engine, so Updates is in view; the layout limits it.
+        self.settings.scroll = 124.0 + ENGINE_H;
+        if self.settings.can_update() && self.settings.offer.is_none() && !self.settings.busy && !self.settings.pawnio_busy {
+            self.begin_checks(cx);
+        }
+        cx.request_redraw_all();
     }
 
     /// Shows a failed standalone update on Settings, switching pages the normal way so the

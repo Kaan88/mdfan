@@ -11,6 +11,7 @@ use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::{platform, scroll};
 
+use super::question::Leave;
 use super::{FanApp, Message, T};
 use crate::logic::{self, Page};
 
@@ -53,14 +54,22 @@ impl FanApp {
         if let Some(mut dialog) = self.import_dialog.take() {
             dialog.sheet.close(&mut self.focus);
             if accept && let Ok(import) = dialog.result {
-                match self.prepare_import_configuration() {
-                    Ok(()) => {
-                        self.go_to_page(Page::Curves);
-                        self.stage_import(import.config);
-                    }
-                    Err(error) => self.show_import(Err(error)),
+                if self.tuning_recording() {
+                    self.ask_to_leave(Leave::Import(Box::new(import)));
+                } else {
+                    self.accept_import(import.config);
                 }
             }
+        }
+    }
+
+    pub(super) fn accept_import(&mut self, config: Config) {
+        match self.prepare_import_configuration() {
+            Ok(()) => {
+                self.go_to_page(Page::Curves);
+                self.stage_import(config);
+            }
+            Err(error) => self.show_import(Err(error)),
         }
     }
 

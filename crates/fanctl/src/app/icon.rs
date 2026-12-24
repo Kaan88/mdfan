@@ -10,15 +10,16 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use fanctl_core::control::CONFIG_EDITS_PROPERTY;
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, SHOW_UPDATE_PROPERTY};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    EnumWindows, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, LoadImageW, RemovePropW, SendMessageW, SetPropW, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON, WS_EX_TOOLWINDOW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETICON, WS_EX_TOOLWINDOW,
 };
 
 /// The resource the build script embeds the icon as.
@@ -49,6 +50,67 @@ pub fn set_config_pending(pending: bool) {
     }
 }
 
+/// Whether the tray asked this window to show an update since the last call.
+pub fn take_show_update() -> bool {
+    let hwnd = WINDOW.load(Ordering::Relaxed);
+    if hwnd.is_null() {
+        return false;
+    }
+    let property: Vec<u16> = SHOW_UPDATE_PROPERTY.encode_utf16().chain([0]).collect();
+    // SAFETY: our own window; the value is an opaque flag, null when it is not set.
+    !unsafe { RemovePropW(hwnd, property.as_ptr()) }.is_null()
+}
+
+/// Windows is ending the session, or Setup's Restart Manager is closing this window. Both ask
+/// with `WM_QUERYENDSESSION` first; the close that may follow must not wait for an answer.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn session_ending() -> bool {
+    ENDING.load(Ordering::Relaxed)
+}
+
+/// The host passes no session messages on, so they are watched here. They are never changed.
+fn watch_session(hwnd: HWND) {
+    // SAFETY: called on the thread of this process's own window; the procedure is a plain
+    // function that lives as long as the process.
+    unsafe { SetWindowSubclass(hwnd, Some(session_proc), 1, 0) };
+}
+
+unsafe extern "system" fn session_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_QUERYENDSESSION => ENDING.store(true, Ordering::Relaxed),
+        // Zero: the end was called off.
+        WM_ENDSESSION => ENDING.store(wparam != 0, Ordering::Relaxed),
+        _ => {}
+    }
+    // SAFETY: the unchanged message goes on to the window's own procedure.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Flashes the taskbar button until the user brings the window forward. It takes no focus.
+pub fn flash() {
+    let hwnd = WINDOW.load(Ordering::Relaxed);
+    if hwnd.is_null() {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    // SAFETY: our own window and a fully initialised structure that outlives the call.
+    unsafe { FlashWindowEx(&info) };
+}
+
 /// Puts the brand icon on the process's top-level window, once per run. If the window is not up
 /// yet the next call looks again; once a window has been found it stops trying, so a missing
 /// icon resource costs one pass, not one a second forever.
@@ -67,6 +129,7 @@ pub fn apply() {
             return; // no window up yet: the next tick tries once more
         }
         WINDOW.store(found, Ordering::Relaxed);
+        watch_session(found);
         let module = GetModuleHandleW(std::ptr::null());
         let name = RESOURCE as windows_sys::core::PCWSTR; // MAKEINTRESOURCEW(1)
         let small = LoadImageW(
@@ -126,6 +189,32 @@ unsafe extern "system" fn looking(hwnd: HWND, lparam: LPARAM) -> i32 {
             0
         } else {
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+    #[test]
+    fn a_session_end_or_restart_manager_close_is_noticed_and_never_refused() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a hidden message-only window of this thread, destroyed below.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            watch_session(hwnd);
+            assert!(!session_ending());
+            assert_ne!(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0), 0, "Windows may go on");
+            assert!(session_ending());
+            SendMessageW(hwnd, WM_ENDSESSION, 0, 0);
+            assert!(!session_ending(), "called off");
+            DestroyWindow(hwnd);
         }
     }
 }

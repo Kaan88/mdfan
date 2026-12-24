@@ -1,6 +1,7 @@
 //! Only fixed, unelevated workloads. No project build scripts, shell, AI input or user files.
 mod job;
 
+use super::options::Options;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -61,8 +62,63 @@ pub(super) fn unelevated() -> bool {
     }
 }
 
-pub(super) fn plan(gpu: bool) -> [Option<Task>; 5] {
-    let compiler = std::env::var_os("RUSTUP_HOME")
+/// The programs a suite can use, as found on disk. Finding them scans folders, so the window
+/// keeps the result and looks again only when it opens, its loads change or a run starts.
+#[derive(Clone, Default)]
+pub(super) struct Tools {
+    pub rustc: Option<PathBuf>,
+    pub blender: Option<PathBuf>,
+}
+
+impl Tools {
+    pub fn plan(&self, gpu: bool, options: &Options) -> [Option<Task>; 5] {
+        let render = |mode| self.blender.clone().map(|path| Task::Render(path, mode));
+        let mut tasks = [
+            Some(Task::Idle),
+            self.rustc.clone().map(Task::Rust),
+            render("CPU").or(Some(Task::Native)),
+            render("GPU").filter(|_| gpu),
+            render("MIXED").filter(|_| gpu),
+        ];
+        for (i, task) in tasks.iter_mut().enumerate() {
+            if !options.load(i) {
+                *task = None;
+            }
+        }
+        tasks
+    }
+
+    /// Which chosen loads [`plan`](Self::plan) leaves out, and why. Whether Blender finds one
+    /// usable NVIDIA device is known only once it runs, so it is not said here.
+    pub fn missing(&self, gpu: bool, options: &Options) -> Option<String> {
+        let tasks = self.plan(gpu, options);
+        let left_out = |i: usize| options.load(i) && tasks[i].is_none();
+        let mut parts = Vec::new();
+        if left_out(1) {
+            parts.push("Stable Rust not found: Rust build will be skipped.".to_owned());
+        }
+        let renders: Vec<_> = [3, 4]
+            .into_iter()
+            .filter(|&i| left_out(i))
+            .map(|i| super::LOADS[i])
+            .collect();
+        if !renders.is_empty() {
+            let why = if self.blender.is_none() {
+                "Blender 4.2 or newer not found"
+            } else {
+                "No GPU reading"
+            };
+            parts.push(format!(
+                "{why}: {} will be skipped.",
+                crate::logic::join_names(&renders)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+pub(super) fn find_tools() -> Tools {
+    let rustc = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".rustup")))
         .map(|root| root.join(r"toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe"))
@@ -83,14 +139,7 @@ pub(super) fn plan(gpu: bool) -> [Option<Task>; 5] {
         })
         .max()
         .map(|(_, exe)| exe);
-    let render = |mode| blender.clone().map(|path| Task::Render(path, mode));
-    [
-        Some(Task::Idle),
-        compiler.map(Task::Rust),
-        render("CPU").or(Some(Task::Native)),
-        render("GPU").filter(|_| gpu),
-        render("MIXED").filter(|_| gpu),
-    ]
+    Tools { rustc, blender }
 }
 
 // The UI owns the only sender. Closing the window, cancellation or a stalled UI
@@ -110,7 +159,8 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn start(task: Task) -> io::Result<Self> {
+    /// `limit` ends the work by itself, even while the window keeps asking for progress.
+    pub fn start(task: Task, limit: Duration) -> io::Result<Self> {
         let (heartbeat, rx) = mpsc::channel();
         let (tx, progress) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -118,7 +168,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("benchmark".into())
             .spawn(move || {
-                let _ = run(task, rx, tx, &stop);
+                let _ = run(task, rx, tx, &stop, limit);
             })?;
         Ok(Self {
             cancel,
@@ -141,7 +191,7 @@ impl Worker {
     }
 }
 
-fn start(task: &Task, dir: &Path) -> io::Result<job::Process> {
+fn start(task: &Task, dir: &Path, limit: Duration) -> io::Result<job::Process> {
     let (exe, args) = match task {
         Task::Rust(exe) => (
             exe,
@@ -150,7 +200,8 @@ fn start(task: &Task, dir: &Path) -> io::Result<job::Process> {
         Task::Render(exe, mode) => (
             exe,
             format!(
-                "--background --factory-startup --disable-autoexec --offline-mode --python-exit-code 2 --python bench.py -- {mode}"
+                "--background --factory-startup --disable-autoexec --offline-mode --python-exit-code 2 --python bench.py -- {mode} {}",
+                limit.as_secs()
             ),
         ),
         _ => unreachable!(),
@@ -203,6 +254,7 @@ fn run(
     heartbeat: Receiver<Instant>,
     progress: Sender<u64>,
     cancel: &AtomicBool,
+    limit: Duration,
 ) -> io::Result<()> {
     if !unelevated() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -217,17 +269,17 @@ fn run(
         Task::Native => None,
         Task::Rust(_) => {
             std::fs::write(path.join("bench.rs"), library())?;
-            Some(start(&task, path)?)
+            Some(start(&task, path, limit)?)
         }
         Task::Render(..) => {
             std::fs::write(path.join("bench.py"), include_str!("blender.py"))?;
-            Some(start(&task, path)?)
+            Some(start(&task, path, limit)?)
         }
     };
     let mut last = Instant::now();
     let start_time = last;
     let mut count = 0;
-    while start_time.elapsed() < Duration::from_secs(270) && alive(&heartbeat, &mut last, &task) {
+    while start_time.elapsed() < limit && alive(&heartbeat, &mut last, &task) {
         if cancel.load(Ordering::Acquire) {
             break;
         }
@@ -237,7 +289,7 @@ fn run(
                     break;
                 }
                 count += 1;
-                child = Some(start(&task, path)?);
+                child = Some(start(&task, path, limit)?);
             } else if matches!(task, Task::Render(..)) {
                 count = path.join("frames").metadata().map_or(count, |f| f.len());
             }
@@ -320,7 +372,12 @@ mod tests {
     fn smoke_workloads() {
         assert!(unelevated());
         let mut failed = Vec::new();
-        let mut tasks = plan(true).into_iter().skip(1).flatten().collect::<Vec<_>>();
+        let mut tasks = find_tools()
+            .plan(true, &Options::default())
+            .into_iter()
+            .skip(1)
+            .flatten()
+            .collect::<Vec<_>>();
         if !tasks.iter().any(|t| matches!(t, Task::Native)) {
             tasks.push(Task::Native);
         }
@@ -329,7 +386,9 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let (out, counts) = mpsc::channel();
             let start = Instant::now();
-            let join = std::thread::spawn(move || run(task, rx, out, &AtomicBool::new(false)));
+            let limit = Duration::from_secs(60);
+            let join =
+                std::thread::spawn(move || run(task, rx, out, &AtomicBool::new(false), limit));
             let mut count = 0;
             while count == 0 && start.elapsed().as_secs() < 45 && tx.send(Instant::now()).is_ok() {
                 std::thread::sleep(Duration::from_millis(250));

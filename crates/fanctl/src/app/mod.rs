@@ -27,6 +27,7 @@ mod icon;
 mod import;
 mod layout;
 mod overview;
+mod question;
 mod sensors;
 mod tray_settings;
 mod setup;
@@ -212,6 +213,10 @@ pub enum T {
     ImportScope,
     ImportCancel,
     ImportUse,
+    // The question before a running suite ends
+    LeaveScope,
+    LeaveKeep,
+    LeaveStop,
 }
 
 /// The response's eight number fields, in the order the layout places them.
@@ -447,7 +452,8 @@ impl T {
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
             | T::Tune(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
-            | T::ImportScope | T::ImportCancel | T::ImportUse => return None,
+            | T::ImportScope | T::ImportCancel | T::ImportUse
+            | T::LeaveScope | T::LeaveKeep | T::LeaveStop => return None,
         })
     }
 
@@ -581,6 +587,7 @@ pub struct FanApp {
     wizard: Option<crate::wizard::Wizard>,
     configurations: Option<configurations::Manager>,
     import_dialog: Option<import::ImportDialog>,
+    question: Option<question::Question>,
     // Selections.
     pub cur_profile: usize,
     /// The Standard responses switched to Direct this session, by profile, so going back to
@@ -615,6 +622,8 @@ pub struct FanApp {
     /// This launch may start a stopped engine when it opens (a real window, not the demo or a
     /// smoke run), and whether it has decided that once already.
     auto_start: bool,
+    /// The tray opened this window for an update.
+    show_update: bool,
     auto_start_decided: bool,
     /// The hand-back record, read while the engine is off, and when.
     hand_back: Option<(Result<u32, String>, Instant)>,
@@ -708,6 +717,7 @@ impl FanApp {
             wizard: None,
             configurations: None,
             import_dialog: None,
+            question: None,
             cur_profile: 0,
             response_memory: logic::ResponseMemory::default(),
             cur_sensor: None,
@@ -734,6 +744,7 @@ impl FanApp {
             starting: false,
             start_error: None,
             auto_start: false,
+            show_update: false,
             auto_start_decided: false,
             hand_back: None,
             pause_sent: None,
@@ -783,6 +794,12 @@ impl FanApp {
     /// Lets this launch start a stopped engine when it opens, if the setting allows it.
     pub fn with_auto_start(mut self, allowed: bool) -> FanApp {
         self.auto_start = allowed;
+        self
+    }
+
+    /// Opens on Settings with an update check.
+    pub fn with_show_update(mut self, show: bool) -> FanApp {
+        self.show_update = show;
         self
     }
 
@@ -1887,6 +1904,7 @@ impl FanApp {
 
     /// Lets go of every press the window holds, without acting (rule 2).
     fn let_go(&mut self) {
+        self.hold_end();
         self.fan_drag = None;
         self.fan_motion = None;
         self.drag = None;
@@ -2487,7 +2505,7 @@ impl FanApp {
     /// Acts on a button, a row, a profile tab or a caption button.
     fn activate(&mut self, cx: &mut Cx<'_, Message>, t: T) {
         match t {
-            T::Caption(Cap::Close) => self.close_window(cx),
+            T::Caption(Cap::Close) => self.request_close(cx),
             T::Caption(Cap::Max) => cx.toggle_maximize(),
             T::Caption(Cap::Min) => cx.minimize(),
             T::Pause => {
@@ -2664,6 +2682,9 @@ impl FanApp {
         if self.tick_tuning() {
             cx.request_redraw_all();
         }
+        if self.take_suite_end() && !cx.focused() {
+            icon::flash();
+        }
         let continuous = continuous && self.view.alive();
         let history_changed = self.page == Page::Sensors && self.poll_history();
         let advanced = previous.is_some_and(|(generation, second)| {
@@ -2792,10 +2813,10 @@ impl FanApp {
             self.starting = false;
             self.start_error = None;
         }
-        if !view.controlling() || self.pause_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
+        if !view.can_pause() || self.pause_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
             self.pause_sent = None;
         }
-        if view.controlling() || self.resume_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
+        if !view.can_resume() || self.resume_sent.is_some_and(|at| now.duration_since(at) >= WAIT) {
             self.resume_sent = None;
         }
         if let Some(block) = self.status.as_ref().filter(|_| view.alive()) {
@@ -2926,6 +2947,10 @@ impl FanApp {
             dialog.draw(p, self, page, window_focused);
             self.import_dialog = Some(dialog);
         }
+        if let Some(mut question) = self.question.take() {
+            question.draw(p, self, page, window_focused);
+            self.question = Some(question);
+        }
         self.focus.end_frame();
         self.layout = Some(layout);
     }
@@ -2937,7 +2962,8 @@ impl FanApp {
         let mut stops: Vec<T> = Vec::new();
         if self.configurations_open() {
             for t in layout.configurations.targets() {
-                if self.enabled(t, layout) {
+                // A held − or + that reaches its end keeps the keyboard.
+                if self.enabled(t, layout) || (self.hold_repeats(t) && self.focus.is_focused(t)) {
                     self.focus.add(t);
                 }
             }
@@ -3151,7 +3177,26 @@ impl FanApp {
         self.save_window_settings(|prefs| prefs.place = Some(place));
     }
 
+    /// Whether a close has to wait for an answer: never while Windows ends the session or Setup
+    /// closes the window for an update.
+    fn ask_before_close(&mut self, session_ending: bool) -> bool {
+        !session_ending && self.ask_to_leave(question::Leave::Close)
+    }
+
+    /// The window was asked to close: a running suite asks first.
+    fn request_close(&mut self, cx: &mut Cx<'_, Message>) {
+        if self.ask_before_close(icon::session_ending()) {
+            if cx.window().is_minimized() == Some(true) {
+                cx.restore(); // closed from the taskbar: the question must be seen
+            }
+            cx.request_redraw_all();
+        } else {
+            self.close_window(cx);
+        }
+    }
+
     fn close_window(&mut self, cx: &mut Cx<'_, Message>) {
+        self.save_tuning();
         if let Some(value) = self.saver.capture_now(cx.window()) {
             self.save_place(value);
         }
@@ -3179,7 +3224,9 @@ impl App for FanApp {
         if let Some(saved) = &self.settings.prefs.place {
             cx.restore_place(saved);
         }
-        self.check_updates_at_start(cx);
+        if self.check_updates_at_start(cx) && self.show_update {
+            self.show_update(cx);
+        }
         // The first status now, so the first visible frame has values in it.
         let layout = self.layout.take();
         self.on_tick(cx, layout.as_ref());
@@ -3215,6 +3262,7 @@ impl App for FanApp {
             Message::Update(event) => self.update_finished(cx, event),
             Message::PawnIo(event) => self.pawnio_finished(cx, event),
             Message::ImportReady(result) => {
+                self.answer_leave(false); // one dialog at a time; the suite keeps running
                 self.show_import(result);
                 self.update_ime(cx);
                 cx.request_redraw_all();
@@ -3241,6 +3289,10 @@ impl App for FanApp {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());
                     self.mark_pending_configuration();
+                    // Asked for from the tray. It waits for Find my fans and a tuning suite to end.
+                    if self.wizard.is_none() && !self.tuning_recording() && icon::take_show_update() {
+                        self.show_update(cx);
+                    }
                     self.arm_tick(cx);
                 }
             }
@@ -3262,7 +3314,20 @@ impl App for FanApp {
                 }
             }
             "fan-motion" => self.animate_fan(cx),
-            "close" => cx.exit(),
+            "close" => {
+                self.save_tuning();
+                cx.exit();
+            }
+            configurations::HOLD_TIMER => {
+                if self.hold_tick() {
+                    cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::EVERY);
+                }
+                cx.request_redraw_all();
+            }
+            configurations::SAVE_TIMER => {
+                self.save_tuning();
+                cx.request_redraw_all();
+            }
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
                 cx.timer_at(settings::CHECK_TIMER, cx.now() + settings::CHECK_POLL);
@@ -3333,7 +3398,7 @@ impl App for FanApp {
 
 impl FanApp {
     fn handle_event(&mut self, cx: &mut Cx<'_, Message>, e: Event, layout: &mut Option<Layout>) {
-        if self.import_event(cx, &e) {
+        if self.question_event(cx, &e) || self.import_event(cx, &e) {
             return;
         }
         if self.fan_drag.is_some() && self.drag_event(cx, layout.as_ref(), &e) {
@@ -3393,6 +3458,7 @@ impl FanApp {
                     if let Some(t) = target {
                         self.redraw_hover(cx, layout, t);
                     }
+                    self.hold_moved();
                 }
                 let hit = self.hover_number(layout, x, y);
                 if hit != self.hover_num {
@@ -3417,6 +3483,7 @@ impl FanApp {
             Event::PointerLeave => {
                 self.pointer = None;
                 self.hover = None;
+                self.hold_moved();
                 self.hover_num = None;
                 self.hover_point = None;
                 self.history.hover = None;
@@ -3450,6 +3517,9 @@ impl FanApp {
                         return;
                     }
                     self.pressed.press(t);
+                    if self.hold_press(t) {
+                        cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::DELAY);
+                    }
                     self.redraw_hover(cx, layout, t);
                     if !matches!(t, T::Caption(_)) {
                         self.set_focus(cx, Some(t));
@@ -3469,6 +3539,11 @@ impl FanApp {
             Event::Release { x, y, button } => {
                 let Some(layout) = layout.as_ref() else { return };
                 if self.page == Page::Curves && self.graph_event(cx, layout, &e) {
+                    return;
+                }
+                if button == MouseButton::Left && self.hold_end() {
+                    self.pressed.cancel();
+                    cx.request_redraw_all();
                     return;
                 }
                 if button == MouseButton::Left {
@@ -3578,7 +3653,11 @@ impl FanApp {
                 if k.name == Some(KeyName::Escape) && !k.repeat {
                     if self.configurations_open() {
                         self.configuration_action(T::ConfigCancel);
-                        self.set_focus(cx, None);
+                        if self.question.is_some() {
+                            self.focus.key_used(); // show which answer Enter gives
+                        } else {
+                            self.set_focus(cx, None);
+                        }
                         cx.request_redraw_all();
                         return;
                     }
@@ -3634,6 +3713,13 @@ impl FanApp {
                             cx.request_redraw_all();
                         }
                     }
+                    t if self.hold_repeats(t) && button::key(name, k.mods) => {
+                        self.focus.key_used();
+                        if self.key_may_activate(t, layout.as_ref()) && self.hold_key(t, k.repeat, cx.now()) {
+                            cx.timer_at(configurations::SAVE_TIMER, cx.now() + configurations::SAVE_AFTER);
+                        }
+                        cx.request_redraw_all();
+                    }
                     t if t.is_button() && !k.repeat && button::key(name, k.mods)
                         && self.key_may_activate(t, layout.as_ref()) =>
                     {
@@ -3678,7 +3764,7 @@ impl FanApp {
                 }
                 cx.request_redraw_all();
             }
-            Event::CloseRequested => self.close_window(cx),
+            Event::CloseRequested => self.request_close(cx),
             Event::MenuKey { .. } => {
                 if self.page == Page::Curves
                     && self.focus.is_focused(T::Graph)

@@ -5,6 +5,7 @@ Each release's section below is published as its GitHub release notes. The relea
 ## Unreleased
 
 - Refresh existing temperature icons when Windows recreates the taskbar so readings keep updating and the main icon stays hidden while numeric icons are active.
+- Always check for mdfan's own updates. Hub, which could take them over, is retired.
 
 ## 0.4.0 - 2026-12-17
 

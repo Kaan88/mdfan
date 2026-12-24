@@ -70,7 +70,7 @@ pub(super) const TARGETS: [T; 19] = [
 ];
 
 /// The Updates card's status line: its size, its top inside the card (below the toggle, or
-/// below the title when updates are managed or unavailable) and the room kept under it.
+/// below the title when updates are unavailable) and the room kept under it.
 const STATUS_SIZE: f32 = 13.0;
 const STATUS_TOP: f32 = 85.0;
 const STATUS_TOP_FIXED: f32 = 53.0;
@@ -141,9 +141,7 @@ fn pawnio_lines(state: &State) -> Option<PawnIoLines> {
 
 /// What the Updates card's status line says, and whether it is an error.
 fn status_text(state: &State) -> (&str, bool) {
-    if state.managed {
-        ("Updates are managed by Hub", false)
-    } else if state.demo {
+    if state.demo {
         ("Updates are unavailable in demo mode.", false)
     } else if let Some(err) = &state.save_error {
         (err.as_str(), true)
@@ -162,7 +160,6 @@ pub(super) struct State {
     signin: Option<SignIn>,
     signin_busy: bool,
     signin_failed: bool,
-    managed: bool,
     busy: bool,
     offer: Option<update::Offer>,
     status: String,
@@ -184,7 +181,7 @@ pub(super) struct State {
 
 impl State {
     fn can_update(&self) -> bool {
-        !self.managed && !self.demo
+        !self.demo
     }
 
     /// Update or PawnIO work this window knows of: an install it runs, or a result it opened
@@ -664,19 +661,7 @@ impl FanApp {
         }
     }
 
-    pub(super) fn refresh_hub(&mut self) -> bool {
-        let was = self.settings.managed;
-        self.settings.managed = update::managed_by_hub();
-        if self.settings.managed && !was {
-            self.settings.offer = None;
-            self.settings.status.clear();
-            self.settings.error = false;
-        }
-        was != self.settings.managed
-    }
-
     pub(super) fn check_updates_at_start(&mut self, cx: &mut Cx<'_, Message>) {
-        self.refresh_hub();
         if self.settings.demo {
             return;
         }
@@ -726,13 +711,12 @@ impl FanApp {
         true
     }
 
-    /// Checks mdfan (unless Hub manages it) and PawnIO when the automatic check is on and 24
+    /// Checks mdfan and PawnIO when the automatic check is on and 24
     /// hours have passed since the last one: at startup, then from the hourly timer.
     pub(super) fn automatic_check(&mut self, cx: &mut Cx<'_, Message>) {
         if self.settings.demo || self.settings.busy || self.settings.pawnio_busy {
             return;
         }
-        self.refresh_hub();
         let Some(path) = &self.settings.path else { return };
         let now = updater::unix_now();
         match window_settings::edit(path, |prefs| prefs.claim_automatic_check(now)) {
@@ -764,7 +748,6 @@ impl FanApp {
     }
 
     pub(super) fn activate_setting(&mut self, cx: &mut Cx<'_, Message>, target: T) {
-        self.refresh_hub();
         if !self.settings_enabled(target) {
             cx.request_redraw_all();
             return;
@@ -834,7 +817,7 @@ impl FanApp {
         cx.request_redraw_all();
     }
 
-    /// Checks for an mdfan release (unless Hub manages mdfan's updates) and a PawnIO release,
+    /// Checks for an mdfan release and a PawnIO release,
     /// in that order, on a thread of their own.
     fn begin_checks(&mut self, cx: &mut Cx<'_, Message>) {
         let mdfan = self.settings.can_update();
@@ -912,12 +895,7 @@ impl FanApp {
             self.close_window(cx);
             return;
         }
-        self.refresh_hub();
         match event {
-            update::Event::Managed => {
-                self.settings.offer = None;
-                self.settings.status.clear();
-            }
             update::Event::Checked(Ok(offer)) => {
                 self.settings.status = if offer.is_some() {
                     "An update is available."
@@ -925,9 +903,7 @@ impl FanApp {
                     "mdfan is up to date."
                 }
                 .into();
-                if !self.settings.managed {
-                    self.settings.offer = offer;
-                }
+                self.settings.offer = offer;
             }
             update::Event::Checked(Err(err)) | update::Event::Installed(Err(err)) => {
                 self.settings.status = err;
@@ -1031,7 +1007,6 @@ mod tests {
         let config = Config::example();
         let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
         app.settings.demo = false;
-        app.settings.managed = false;
         app
     }
 
@@ -1088,14 +1063,14 @@ mod tests {
     }
 
     #[test]
-    fn hub_leaves_the_pawnio_offer_and_demo_hides_it() {
+    fn demo_mode_offers_no_update_and_no_pawnio() {
         let mut app = live_app();
         app.show_pawnio_for_test(Some("2.2.0"), "2.3.0");
-        app.settings.managed = true;
-        assert!(!app.settings_enabled(T::CheckUpdates) && !app.settings_enabled(T::InstallUpdate));
+        assert!(app.settings_enabled(T::CheckUpdates) && app.settings_enabled(T::InstallUpdate));
         assert!(app.settings_enabled(T::InstallPawnIo));
         assert!(pawnio_lines(&app.settings).unwrap().button.is_some());
         app.settings.demo = true;
+        assert!(!app.settings_enabled(T::CheckUpdates) && !app.settings_enabled(T::InstallUpdate));
         assert_eq!(pawnio_lines(&app.settings), None);
         assert!(!app.settings_enabled(T::InstallPawnIo));
     }
@@ -1147,7 +1122,6 @@ mod tests {
         let config = Config::example();
         let mut app = FanApp::new(config.clone(), false, None, Box::new(DemoStatus::new(config)), None);
         app.settings.demo = false;
-        app.settings.managed = false;
         assert!(app.settings_enabled(T::InstallUpdate));
         app.edit.poll_interval_ms = 3500;
         app.after_edit();

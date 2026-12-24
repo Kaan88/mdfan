@@ -1,6 +1,6 @@
 # Releasing mdfan
 
-The repository owner publishes a Windows x64 installer, a standalone updater manifest and a Hub catalog manifest from the same build. Check the [first-release review](review/REVIEW-2026-12-12.md), the [round-two outcomes](review/REVIEW-R2-2026-12-12.md) with their [deferred items](review/RELEASE-DEFERRED.md) and the [MSI](boards/msi-mpg-z790-carbon-wifi.md) and [Gigabyte](boards/gigabyte-b650-gaming-x-ax-v2.md) verification records before selecting a release commit. Record which manual-write, restore, upgrade and uninstall checks the board owner actually completed.
+The repository owner publishes a Windows x64 installer and the updater's manifest from the same build. Check the [first-release review](review/REVIEW-2026-12-12.md), the [round-two outcomes](review/REVIEW-R2-2026-12-12.md) with their [deferred items](review/RELEASE-DEFERRED.md) and the [MSI](boards/msi-mpg-z790-carbon-wifi.md) and [Gigabyte](boards/gigabyte-b650-gaming-x-ax-v2.md) verification records before selecting a release commit. Record which manual-write, restore, upgrade and uninstall checks the board owner actually completed.
 
 ## Prepare and verify
 
@@ -19,19 +19,17 @@ The repository owner publishes a Windows x64 installer, a standalone updater man
 
 ## Tag and assets
 
-Publishing the matching tag triggers the [release workflow](../.github/workflows/release.yml). It checks the tag against the workspace version, stops if CHANGELOG.md has no section for it, installs Inno Setup, builds the setup (downloading and verifying the pinned PawnIO installer through the same script), generates both manifests and creates a draft release. It uploads all four assets before publishing. A version containing a hyphen is marked as a prerelease. A rerun resumes the draft for the same tag, refreshes its notes from CHANGELOG.md, and corrects the draft's prerelease flag if it does not match the version; a published release with the wrong flag stops the run. It verifies SHA-256 and size for each asset, replaces incomplete draft assets, and checks them again before publishing. Published assets are immutable on a rerun. `tools/test-release-retry.ps1` exercises these paths against an in-memory release without network access.
+Publishing the matching tag triggers the [release workflow](../.github/workflows/release.yml). It checks the tag against the workspace version, stops if CHANGELOG.md has no section for it, installs Inno Setup, builds the setup (downloading and verifying the pinned PawnIO installer through the same script), generates the manifest and creates a draft release. It uploads both assets before publishing. A version containing a hyphen is marked as a prerelease. A rerun resumes the draft for the same tag, refreshes its notes from CHANGELOG.md, and corrects the draft's prerelease flag if it does not match the version; a published release with the wrong flag stops the run. It verifies SHA-256 and size for each asset, replaces incomplete draft assets, and checks them again before publishing. Published assets are immutable on a rerun. `tools/test-release-retry.ps1` exercises these paths against an in-memory release without network access.
 
 | Asset | What to verify |
 |---|---|
-| `release-notes-<version>.md` | Same version section as the GitHub release body, UTF-8 up to 64 KiB. `tools/write-hub-notes.ps1` supplies `notes.file` and the first non-heading line as the `notes` fallback in `hub.txt`. |
 | `mdfan-setup-<version>.exe` | Same x64 build of the window, engine and recovery CLI. Check installed version resources, install location and the bundled PawnIO installer (first install, upgrade from an older PawnIO, current PawnIO left alone) |
 | `mdfan-update.txt` | Format 1, version and Windows x64 asset, exact repository tag/filename URL, lowercase SHA-256 and setup length in bytes. Generator requires a nonempty installer of at most 128 MiB |
-| `hub.txt` | Hub format 1, app `mdfan`, same version, URL, byte length and hash. Platform `windows-x86_64`, kind `setup`, scope `machine`, executable and wait entry `mdfan.exe`, uninstall key `{F5D2FACA-CB5A-4FD8-ADC5-22D9113A56CD}_is1` |
 
-Use the [manifest generator](../tools/make-update-manifest.ps1) and [Hub writer](../tools/write-hub-txt.ps1) with the same final installer. Editing the setup after hashing invalidates both manifests. The workflow contains the complete Hub invocation, including its silent arguments.
+Use the [manifest generator](../tools/make-update-manifest.ps1) with the final installer. Editing the setup after hashing invalidates the manifest.
 
 ## Consumer behavior
 
 The standalone window reads `mdfan-update.txt` from the latest release. It elevates the protected installed window. That helper fetches the selected release, verifies the staged installer under Program Files and launches it with fixed arguments `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE`. The setup mutex covers installation. Update mode suppresses the ordinary finish-page launch and requests a window reopen through the desktop Explorer session.
 
-Hub supplies `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and manages its own wait/launch behavior. Its per-user `managed\mdfan` marker disables the standalone updater. Confirm that both manifests describe the published installer itself, including its extension and exact case.
+Confirm that the manifest describes the published installer itself, including its extension and exact case.

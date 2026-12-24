@@ -114,7 +114,25 @@ In **Fans → Start / Stop**, set each assigned header independently, including 
 
 Applying a curve edit while a fan is running does not restart the boost or the stall grace period. An active boost keeps its original deadline. Changing Start or Duration cancels the current boost; the new settings apply on the next start.
 
-If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion.
+If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion. **Measure** finds both duties for you.
+
+## Measuring fans
+
+**Fans → Start / Stop → Measure** finds what each fan does: its top speed, the lowest duty at which it keeps turning and the duty that starts it from rest. The engine must be controlling the fans, and the header needs a profile and a speed signal.
+
+![Measure view with two measured fans and one being measured (demo data)](../crates/fanctl/screenshots/fans-measure.png)
+
+- **Measure** on a row measures that fan. **Measure all** takes every fan that can be measured, one after another. **Stop** ends the run and returns the fan to its curve.
+- A run takes about two minutes. It [holds](#holding-a-fan) the fan at full speed, then lowers the duty ten points at a time and notes the settled speed at each. When a duty stops the fan, the run restarts it at full speed, tries the duty five points higher, lets the fan come to rest and raises the duty five points at a time until it turns again.
+- A pump is never run below 50%, so it gets no **Starts at**. Neither does a fan that still turns at 0%.
+- Keep the PC idle: the fan's curve is off during its run. The engine's rules for a hold apply. It ends the run on Pause, sleep and exit, when a temperature reading is lost and when one reaches 100 °C. The view then shows the engine's reason, and earlier results stay.
+- The window keeps measuring while you use other pages and stops when it closes. Overview marks the fan **held**. Identify is unavailable during a run.
+
+Results are stored per board in `calibration.json` in the configuration folder and serve every configuration. Measure a fan again after replacing it or changing its control mode in the BIOS.
+
+Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. It sets Start to the duty that started the fan and Stop to the lowest duty it kept turning at, for each fan with a profile, and leaves Duration alone. These are pending edits: **Apply** saves them.
+
+From a terminal, `fanctl-poc calibrate <index>` or `fanctl-poc calibrate all` runs the same measurement without the window and stores it in the same file. It needs no administrator rights.
 
 ## Stall alerts
 
@@ -122,7 +140,7 @@ A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM samp
 
 ## Holding a fan
 
-A hold makes the engine run one header at a fixed duty in place of its curve. Fan calibration and measurement will build on it; the window does not use it yet. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc --once` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C.
+A hold makes the engine run one header at a fixed duty in place of its curve. [Measure](#measuring-fans) works through holds, and Overview marks a fan under one **held**. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc --once` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C.
 
 The engine keeps a hold within its own rules, whatever asks for it:
 

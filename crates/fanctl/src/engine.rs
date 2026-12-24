@@ -1,10 +1,10 @@
-//! Talking to the engine process from the window: the three messages it lets a window that is
+//! Talking to the engine process from the window: the four messages it lets a window that is
 //! not elevated post to its hidden window, and starting a stopped engine through its scheduled
 //! task. Nothing here reads or writes fan hardware: it names the engine's window and runs
 //! `schtasks`.
 //!
 //! The engine is elevated and the window is not, so Windows would drop its messages; the engine
-//! lets exactly these three through its message filter. `MSG_EXIT` is not among them on purpose:
+//! lets exactly these four through its message filter. `MSG_EXIT` is not among them on purpose:
 //! only an elevated process may stop the engine that way, so nothing in the window names it.
 //! A message carries no reply: its effect shows in the status block on a later tick.
 
@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command as Process;
 
 use fanctl_core::config::CHANNEL_COUNT;
-use fanctl_core::control::{ENGINE_WINDOW_CLASS, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, TASK_NAME};
+use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, MSG_HOLD, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, TASK_NAME};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 /// What the window can ask the engine to do.
@@ -24,16 +24,20 @@ pub enum Command {
     Pause,
     /// Take the fans again after a pause.
     Resume,
+    /// Hold one header at a fixed duty in place of its curve (`Some`, posted again to renew
+    /// it), or end that hold (`None`). The engine keeps the hold's limits.
+    Hold(u8, Option<u8>),
 }
 
 impl Command {
-    /// The message and `wParam` the engine's window takes for it. An Identify carries its
-    /// channel; the others carry nothing.
-    pub fn message(self) -> (u32, usize) {
+    /// The message, `wParam` and `lParam` the engine's window takes for it. An Identify
+    /// carries its channel, a hold its channel and duty; the others carry nothing.
+    pub fn message(self) -> (u32, usize, isize) {
         match self {
-            Command::Identify(channel) => (MSG_IDENTIFY, usize::from(channel)),
-            Command::Pause => (MSG_PAUSE, 0),
-            Command::Resume => (MSG_RESUME, 0),
+            Command::Identify(channel) => (MSG_IDENTIFY, usize::from(channel), 0),
+            Command::Pause => (MSG_PAUSE, 0, 0),
+            Command::Resume => (MSG_RESUME, 0, 0),
+            Command::Hold(channel, duty) => (MSG_HOLD, usize::from(channel), duty.map_or(HOLD_END, |duty| isize::from(duty.min(100)))),
         }
     }
 }
@@ -108,10 +112,10 @@ pub fn post(command: Command) -> Result<(), String> {
     if window.is_null() {
         return Err("the engine's window is not there, so the engine is not running".to_string());
     }
-    let (message, wparam) = command.message();
+    let (message, wparam, lparam) = command.message();
     // SAFETY: `window` is the HWND FindWindowW just answered, a handle Windows keeps valid for
     // the life of the engine's window; the message and its parameters are plain integers.
-    let posted = unsafe { PostMessageW(window, message, wparam, 0) };
+    let posted = unsafe { PostMessageW(window, message, wparam, lparam) };
     if posted == 0 {
         return Err(format!(
             "Windows would not take the message for the engine: {}",
@@ -126,12 +130,17 @@ mod tests {
     use super::*;
     use std::os::windows::process::ExitStatusExt;
 
-    /// The three commands map to the contract's messages, and nothing else is ever sent.
+    /// The four commands map to the contract's messages, and nothing else is ever sent.
     #[test]
     fn a_command_is_the_message_the_engine_expects() {
-        assert_eq!(Command::Identify(2).message(), (MSG_IDENTIFY, 2));
-        assert_eq!(Command::Pause.message(), (MSG_PAUSE, 0));
-        assert_eq!(Command::Resume.message(), (MSG_RESUME, 0));
+        assert_eq!(Command::Identify(2).message(), (MSG_IDENTIFY, 2, 0));
+        assert_eq!(Command::Pause.message(), (MSG_PAUSE, 0, 0));
+        assert_eq!(Command::Resume.message(), (MSG_RESUME, 0, 0));
+        assert_eq!(Command::Hold(3, Some(40)).message(), (MSG_HOLD, 3, 40));
+        assert_eq!(Command::Hold(3, Some(0)).message(), (MSG_HOLD, 3, 0));
+        assert_eq!(Command::Hold(3, Some(200)).message(), (MSG_HOLD, 3, 100));
+        assert_eq!(Command::Hold(3, None).message(), (MSG_HOLD, 3, HOLD_END));
+        assert_eq!(fanctl_core::control::hold_duty(Command::Hold(3, None).message().2), None);
         assert_ne!(Command::Pause.message().0, fanctl_core::control::MSG_EXIT);
         assert_ne!(Command::Resume.message().0, fanctl_core::control::MSG_EXIT);
     }

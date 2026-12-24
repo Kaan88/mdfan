@@ -1,19 +1,23 @@
 //! `hold`: asks the running mdfan engine to hold one header at a fixed duty in place of its
-//! curve, keeps the hold renewed and prints what the engine reports each tick.
+//! curve, keeps the hold renewed and prints what the engine reports each tick. Also the
+//! [`Session`] the other engine commands (`calibrate`, `map`) hold through.
 //!
 //! Nothing here reads or writes fan hardware: the engine does, within its own limits (`MSG_HOLD`
-//! in fanctl-core's `control`). So this command needs neither PawnIO nor Administrator, and run
-//! without elevation its message takes the same way as the window's. When the command is killed
-//! instead of ended, the engine ends the hold by itself once its lease runs out.
+//! in fanctl-core's `control`). So these commands need neither PawnIO nor Administrator, and run
+//! without elevation their messages take the same way as the window's. When a command is killed
+//! instead of ended, the engine ends its holds by itself once their lease runs out.
 
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use fanctl_core::board::BoardDescription;
+use fanctl_core::config::CHANNEL_COUNT;
 use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, HOLD_SECONDS, MSG_HOLD};
+use fanctl_core::hold::{Renewal, ended, refusal};
 use fanctl_core::section_security::latest_status;
-use fanctl_core::status::{EngineState, StatusBlock};
+use fanctl_core::status::StatusBlock;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::CTRL_C_PRESSED;
@@ -22,8 +26,6 @@ use crate::CTRL_C_PRESSED;
 pub const DEFAULT_SECONDS: u64 = 30;
 /// Maximum `--for` duration of `hold` (seconds).
 pub const MAX_SECONDS: u64 = 600;
-/// Well inside the engine's lease of [`HOLD_SECONDS`].
-const RENEW_EVERY: Duration = Duration::from_secs(2);
 /// The engine takes a hold on its next tick, at most five seconds away.
 const TAKEN_WITHIN: Duration = Duration::from_secs(HOLD_SECONDS as u64);
 /// How long the end of a hold is followed: a tick to end it, two seconds of restart, a tick
@@ -32,6 +34,117 @@ const FOLLOW_END: Duration = Duration::from_secs(12);
 /// No status for this long: the engine is gone.
 const STATUS_WITHIN: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(200);
+
+/// The holds a command keeps with the running engine, and the engine's ticks.
+pub struct Session {
+    window: HWND,
+    want: [Option<u8>; CHANNEL_COUNT],
+    renewals: [Renewal; CHANNEL_COUNT],
+    tick: Option<u64>,
+    status_at: Instant,
+}
+
+impl Session {
+    /// Finds the running engine. Ctrl+C is the caller's to arm.
+    pub fn open() -> Result<Self, String> {
+        let class: Vec<u16> = ENGINE_WINDOW_CLASS.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated class name and no window name. The HWND belongs to the engine.
+        let window = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if window.is_null() {
+            return Err("the mdfan engine is not running. Start it, then run this again.".into());
+        }
+        Ok(Self { window, want: [None; CHANNEL_COUNT], renewals: [Renewal::default(); CHANNEL_COUNT], tick: None, status_at: Instant::now() })
+    }
+
+    fn post(&self, index: usize, lparam: isize) -> Result<(), String> {
+        // SAFETY: plain integers to a window handle; Windows refuses a handle that is gone.
+        if unsafe { PostMessageW(self.window, MSG_HOLD, index, lparam) } == 0 {
+            Err(format!("the engine did not take the message: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Holds `index` at `duty` from now on (`Some`), or ends its hold (`None`).
+    pub fn set(&mut self, index: usize, duty: Option<u8>) -> Result<(), String> {
+        if self.want[index] == duty {
+            return Ok(());
+        }
+        self.want[index] = duty;
+        match duty {
+            Some(_) => self.renew(),
+            None => {
+                self.renewals[index] = Renewal::default();
+                self.post(index, HOLD_END)
+            }
+        }
+    }
+
+    fn renew(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        for index in 0..CHANNEL_COUNT {
+            if let Some(duty) = self.want[index]
+                && self.renewals[index].due(duty, now)
+            {
+                self.post(index, isize::from(duty))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends every hold of this session. An engine that is gone has ended them already.
+    pub fn end_all(&mut self) {
+        for index in 0..CHANNEL_COUNT {
+            let _ = self.set(index, None);
+        }
+    }
+
+    /// Waits for the engine's next tick, keeping the holds renewed. `Ok(None)` when Ctrl+C
+    /// was pressed or `until` passed first.
+    pub fn next_tick(&mut self, until: Option<Instant>) -> Result<Option<StatusBlock>, String> {
+        loop {
+            let now = Instant::now();
+            if CTRL_C_PRESSED.load(Ordering::Relaxed) || until.is_some_and(|until| now >= until) {
+                return Ok(None);
+            }
+            self.renew()?;
+            match latest_status() {
+                Some(block) => {
+                    self.status_at = now;
+                    if self.tick != Some(block.tick) {
+                        self.tick = Some(block.tick);
+                        return Ok(Some(block));
+                    }
+                }
+                None if now.duration_since(self.status_at) >= STATUS_WITHIN => {
+                    return Err("the engine publishes no status. It may have stopped.".into());
+                }
+                None => {}
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// After ending holds: waits until the engine reports none of `indices` held any more, a
+    /// restart at full duty included. Calls `each` with every tick seen. False when it took
+    /// too long.
+    pub fn released(&mut self, indices: &[usize], mut each: impl FnMut(&StatusBlock)) -> bool {
+        let until = Instant::now() + FOLLOW_END;
+        while let Ok(Some(block)) = self.next_tick(Some(until)) {
+            each(&block);
+            if indices.iter().all(|&index| !block.channels[index].held()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.end_all();
+    }
+}
 
 /// Parsed `hold` request (already validated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,10 +162,7 @@ pub fn parse_hold_args(args: &[String], board: &BoardDescription) -> Result<Hold
         [index, percent, rest @ ..] => (index, percent, rest),
         _ => return Err(format!("{usage}\n\nexpected: hold <idx> <percent> [--for <seconds>]")),
     };
-    let index = index.parse::<usize>().map_err(|_| format!("invalid channel index {index:?}: {usage}"))?;
-    if index >= board.headers.len() {
-        return Err(format!("invalid channel index {index}: {} has {} headers, starting at index 0", board.name, board.headers.len()));
-    }
+    let index = parse_index(index, board, usage)?;
     let percent = percent.parse::<u8>().ok().filter(|percent| *percent <= 100)
         .ok_or_else(|| format!("invalid percent {percent:?}: {usage}"))?;
     let seconds = match rest {
@@ -67,8 +177,17 @@ pub fn parse_hold_args(args: &[String], board: &BoardDescription) -> Result<Hold
     Ok(HoldRequest { index, percent, seconds })
 }
 
+/// A header index of this board.
+pub fn parse_index(text: &str, board: &BoardDescription, usage: &str) -> Result<usize, String> {
+    let index = text.parse::<usize>().map_err(|_| format!("invalid channel index {text:?}: {usage}"))?;
+    if index >= board.headers.len() {
+        return Err(format!("invalid channel index {index}: {} has {} headers, starting at index 0", board.name, board.headers.len()));
+    }
+    Ok(index)
+}
+
 /// One printed line per engine tick: what the header does and the two temperatures.
-fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> String {
+pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> String {
     let channel = &block.channels[index];
     let percent = |value: f32| if value.is_finite() { format!("{value:.0}%") } else { "-".into() };
     let temp = |value: f32| if value.is_finite() { format!("{value:.0}°C") } else { "-".into() };
@@ -87,109 +206,46 @@ fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> String
     )
 }
 
-/// Why the engine does not hold the header, as far as its status tells.
-fn refusal(block: &StatusBlock, index: usize, header: &str) -> String {
-    let message = block.message();
-    let said = if message.is_empty() { String::new() } else { format!(" The engine says: {message}") };
-    if !matches!(block.state(), EngineState::Running | EngineState::ConfigError) {
-        format!("the engine is not controlling the fans, so there is nothing to hold.{said}")
-    } else if block.channels[index].controlled == 0 {
-        format!("{header} has no profile in the active configuration. The engine holds only headers it controls.")
-    } else if message.is_empty() {
-        "the engine did not take the hold. An engine older than this fanctl-poc does not know holds.".into()
-    } else {
-        format!("the engine did not take the hold.{said}")
-    }
-}
-
 /// `hold`: post, renew, report, end.
 pub fn run_hold(board: &BoardDescription, request: HoldRequest) -> Result<ExitCode, String> {
     let HoldRequest { index, percent, seconds } = request;
     let header = board.headers[index];
-    let class: Vec<u16> = ENGINE_WINDOW_CLASS.encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated class name and no window name. The HWND belongs to the engine.
-    let window = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-    if window.is_null() {
-        return Err("the mdfan engine is not running. Start it, then run this again.".into());
-    }
-    let post = |lparam: isize| {
-        // SAFETY: plain integers to a window handle; Windows refuses a handle that is gone.
-        if unsafe { PostMessageW(window, MSG_HOLD, index, lparam) } == 0 {
-            Err(format!("the engine did not take the message: {}", std::io::Error::last_os_error()))
-        } else {
-            Ok(())
-        }
-    };
-
+    let mut session = Session::open()?;
     println!("Asking the mdfan engine to hold {} (index {index}) at {percent}% for {seconds} s. Ctrl+C ends it.", header.name);
     if percent < header.min_duty() {
         println!("{} can drive a pump: the engine keeps a pump at {}% or more.", header.name, header.min_duty());
     }
-
+    session.set(index, Some(percent))?;
     let started = Instant::now();
-    let mut renewed: Option<Instant> = None;
-    let mut tick = None;
-    let mut status_at = started;
+    let until = started + Duration::from_secs(seconds);
     let mut taken = false;
     let mut last = None;
     let outcome: Result<(), String> = loop {
-        let now = Instant::now();
-        if CTRL_C_PRESSED.load(Ordering::Relaxed) || now.duration_since(started) >= Duration::from_secs(seconds) {
+        let Some(block) = session.next_tick(Some(until))? else {
             break if taken { Ok(()) } else { Err(last.as_ref().map_or_else(
                 || "the engine published no status in time.".to_string(),
                 |block| refusal(block, index, header.name))) };
+        };
+        println!("{}", line(started.elapsed().as_secs(), header.name, &block, index));
+        let held = block.channels[index].held();
+        if taken && !held {
+            break Err(ended(&block));
         }
-        if renewed.is_none_or(|at| now.duration_since(at) >= RENEW_EVERY) {
-            if let Err(error) = post(isize::from(percent)) {
-                break Err(error);
-            }
-            renewed = Some(now);
+        taken |= held;
+        if !taken && started.elapsed() >= TAKEN_WITHIN {
+            break Err(refusal(&block, index, header.name));
         }
-        match latest_status() {
-            Some(block) => {
-                status_at = now;
-                if tick != Some(block.tick) {
-                    tick = Some(block.tick);
-                    println!("{}", line(now.duration_since(started).as_secs(), header.name, &block, index));
-                    let held = block.channels[index].held();
-                    if taken && !held {
-                        let message = block.message();
-                        break Err(if message.is_empty() { "the engine ended the hold.".to_string() } else { format!("the engine ended the hold. {message}") });
-                    }
-                    taken |= held;
-                    if !taken && now.duration_since(started) >= TAKEN_WITHIN {
-                        break Err(refusal(&block, index, header.name));
-                    }
-                }
-                last = Some(block);
-            }
-            None if now.duration_since(status_at) >= STATUS_WITHIN => {
-                break Err("the engine publishes no status any more. It may have stopped.".into());
-            }
-            None => {}
-        }
-        std::thread::sleep(POLL);
+        last = Some(block);
     };
-
     // End it whatever happened: an engine that never took the hold ignores this.
-    let ended = post(HOLD_END);
-    if taken && outcome.is_ok() && ended.is_ok() {
-        let asked = Instant::now();
-        loop {
-            let now = Instant::now();
-            if now.duration_since(asked) >= FOLLOW_END {
-                println!("{} still reports the hold. The engine ends it within {HOLD_SECONDS} s by itself.", header.name);
-                break;
-            }
-            if let Some(block) = latest_status().filter(|block| tick != Some(block.tick)) {
-                tick = Some(block.tick);
-                println!("{}", line(now.duration_since(started).as_secs(), header.name, &block, index));
-                if !block.channels[index].held() {
-                    println!("{} is back on its curve.", header.name);
-                    break;
-                }
-            }
-            std::thread::sleep(POLL);
+    let asked = session.set(index, None);
+    if taken && outcome.is_ok() && asked.is_ok() {
+        // Ctrl+C ended the hold, not the wish to see it end.
+        CTRL_C_PRESSED.store(false, Ordering::Relaxed);
+        if session.released(&[index], |block| println!("{}", line(started.elapsed().as_secs(), header.name, block, index))) {
+            println!("{} is back on its curve.", header.name);
+        } else {
+            println!("{} still reports the hold. The engine ends it within {HOLD_SECONDS} s by itself.", header.name);
         }
     }
     match outcome {
@@ -242,20 +298,5 @@ mod tests {
         block.channels[2].rpm_valid = 0;
         block.channels[2].applied_duty = f32::NAN;
         assert!(line(120, "SYS_FAN1", &block, 2).contains("t+120s  SYS_FAN1  identify  applied    -  curve  30%      - rpm"));
-    }
-
-    #[test]
-    fn a_refusal_names_what_the_status_shows() {
-        let mut block = StatusBlock { state: EngineState::Paused as u32, ..StatusBlock::default() };
-        block.set_message("Paused: mdfan controls no fan until you resume");
-        assert_eq!(refusal(&block, 2, "SYS_FAN1"),
-            "the engine is not controlling the fans, so there is nothing to hold. The engine says: Paused: mdfan controls no fan until you resume");
-        block.state = EngineState::Running as u32;
-        block.set_message("");
-        assert!(refusal(&block, 2, "SYS_FAN1").starts_with("SYS_FAN1 has no profile"));
-        block.channels[2].controlled = 1;
-        assert!(refusal(&block, 2, "SYS_FAN1").contains("older than this fanctl-poc"));
-        block.set_message("Holds ended: a temperature reached 100 °C.");
-        assert_eq!(refusal(&block, 2, "SYS_FAN1"), "the engine did not take the hold. The engine says: Holds ended: a temperature reached 100 °C.");
     }
 }

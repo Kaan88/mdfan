@@ -100,6 +100,8 @@ Restart the computer to recover a manual channel without a usable record.
   Sensor-loss injection was skipped. No pump was attached.
 - Holding a header at a fixed duty (`fanctl-poc hold`): built and unit-tested
   against a fake board, not run on this board.
+- Measuring a fan (**Measure**, `fanctl-poc calibrate`): built and unit-tested
+  against a simulated fan, not run on this board.
 
 ## Optional motherboard temperatures
 

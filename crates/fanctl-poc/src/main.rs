@@ -7,6 +7,7 @@
 //! BIOS). The restore runs in a guard's Drop on every exit path.
 //! `hold` touches no hardware: it asks the running engine to hold a header (see `hold.rs`).
 
+mod calibrate;
 mod control;
 mod hold;
 mod log;
@@ -70,6 +71,9 @@ Usage:
                                           <percent> in place of its curve, show what the
                                           engine reports, then give the header back to its
                                           curve (Ctrl+C ends it early)
+  fanctl-poc calibrate <idx>|all          measure a fan through holds of the running engine:
+                                          top speed, the lowest duty it keeps turning at and
+                                          the duty that starts it; stored for the window
   fanctl-poc --help, -h                   this help
 
   idx       fan channel index (see fanctl-poc --once)
@@ -79,8 +83,9 @@ Usage:
 
 Hardware access goes through PawnIO and must run as Administrator.
 set and release refuse to run while Fan Control (FanControl.exe) is running.
-hold reads and writes no hardware itself, so it needs neither: the engine does the work,
-only for a header it controls, and ends the hold by itself if this program is closed.";
+hold and calibrate read and write no hardware themselves, so they need neither: the engine
+does the work, only for a header it controls, and ends a hold by itself if this program is
+closed. calibrate never runs a pump header below 50%.";
 
 /// Console control handler.
 /// Ctrl+C / Ctrl+Break: flag the main loops (checked every 50 ms) so the
@@ -118,6 +123,7 @@ enum Action {
     Release(control::ChannelSelection),
     Log(log::LogRequest),
     Hold(hold::HoldRequest),
+    Calibrate(calibrate::Selection),
 }
 
 fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, String> {
@@ -137,6 +143,7 @@ fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, Strin
         "release" => Ok(Action::Release(control::parse_release_args(&args[1..], identity.supported()?)?)),
         "log" => Ok(Action::Log(log::parse_log_args(&args[1..])?)),
         "hold" => Ok(Action::Hold(hold::parse_hold_args(&args[1..], identity.supported()?)?)),
+        "calibrate" => Ok(Action::Calibrate(calibrate::parse_calibrate_args(&args[1..], identity.supported()?)?)),
         other => Err(format!("unknown argument: {other}\n\n{HELP}")),
     }
 }
@@ -183,13 +190,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Action::Hold(request) = action {
+    if let Action::Hold(_) | Action::Calibrate(_) = action {
         // No hardware and no elevation: the engine does the work. A closed console ends
         // this program at once, and the engine then ends the hold when its lease runs out.
         unsafe {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         }
-        return match hold::run_hold(board, request) {
+        let result = match action {
+            Action::Hold(request) => hold::run_hold(board, request),
+            Action::Calibrate(selection) => calibrate::run_calibrate(board, selection),
+            _ => unreachable!("matched above"),
+        };
+        return match result {
             Ok(code) => code,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -245,7 +257,7 @@ fn main() -> ExitCode {
             detect_for_board(&dll, board)?
         };
         match action {
-            Action::Help | Action::Hold(_) => unreachable!("handled above"),
+            Action::Help | Action::Hold(_) | Action::Calibrate(_) => unreachable!("handled above"),
             Action::Status { once } => run_status(&dll, &isa_mutex, board, chip.as_ref(), once),
             Action::Set(request) => control::run_set(chip.as_ref(), &isa_mutex, board, request),
             Action::Release(selection) => control::run_release(chip.as_ref(), &isa_mutex, board, selection),

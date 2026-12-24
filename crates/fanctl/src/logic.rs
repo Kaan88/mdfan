@@ -709,6 +709,9 @@ pub fn fan_rows(
                 // The saved config releases this header, but the engine still drives it: the
                 // engine has not applied that change yet, so the row does not claim the BIOS.
                 (RELEASE_PENDING.into(), RowTone::Neutral)
+            } else if let Some(profile) = profile.filter(|_| taken && live().is_some_and(|c| c.held() && c.identify_seconds() == 0)) {
+                // A hold has the header: a measurement, or another program's request.
+                (format!("{profile} \u{b7} held"), RowTone::Neutral)
             } else { fan_chip(profile, taken, taken && lost, temp) };
             let duty = if taken {
                 live().map(|c| c.applied_duty).filter(|v| v.is_finite()).map_or(Duty::None, Duty::Engine)

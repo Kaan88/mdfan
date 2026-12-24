@@ -10,7 +10,7 @@ AI tuning recorded what the current curves do and asked an AI for small point ch
 | ID | Phase | Size | State |
 |---|---|---|---|
 | T1 | **Engine hold.** The engine holds a header at a fixed duty in place of its curve, for a short lease the sender renews. It ends by itself when the lease runs out, on pause, Fan Control, sleep and exit, when a temperature reading is lost and at 100 °C. The pump minimum stays. A fan the hold may have stopped restarts at full duty. See [Holding a fan](USING-MDFAN.md#holding-a-fan). | M | Built and unit-tested, not run on hardware |
-| T2 | **Calibration.** Per fan: starting duty, lowest steady duty, top RPM and the duty-to-RPM relationship, measured with holds and stored per header. Pumps are never stopped. | L | Open |
+| T2 | **Calibration.** Per fan: starting duty, lowest steady duty, top RPM and the duty-to-RPM relationship, measured with holds and stored per header. Pumps are never stopped. See [Measuring fans](USING-MDFAN.md#measuring-fans). | L | Built and unit-tested, not run on hardware |
 | T3 | **Cooling map.** Under each load, step the fans down with holds and record where temperatures settle: which fans cool the CPU or the GPU, and where more speed stops helping. | L | Open |
 | T4 | **Generator.** Silent, Balanced and Cool built from the map without an AI. It may choose curve types and sources, not only move points. It replaces the prompt, the reply preview and the limit of four changes of five points. AI tuning returns to the window with this phase. | L | Open |
 | T5 | **Agent tools.** Commands that answer in JSON: calibrate, measure with holds or a trial configuration, validate. An AI agent can then run the loop itself, within the same limits. | M | Open |
@@ -64,6 +64,7 @@ Not ordered yet:
 ## Hardware checks still open
 
 - T1: `fanctl-poc hold` on a case fan and on the pump header, ending by Ctrl+C, by closing its terminal and by Pause; a fan held at 0% restarting when the hold ends
+- T2: **Measure** on a case fan that stops, on one that turns at 0% and on the pump; **Stop** and closing the window part-way; whether a real fan's speed settles within the run's limits; **Use measured**, then Apply, and the fan starting and stopping at those duties
 - An AI tuning proposal saved, switched to and compared with a repeat run
 - A full AI tuning suite with sleep enabled, a stop limit reached under load and a brief GPU reading gap
 - Restarting a fan from 0 RPM

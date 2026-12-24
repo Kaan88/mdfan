@@ -70,7 +70,8 @@ sparklines differ slightly on every run.
 | `crates/fanctl-engine` | Hardware-free curve, sensor, hysteresis and failsafe logic |
 | `crates/fanctld` | Engine process and tray, the `Board` interface, startup hand-back, restore policy, logon task (`task.rs`) and fake-board tests |
 | `crates/fanctl` | Window, status reader, updater, demo and headless screenshots (`shots.rs`). Follow the pinned toolkit's `docs/PORTING.md` |
-| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`), and `hold`, which touches no hardware and asks the running engine instead |
+| `crates/fanctl-core/src/hold.rs`, `calibration.rs` | The sender's side of a hold (renewal, reading a refusal from the status) and the fan measurement: the run, fed one status block per engine tick, and its stored results. The window (`app/measure.rs`) and `fanctl-poc calibrate` drive the same run |
+| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`), and `hold` and `calibrate`, which touch no hardware and ask the running engine instead |
 | `crates/fanctl-engine/examples/replay.rs` and `tools/parity_load.py` | Offline replay and reference-load tooling |
 | `installer/`, `tools/`, `.github/workflows/release.yml` | Inno Setup, version resources, installer and update manifest. See [docs/RELEASING.md](docs/RELEASING.md) |
 | `mockups/` | Standalone drawing reference for the window (`crates/fanctl/src/app/ui.rs` ports `mockups/src/ui.rs`); not a workspace member. See [mockups/README.md](mockups/README.md) |

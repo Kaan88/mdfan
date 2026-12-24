@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Add **Measure** to Fans → Start / Stop: mdfan runs a fan through its speeds and finds its top speed, the lowest duty it keeps turning at and the duty that starts it. **Use measured** fills Start and Stop from the result. A pump is never run below 50%. `fanctl-poc calibrate <index>|all` does the same from a terminal. See **Measuring fans** in the guide. Built and unit-tested, not run on hardware.
+- Overview marks a fan that a hold runs at a fixed speed as **held**.
 - Add `fanctl-poc hold <index> <percent>`: the engine runs one fan at a fixed speed in place of its curve and returns it to the curve by itself, also when the command is closed. A pump stays at 50% or more. This is the first step of reworking AI tuning into fan calibration and measurement. See **Holding a fan** in the guide. Built and unit-tested, not run on hardware.
 
 ## 0.5.0 - 2026-12-24

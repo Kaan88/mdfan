@@ -137,6 +137,7 @@ impl FanApp {
 
     pub fn with_snapshot(mut self, store: Option<Configurations>, current: Name, bytes: Option<Vec<u8>>) -> Self {
         let revision = bytes.as_deref().and_then(|b| fanctl_core::configurations::parse_config(b, self.description()).ok()).map_or(0, |c| c.revision());
+        self.measure.root = store.as_ref().map(|store| store.root().to_path_buf());
         self.configurations = Some(Manager {
             revision, bytes,
             store,

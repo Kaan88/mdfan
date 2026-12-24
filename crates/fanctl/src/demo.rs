@@ -10,10 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::{BoardIdentity, MSI_MPG_Z790_CARBON_WIFI as DEMO_BOARD};
 use fanctl_core::config::{CHANNEL_COUNT, Config, MixFunction, SensorKind};
-use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::control::{HOLD_SECONDS, IDENTIFY_SECONDS};
 use fanctl_core::history::{History, HistoryBlock, Names, Sample, SECONDS, SENSORS, RAW_SENSORS};
 use fanctl_core::status::{
-    ChannelStatus, EngineState, SensorValue, StatusBlock, MAGIC, MAX_SENSORS, NAME_LEN, TEXT_LEN,
+    ChannelStatus, EngineState, HELD, SensorValue, StatusBlock, MAGIC, MAX_SENSORS, NAME_LEN, TEXT_LEN,
     VERSION, write_padded,
 };
 
@@ -50,6 +50,10 @@ pub struct DemoStatus {
     mode: Mode,
     /// Seconds left of each header's Identify run.
     identify: [u8; CHANNEL_COUNT],
+    /// Each header's hold: its duty and the ticks left of its lease.
+    holds: [Option<(u8, u8)>; CHANNEL_COUNT],
+    /// A held fan that stopped: it rests until a duty starts it.
+    resting: [bool; CHANNEL_COUNT],
     /// A hardware reading that is missing from tick `at` on, to show a sensor that is lost.
     lost: Option<(BuiltIn, u64)>,
     /// The stable demo recording, including the hour before the window opened.
@@ -95,6 +99,8 @@ impl DemoStatus {
             windows,
             mode: Mode::Controlling,
             identify: [0; CHANNEL_COUNT],
+            holds: [None; CHANNEL_COUNT],
+            resting: [false; CHANNEL_COUNT],
             lost: reading.map(|reading| (reading, at)),
             hand_back: Ok(0),
             history: None,
@@ -338,15 +344,28 @@ impl DemoStatus {
                 let from = self.applied[index];
                 from + (target - from).clamp(-step, step)
             };
+            // A hold takes the curve's place, above the pump's floor, for a lease of ticks.
+            let held = self.holds[index].filter(|_| controlling);
+            let duty = match held {
+                Some((asked, _)) if identify == 0 => f32::from(asked.max(header.configured(Some(channel)).min_duty())),
+                _ => duty,
+            };
+            self.holds[index] = held.and_then(|(asked, left)| (left > 1).then_some((asked, left - 1)));
+            // A held fan stops below a duty of its own and starts again ten points higher.
+            let stops_below = 18.0 + 2.0 * (index % 3) as f32;
+            self.resting[index] = held.is_some() && identify == 0
+                && if self.resting[index] { duty < stops_below + 10.0 } else { duty < stops_below };
             self.applied[index] = duty;
             let tach = header.has_speed_signal(Some(channel));
             // Paused, the BIOS drives the header at some speed of its own.
-            let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * 40.0).max(0.0) as u16;
+            let noise = if held.is_some() { 8.0 } else { 40.0 };
+            let rpm = |duty: f32| (650.0 + duty * 11.0 + self.wobble(index as u64 + 2) * noise).max(0.0) as u16;
             let (duty, manual, rpm) = if controlling {
-                (Some(duty), 1, if tach { rpm(duty) } else { 0 })
+                (Some(duty), 1, if tach && !self.resting[index] { rpm(duty) } else { 0 })
             } else {
                 (None, 0, if tach { rpm(35.0) } else { 0 })
             };
+            let identify = identify | if held.is_some() { HELD } else { 0 };
             block.channels[index] = ChannelStatus {
                 rpm,
                 pwm_raw: duty.map(|duty| (duty * 2.55).round().clamp(0.0, 255.0) as u8).unwrap_or(89),
@@ -416,10 +435,22 @@ impl StatusSource for DemoStatus {
             Command::Pause => {
                 self.mode = Mode::Paused;
                 self.identify = [0; CHANNEL_COUNT];
+                self.holds = [None; CHANNEL_COUNT];
                 Ok(())
             }
             Command::Resume => {
                 self.mode = Mode::Controlling;
+                Ok(())
+            }
+            // As the engine: taken only for a header with a profile while it controls the
+            // fans, and never answered. The status shows whether it holds.
+            Command::Hold(channel, duty) => {
+                let index = usize::from(channel);
+                let driven = self.config.channels.iter()
+                    .any(|c| usize::from(c.index) == index && self.config.profile_for(c).is_some());
+                if index < DEMO_BOARD.headers.len() && (duty.is_none() || (self.mode == Mode::Controlling && driven)) {
+                    self.holds[index] = duty.map(|duty| (duty.min(100), HOLD_SECONDS));
+                }
                 Ok(())
             }
         }
@@ -432,6 +463,47 @@ mod tests {
     use fanctl_core::config::SOURCE_GPU_CORE;
     use crate::logic::channel_of;
     use fanctl_core::status::read_consistent;
+
+    /// A hold replaces the curve for its lease, keeps the pump's floor, stops a fan below
+    /// its stopping duty and starts it again ten points higher.
+    #[test]
+    fn a_hold_runs_a_header_at_its_duty_until_the_lease_ends() {
+        let mut demo = DemoStatus::new(Config::example());
+        let curve = advance(&mut demo, 3).channels[2];
+        assert!(!curve.held() && curve.rpm > 0);
+        demo.command(Command::Hold(2, Some(40))).unwrap();
+        let block = advance(&mut demo, 2);
+        assert!(block.channels[2].held());
+        assert_eq!(block.channels[2].applied_duty, 40.0);
+        assert!(fanctl_core::hold::applied(&block, 2, 40));
+        assert!(!block.channels[3].held());
+        // SYS_FAN1 stops below 22% and starts from rest at 32%.
+        demo.command(Command::Hold(2, Some(20))).unwrap();
+        assert_eq!(advance(&mut demo, 1).channels[2].rpm, 0);
+        demo.command(Command::Hold(2, Some(30))).unwrap();
+        assert_eq!(advance(&mut demo, 1).channels[2].rpm, 0, "at rest, 30% does not start it");
+        demo.command(Command::Hold(2, Some(35))).unwrap();
+        assert!(advance(&mut demo, 1).channels[2].rpm > 900);
+        // Not renewed, the hold ends with its lease and the curve is back.
+        let block = advance(&mut demo, u64::from(HOLD_SECONDS));
+        assert!(!block.channels[2].held());
+        assert!(block.channels[2].rpm > 0);
+        // The pump keeps its floor; a header on BIOS control and a paused engine take none.
+        demo.command(Command::Hold(1, Some(10))).unwrap();
+        let block = advance(&mut demo, 1);
+        assert!(block.channels[1].held());
+        assert_eq!(block.channels[1].applied_duty, 50.0);
+        demo.command(Command::Hold(1, None)).unwrap();
+        assert!(!advance(&mut demo, 1).channels[1].held());
+        let bios = Config::example().channels.iter().find(|c| c.profile.is_none()).map(|c| c.index).unwrap();
+        demo.command(Command::Hold(bios, Some(40))).unwrap();
+        assert!(!advance(&mut demo, 1).channels[usize::from(bios)].held());
+        demo.command(Command::Hold(2, Some(40))).unwrap();
+        demo.command(Command::Pause).unwrap();
+        assert!(!advance(&mut demo, 1).channels[2].held());
+        demo.command(Command::Hold(2, Some(40))).unwrap();
+        assert!(!advance(&mut demo, 1).channels[2].held());
+    }
 
     fn advance(demo: &mut DemoStatus, ticks: u64) -> StatusBlock {
         let mut block = demo.poll().unwrap();

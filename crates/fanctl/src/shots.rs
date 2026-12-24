@@ -361,6 +361,21 @@ mod render {
                 thresholds.start_stop_for_test();
                 thresholds.refresh_edits_for_test(now);
                 render(&mut thresholds, Page::Fans, &format!("fans-start-stop{tag}"), dark, &dir, size);
+
+                // 7b. Measure: two fans measured, one part-way through its run, one waiting.
+                let mut measure = fresh_app();
+                let mut demo_m = DemoStatus::new(Config::example());
+                prime(&mut measure, &mut demo_m, 12, now);
+                let measured = |index: u8, header: &str, max_rpm: u16, min: (u8, u16), start: Option<u8>| fanctl_core::calibration::Fan {
+                    index, header: header.into(), max_rpm, min_duty: min.0, min_rpm: min.1, stops: start.is_some(), start_duty: start,
+                    table: vec![(100, max_rpm), (min.0, min.1)], unix_s: 0,
+                };
+                measure.measure_view_for_test(
+                    vec![measured(0, "CPU_FAN", 1790, (25, 520), Some(35)), measured(1, "PUMP_FAN", 2840, (50, 1610), None)],
+                    2,
+                    vec![4],
+                );
+                render(&mut measure, Page::Fans, &format!("fans-measure{tag}"), dark, &dir, size);
                 setup_shots(&tag, dark, &dir, size);
                 configuration_shots(&store, &tag, dark, &dir, size);
                 render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);

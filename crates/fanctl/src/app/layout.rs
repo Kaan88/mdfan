@@ -63,6 +63,12 @@ pub struct Layout {
     pub find_fans: Rect,
     pub organize: Rect,
     pub start_stop: Rect,
+    /// Start / Stop: opens the Measure view, and fills Start and Stop from what it found.
+    pub measure: Rect,
+    pub use_measured: Rect,
+    /// The Measure view: every fan, and one per row.
+    pub measure_all: Rect,
+    pub m_fan: [Rect; CHANNEL_COUNT],
     pub thresholds: [[Rect; 3]; CHANNEL_COUNT],
     pub order: [usize; CHANNEL_COUNT],
     pub handle: [Rect; CHANNEL_COUNT],
@@ -213,6 +219,10 @@ impl Layout {
             find_fans: Rect::default(),
             organize: Rect::default(),
             start_stop: Rect::default(),
+            measure: Rect::default(),
+            use_measured: Rect::default(),
+            measure_all: Rect::default(),
+            m_fan: [Rect::default(); CHANNEL_COUNT],
             thresholds: [[Rect::default(); 3]; CHANNEL_COUNT],
             order: std::array::from_fn(|i|i),
             handle: [Rect::default();CHANNEL_COUNT],
@@ -661,13 +671,25 @@ impl Layout {
         let max_h = self.footer_top - 12.0 - y;
         // The note under the card is measured first, so the rows take only what it leaves: in
         // a small window they get shorter rather than run under it.
-        let note = if app.start_stop { super::start_stop::HELP.to_owned() } else { logic::fans_note() };
+        let measuring = app.start_stop && app.measure.open;
+        let note = if measuring { app.measure_note().0 } else if app.start_stop { super::start_stop::HELP.to_owned() } else { logic::fans_note() };
         let note_h = p.paragraph_height(Face::Ui, 12.0, width, &note) + 18.0;
         let headers = app.headers();
         if !headers.is_empty() {
             if !app.organizing {
                 let offset = if app.start_stop { 104.0 } else { 346.0 };
                 self.start_stop = Rect::new(self.right - offset, self.head.y + 14.0, 104.0, 28.0);
+            }
+            // Start / Stop: Measure, and Use measured while a measurement differs from the
+            // fields. The Measure view: Measure all, which reads Stop while one runs.
+            let next = self.start_stop.x - 10.0;
+            if measuring {
+                self.measure_all = Rect::new(next - 112.0, self.head.y + 14.0, 112.0, 28.0);
+            } else if app.start_stop {
+                self.measure = Rect::new(next - 96.0, self.head.y + 14.0, 96.0, 28.0);
+                if !app.measured_changes().is_empty() {
+                    self.use_measured = Rect::new(self.measure.x - 10.0 - 122.0, self.head.y + 14.0, 122.0, 28.0);
+                }
             }
             if !app.organizing && !app.start_stop {
                 self.find_fans = Rect::new(self.right - 122.0, self.head.y + 14.0, 122.0, 28.0);
@@ -696,6 +718,14 @@ impl Layout {
             let row_cy = row_top + row_h / 2.0;
             let first = pos == self.f_visible.start || app.edit.fan_group(i as u8)
                 .is_none_or(|g| g.members.first() == Some(&(i as u8)));
+            if measuring {
+                self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
+                // A button for every fan that can be measured once the engine is in control.
+                if app.can_measure(i) && app.measure_row(i) != super::measure::Row::Waiting {
+                    self.m_fan[i] = super::measure::button_rect(self, self.c_reading[i]);
+                }
+                continue;
+            }
             if app.start_stop {
                 self.thresholds[i] = super::start_stop::fields(self, row_cy);
                 self.c_reading[i] = Rect::new(left+16.0,row_top,width-32.0,row_h);
@@ -775,6 +805,10 @@ impl Layout {
             T::FindFans => self.find_fans,
             T::OrganizeFans => self.organize,
             T::StartStop => self.start_stop,
+            T::Measure => self.measure,
+            T::UseMeasured => self.use_measured,
+            T::MeasureAll => self.measure_all,
+            T::MeasureFan(i) => self.m_fan[usize::from(i)],
             T::StartDuty(i) => self.thresholds[usize::from(i)][0],
             T::StartDuration(i) => self.thresholds[usize::from(i)][1],
             T::StopDuty(i) => self.thresholds[usize::from(i)][2],

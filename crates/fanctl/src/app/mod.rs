@@ -26,6 +26,7 @@ mod history;
 mod icon;
 mod import;
 mod layout;
+mod measure;
 mod overview;
 mod question;
 mod sensors;
@@ -169,6 +170,13 @@ pub enum T {
     StartDuty(u8),
     StartDuration(u8),
     StopDuty(u8),
+    /// Opens the Measure view of Start / Stop.
+    Measure,
+    /// Measure every fan that can be measured; Stop while one runs.
+    MeasureAll,
+    MeasureFan(u8),
+    /// Fills Start and Stop from the stored measurements.
+    UseMeasured,
     NoTach(u8),
     Identify(u8),
     FindFans,
@@ -445,7 +453,8 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::StartDuty(_) | T::StartDuration(_) | T::StopDuty(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::StartDuty(_) | T::StartDuration(_) | T::StopDuty(_) | T::NoTach(_) | T::Identify(_)
+            | T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
@@ -544,6 +553,7 @@ impl T {
                 | T::NoTach(_)
                 | T::Identify(_)
                 | T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..)
+                | T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
@@ -606,6 +616,7 @@ pub struct FanApp {
     fan_scroll: usize,
     organizing: bool,
     start_stop: bool,
+    measure: measure::Measure,
     fan_drag: Option<u8>,
     fan_motion: Option<(u8, Instant, f32, f32)>,
     group_color: Option<color_edit::ColorEdit<u8>>,
@@ -731,6 +742,7 @@ impl FanApp {
             fan_scroll: 0,
             organizing: false,
             start_stop: false,
+            measure: measure::Measure::default(),
             fan_drag: None,
             fan_motion: None,
             group_color: None,
@@ -1540,6 +1552,7 @@ impl FanApp {
             self.sync_channels();
         }
         self.start_stop = false;
+        self.measure.open = false;
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1598,6 +1611,7 @@ impl FanApp {
             Command::Identify(channel) => self.identify_sent[usize::from(channel)] = sent,
             Command::Pause => self.pause_sent = sent,
             Command::Resume => self.resume_sent = sent,
+            Command::Hold(..) => {}
         }
     }
 
@@ -1959,10 +1973,12 @@ impl FanApp {
             T::Identify(i) => {
                 self.identify_enabled()
                     && !self.identify_busy()
+                    && !self.measuring()
                     && usize::from(i) < self.headers().len()
             }
+            T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => self.measure_enabled(t),
             T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
-                || (self.identify_enabled() && !self.identify_busy()),
+                || (self.identify_enabled() && !self.identify_busy() && !self.measuring()),
             T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
@@ -2396,7 +2412,7 @@ impl FanApp {
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
-        if let Some(hit) = check(T::StartStop).or_else(|| check(T::OrganizeFans)).or_else(|| check(T::FindFans)) {
+        if let Some(hit) = [T::StartStop, T::OrganizeFans, T::FindFans, T::Measure, T::MeasureAll, T::UseMeasured].into_iter().find_map(check) {
             return Some(hit);
         }
         if self.page.edits() {
@@ -2453,7 +2469,7 @@ impl FanApp {
                     if let Some(hit) = check(T::MoveFan(i as u8)).or_else(|| check(T::GroupColor(i as u8))) {
                         return Some(hit);
                     }
-                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
+                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))).or_else(|| check(T::MeasureFan(i as u8))) {
                         return Some(hit);
                     }
                 }
@@ -2594,7 +2610,20 @@ impl FanApp {
             }
             T::StartStop => {
                 self.commit_numbers(|t| t.page() == Some(Page::Fans));
-                self.start_stop = !self.start_stop;
+                // Done on the Measure view goes back to Start / Stop.
+                if self.measure.open {
+                    self.measure.open = false;
+                } else {
+                    self.start_stop = !self.start_stop;
+                }
+                if self.start_stop {
+                    self.load_measured();
+                }
+                cx.request_redraw_all();
+            }
+            T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => {
+                self.commit_numbers(|t| t.page() == Some(Page::Fans));
+                self.measure_action(t, cx.now());
                 cx.request_redraw_all();
             }
             T::OrganizeFans => {
@@ -2680,6 +2709,13 @@ impl FanApp {
         self.record_samples(now, now_ms);
         self.rebuild_overview();
         if self.tick_tuning() {
+            cx.request_redraw_all();
+        }
+        if headers_changed {
+            self.stop_measuring();
+            self.load_measured();
+        }
+        if self.tick_measure(now) {
             cx.request_redraw_all();
         }
         if self.take_suite_end() && !cx.focused() {
@@ -2977,7 +3013,7 @@ impl FanApp {
             }
             return;
         }
-        stops.extend([T::StartStop,T::OrganizeFans,T::FindFans]);
+        stops.extend([T::UseMeasured, T::Measure, T::MeasureAll, T::StartStop,T::OrganizeFans,T::FindFans]);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
@@ -3023,7 +3059,7 @@ impl FanApp {
                 for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
                     if self.start_stop {
-                        stops.extend([T::StartDuty(index), T::StartDuration(index), T::StopDuty(index)]);
+                        stops.extend([T::StartDuty(index), T::StartDuration(index), T::StopDuty(index), T::MeasureFan(index)]);
                         continue;
                     }
                     stops.extend([T::MoveFan(index),T::FanGroup(index),T::GroupColor(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
@@ -3196,6 +3232,7 @@ impl FanApp {
     }
 
     fn close_window(&mut self, cx: &mut Cx<'_, Message>) {
+        self.stop_measuring();
         self.save_tuning();
         if let Some(value) = self.saver.capture_now(cx.window()) {
             self.save_place(value);

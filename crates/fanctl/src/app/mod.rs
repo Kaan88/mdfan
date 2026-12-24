@@ -622,6 +622,8 @@ pub struct FanApp {
     /// This launch may start a stopped engine when it opens (a real window, not the demo or a
     /// smoke run), and whether it has decided that once already.
     auto_start: bool,
+    /// The tray opened this window for an update.
+    show_update: bool,
     auto_start_decided: bool,
     /// The hand-back record, read while the engine is off, and when.
     hand_back: Option<(Result<u32, String>, Instant)>,
@@ -742,6 +744,7 @@ impl FanApp {
             starting: false,
             start_error: None,
             auto_start: false,
+            show_update: false,
             auto_start_decided: false,
             hand_back: None,
             pause_sent: None,
@@ -791,6 +794,12 @@ impl FanApp {
     /// Lets this launch start a stopped engine when it opens, if the setting allows it.
     pub fn with_auto_start(mut self, allowed: bool) -> FanApp {
         self.auto_start = allowed;
+        self
+    }
+
+    /// Opens on Settings with an update check.
+    pub fn with_show_update(mut self, show: bool) -> FanApp {
+        self.show_update = show;
         self
     }
 
@@ -3219,6 +3228,9 @@ impl App for FanApp {
             cx.restore_place(saved);
         }
         self.check_updates_at_start(cx);
+        if self.show_update && !self.settings.result_at_start {
+            self.show_update(cx);
+        }
         // The first status now, so the first visible frame has values in it.
         let layout = self.layout.take();
         self.on_tick(cx, layout.as_ref());
@@ -3281,6 +3293,10 @@ impl App for FanApp {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());
                     self.mark_pending_configuration();
+                    // Asked for from the tray. It waits for Find my fans and a tuning suite to end.
+                    if self.wizard.is_none() && !self.tuning_recording() && icon::take_show_update() {
+                        self.show_update(cx);
+                    }
                     self.arm_tick(cx);
                 }
             }

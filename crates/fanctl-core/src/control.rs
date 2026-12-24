@@ -50,6 +50,22 @@ pub const DEMO_WINDOW_MUTEX: &str = "Local\\mdfan-window-demo";
 /// Set on the real window while its configuration has pending edits.
 pub const CONFIG_EDITS_PROPERTY: &str = "mdfan.ConfigurationEdits";
 
+/// Set by the engine on an open window when the user asks the tray for an update: the window
+/// goes to Settings and takes the property off again.
+pub const SHOW_UPDATE_PROPERTY: &str = "mdfan.ShowUpdate";
+/// Opens the window on Settings with an update check.
+pub const SHOW_UPDATE_ARG: &str = "--show-update";
+/// `mdfan.exe` without a window, started by the engine with the desktop user's rights: goes
+/// online at most once a day and answers with one of the exit codes below. The elevated engine
+/// itself never goes online.
+pub const CHECK_UPDATE_ARG: &str = "--check-update";
+/// Nothing to offer: up to date, checks are off, or Hub manages updates.
+pub const UPDATE_NONE: u8 = 0;
+/// A newer version is available and the tray announced it before.
+pub const UPDATE_KNOWN: u8 = 10;
+/// A newer version is available and was not announced yet.
+pub const UPDATE_NEW: u8 = 11;
+
 /// Whether a top-level window's title names the mdfan window (`mdfan`, `mdfan (demo)`, …).
 pub fn is_window_title(title: &str) -> bool {
     title.starts_with(WINDOW_TITLE)

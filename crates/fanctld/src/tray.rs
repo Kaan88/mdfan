@@ -1,10 +1,11 @@
 //! The tray icon and its menu.
 
 pub(crate) mod numbers;
+use std::cell::Cell;
 use fanctl_core::configurations::Name;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -88,6 +89,8 @@ pub struct Tray {
     icon: HICON,
     numbers: numbers::Numbers,
     shown: bool,
+    /// The last notification was the update one, so a click on it opens the update.
+    update_notice: Cell<bool>,
 }
 
 fn copy_tip(dst: &mut [u16], text: &str) {
@@ -106,7 +109,7 @@ fn copy_tip(dst: &mut [u16], text: &str) {
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
-        Tray { hwnd, icon: load_icon(), numbers: Default::default(), shown: false }
+        Tray { hwnd, icon: load_icon(), numbers: Default::default(), shown: false, update_notice: Cell::new(false) }
     }
 
     fn data(&self, tip: &str) -> NOTIFYICONDATAW {
@@ -139,10 +142,25 @@ impl Tray {
     }
 
     pub fn balloon(&self, title: &str, message: &str, urgent: bool) {
+        self.notify(title, message, if urgent { NIIF_ERROR } else { NIIF_WARNING });
+    }
+
+    pub fn update_balloon(&self) {
+        self.notify("mdfan update available", "Click to open mdfan and install it.", NIIF_INFO);
+        self.update_notice.set(true);
+    }
+
+    /// Whether the notification just clicked was the update one.
+    pub fn take_update_notice(&self) -> bool {
+        self.update_notice.take()
+    }
+
+    fn notify(&self, title: &str, message: &str, flags: u32) {
+        self.update_notice.set(false);
         let mut data = self.data("");
         data.uID = self.numbers.first_visible().unwrap_or(TRAY_ID);
         data.uFlags = NIF_INFO;
-        data.dwInfoFlags = if urgent { NIIF_ERROR } else { NIIF_WARNING };
+        data.dwInfoFlags = flags;
         copy_tip(&mut data.szInfoTitle, title);
         copy_tip(&mut data.szInfo, message);
         // SAFETY: the structure is fully initialized for our tray icon.
@@ -183,6 +201,7 @@ impl Drop for Tray {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     Open,
+    Update,
     Pause,
     Resume,
     Exit,
@@ -193,11 +212,14 @@ const ID_OPEN: usize = 1;
 const ID_PAUSE: usize = 2;
 const ID_RESUME: usize = 3;
 const ID_EXIT: usize = 4;
+const ID_UPDATE: usize = 5;
 const ID_CONFIGURATION: usize = 16;
 
-/// The right-click menu, at the pointer. `paused` picks Pause or Resume.
-pub fn show_menu(hwnd: HWND, paused: bool, names: &[Name], active: Option<&Name>, pending_edits: bool) -> Option<Choice> {
+/// The right-click menu, at the pointer. `paused` picks Pause or Resume; `update` adds the
+/// entry for a newer version.
+pub fn show_menu(hwnd: HWND, paused: bool, update: bool, names: &[Name], active: Option<&Name>, pending_edits: bool) -> Option<Choice> {
     let open = wide("Open mdfan");
+    let available = wide("Update available…");
     let pause = wide("Pause control (fans back to BIOS)");
     let resume = wide("Resume control");
     let exit = wide("Exit (fans back to BIOS)");
@@ -208,6 +230,9 @@ pub fn show_menu(hwnd: HWND, paused: bool, names: &[Name], active: Option<&Name>
             return None;
         }
         AppendMenuW(menu, MF_STRING, ID_OPEN, open.as_ptr());
+        if update {
+            AppendMenuW(menu, MF_STRING, ID_UPDATE, available.as_ptr());
+        }
         if paused {
             AppendMenuW(menu, MF_STRING, ID_RESUME, resume.as_ptr());
         } else {
@@ -245,6 +270,7 @@ pub fn show_menu(hwnd: HWND, paused: bool, names: &[Name], active: Option<&Name>
         DestroyMenu(menu);
         match chosen as usize {
             ID_OPEN => Some(Choice::Open),
+            ID_UPDATE => Some(Choice::Update),
             ID_PAUSE => Some(Choice::Pause),
             ID_RESUME => Some(Choice::Resume),
             ID_EXIT => Some(Choice::Exit),

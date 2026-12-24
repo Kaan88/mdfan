@@ -10,7 +10,9 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::window_settings;
 use fanctl_core::child_env;
+use fanctl_core::control::UPDATE_NONE;
 use mdshared_app::settings;
 use mdshared_app::single_mutex::{self, Instance};
 use mdshared_app::update::{self, Download, Platform, UpdateManifest, Version};
@@ -83,6 +85,32 @@ pub fn check() -> Event {
         offer(&bytes, &current)
     });
     Event::Checked(result)
+}
+
+/// The daily check for the tray (`--check-update`), run by the engine with the user's rights.
+/// The answer is the exit code. It shows nothing and never installs anything.
+pub fn tray_check() -> u8 {
+    let current = Version::parse(env!("CARGO_PKG_VERSION"));
+    let (Some(path), Ok(current)) = (window_settings::path(), current) else { return UPDATE_NONE };
+    if managed_by_hub() || elevated_work_running() {
+        return UPDATE_NONE;
+    }
+    tray_answer(&path, mdshared_app::updater::unix_now(), &current, || match check() {
+        Event::Checked(Ok(offer)) => Some(offer.map(|offer| offer.version.to_string())),
+        _ => None,
+    })
+}
+
+/// `look` goes online: `None` when that failed, else the newer version if there is one.
+fn tray_answer(path: &Path, now: u64, current: &Version, look: impl FnOnce() -> Option<Option<String>>) -> u8 {
+    // Not under the preferences' lock: the window saves its settings through the same one.
+    if window_settings::Preferences::load(path).tray_check_due(now)
+        && let Some(found) = look()
+        && window_settings::edit(path, |prefs| prefs.record_tray_check(now, found)).is_err()
+    {
+        return UPDATE_NONE;
+    }
+    window_settings::edit(path, |prefs| prefs.claim_update_notice(current)).unwrap_or(UPDATE_NONE)
 }
 
 fn offer(bytes: &[u8], current: &Version) -> Result<Option<Offer>, String> {
@@ -466,6 +494,35 @@ windows-x86_64.size: 3\n";
                 offered
             );
         }
+    }
+
+    #[test]
+    fn the_tray_goes_online_once_a_day_and_announces_each_version_once() {
+        use fanctl_core::control::{UPDATE_KNOWN, UPDATE_NEW};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.toml");
+        let current = Version::parse("1.2.2").unwrap();
+        let hour = 3600;
+        let start = 1000 * 24 * hour;
+        let offline = || -> Option<Option<String>> { panic!("this poll must not go online") };
+        let found = |version: &str| { let version = version.to_owned(); move || Some(Some(version)) };
+        // A failed check is tried again at the next poll, not a day later.
+        assert_eq!(tray_answer(&path, start, &current, || None), UPDATE_NONE);
+        assert_eq!(tray_answer(&path, start + hour, &current, found("1.2.3")), UPDATE_NEW);
+        assert_eq!(tray_answer(&path, start + 2 * hour, &current, offline), UPDATE_KNOWN);
+        assert_eq!(tray_answer(&path, start + 25 * hour, &current, found("1.2.3")), UPDATE_KNOWN);
+        assert_eq!(tray_answer(&path, start + 49 * hour, &current, found("1.10.0")), UPDATE_NEW);
+        // The window's own daily check, which also covers PawnIO, is not used up.
+        assert!(window_settings::edit(&path, |prefs| prefs.claim_automatic_check(start + 49 * hour)).unwrap());
+        // Installed since: nothing to offer, without going online.
+        let newer = Version::parse("1.10.0").unwrap();
+        assert_eq!(tray_answer(&path, start + 50 * hour, &newer, offline), UPDATE_NONE);
+        // Turned off: no check and no notice.
+        window_settings::edit(&path, |prefs| prefs.automatic_updates = false).unwrap();
+        assert_eq!(tray_answer(&path, start + 500 * hour, &current, offline), UPDATE_NONE);
+        // A withdrawn release is forgotten.
+        window_settings::edit(&path, |prefs| prefs.automatic_updates = true).unwrap();
+        assert_eq!(tray_answer(&path, start + 500 * hour, &current, || Some(None)), UPDATE_NONE);
     }
 
     #[test]

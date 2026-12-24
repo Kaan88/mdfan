@@ -4,6 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## 0.5.0-rc.2 - 2026-12-24
 
+- Check for a new mdfan version from the tray once a day, also while the window is closed. The tray announces each version once and offers **Update available…** in its menu. It follows **Check for updates automatically** and stays off when Hub manages updates. Built and unit-tested, not run with an elevated engine.
 - Hide **AI tuning** for now. Configurations you saved from it stay and work as before.
 - Mark the active entry in **Configurations** and explain why **Switch** or **Delete** is unavailable.
 - Offer **Pause** in the window while the engine is still starting, also when it waits for headers left by an earlier run after **Resume**. When Overview shows **Header recovery needed**, use **Pause control** in the tray.

@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use fanctl_core::control::CONFIG_EDITS_PROPERTY;
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, SHOW_UPDATE_PROPERTY};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,6 +48,17 @@ pub fn set_config_pending(pending: bool) {
     if changed {
         PENDING.store(pending, Ordering::Relaxed);
     }
+}
+
+/// Whether the tray asked this window to show an update since the last call.
+pub fn take_show_update() -> bool {
+    let hwnd = WINDOW.load(Ordering::Relaxed);
+    if hwnd.is_null() {
+        return false;
+    }
+    let property: Vec<u16> = SHOW_UPDATE_PROPERTY.encode_utf16().chain([0]).collect();
+    // SAFETY: our own window; the value is an opaque flag, null when it is not set.
+    !unsafe { RemovePropW(hwnd, property.as_ptr()) }.is_null()
 }
 
 /// Windows is ending the session, or Setup's Restart Manager is closing this window. Both ask

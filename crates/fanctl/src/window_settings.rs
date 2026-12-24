@@ -4,7 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mdshared_app::{backdrop::Backdrop, settings};
+use fanctl_core::control::{UPDATE_KNOWN, UPDATE_NEW, UPDATE_NONE};
+use mdshared_app::{backdrop::Backdrop, settings, update::Version};
 use serde::{Deserialize, Serialize};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -26,6 +27,11 @@ pub struct Preferences {
     /// The fingerprint of the last failed-reopen record (`update-relaunch.txt`) this user was
     /// shown. Its own field: sharing the failed update's would show the two in turn forever.
     shown_relaunch_failure: String,
+    /// The last check made for the tray. Apart from the window's, which also covers PawnIO.
+    last_tray_check: u64,
+    /// The version that check found, empty for none, and the one the tray announced last.
+    available_update: String,
+    announced_update: String,
     /// A TOML table, so it stays after every plain value.
     #[serde(deserialize_with = "tuning_or_default")]
     pub tuning: Tuning,
@@ -105,6 +111,9 @@ impl Default for Preferences {
             shown_update_failure: String::new(),
             shown_pawnio_report: String::new(),
             shown_relaunch_failure: String::new(),
+            last_tray_check: 0,
+            available_update: String::new(),
+            announced_update: String::new(),
             tuning: Tuning::default(),
         }
     }
@@ -165,6 +174,33 @@ impl Preferences {
         }
         self.last_automatic_check = now;
         true
+    }
+
+    pub fn tray_check_due(&self, now: u64) -> bool {
+        self.automatic_updates && now.saturating_sub(self.last_tray_check) >= DAY
+    }
+
+    /// Called only after a check that worked, so a failed one is tried again at the next poll.
+    pub fn record_tray_check(&mut self, now: u64, found: Option<String>) {
+        self.last_tray_check = now;
+        self.available_update = found.unwrap_or_default();
+    }
+
+    /// Whether the tray's check found a version newer than `current`.
+    pub fn update_waiting(&self, current: &Version) -> bool {
+        self.automatic_updates && Version::parse(&self.available_update).is_ok_and(|found| found > *current)
+    }
+
+    /// The tray's answer for `current`. Each version is new only once.
+    pub fn claim_update_notice(&mut self, current: &Version) -> u8 {
+        if !self.update_waiting(current) {
+            UPDATE_NONE
+        } else if self.announced_update == self.available_update {
+            UPDATE_KNOWN
+        } else {
+            self.announced_update.clone_from(&self.available_update);
+            UPDATE_NEW
+        }
     }
 }
 
@@ -256,6 +292,9 @@ mod tests {
             shown_update_failure: "a1".into(),
             shown_pawnio_report: "b2".into(),
             shown_relaunch_failure: "c3".into(),
+            last_tray_check: 1_700_000_001,
+            available_update: "1.2.3".into(),
+            announced_update: "1.2.2".into(),
             tuning: Tuning { combined: false, cpu_limit_c: 95, ..Tuning::default() },
         };
         let text = toml::to_string(&prefs).unwrap();
@@ -264,7 +303,8 @@ mod tests {
             text,
             "backdrop = \"mica\"\nautomatic_updates = false\nstart_engine_on_open = false\nlast_automatic_check = 1700000000\n\
              place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
-             shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n\n\
+             shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n\
+             last_tray_check = 1700000001\navailable_update = \"1.2.3\"\nannounced_update = \"1.2.2\"\n\n\
              [tuning]\nrust_build = true\ncpu_render = true\ngpu_render = true\ncombined = false\n\
              warmup_seconds = 60\nmeasure_seconds = 180\ncooldown_seconds = 30\ncpu_limit_c = 95\ngpu_limit_c = 0\n"
         );

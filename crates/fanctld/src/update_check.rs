@@ -1,6 +1,6 @@
 //! Asks for a newer mdfan release now and then, for the tray. This elevated process never goes
 //! online: `mdfan.exe --check-update` does, with the desktop user's rights, and decides itself
-//! whether today's check is due, turned off or left to Hub. Its exit code is the answer.
+//! whether today's check is due or turned off. Its exit code is the answer.
 
 use std::io;
 use std::sync::mpsc::{self, Receiver};

@@ -59,7 +59,7 @@ pub const SHOW_UPDATE_ARG: &str = "--show-update";
 /// online at most once a day and answers with one of the exit codes below. The elevated engine
 /// itself never goes online.
 pub const CHECK_UPDATE_ARG: &str = "--check-update";
-/// Nothing to offer: up to date, checks are off, or Hub manages updates.
+/// Nothing to offer: up to date, or checks are off.
 pub const UPDATE_NONE: u8 = 0;
 /// A newer version is available and the tray announced it before.
 pub const UPDATE_KNOWN: u8 = 10;

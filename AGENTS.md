@@ -68,7 +68,7 @@ sparklines differ slightly on every run.
 | `crates/fanctl` | Window, status reader, updater, demo and headless screenshots (`shots.rs`). Follow the pinned toolkit's `docs/PORTING.md` |
 | `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`) |
 | `crates/fanctl-engine/examples/replay.rs` and `tools/parity_load.py` | Offline replay and reference-load tooling |
-| `installer/`, `tools/`, `.github/workflows/release.yml` | Inno Setup, version resources, installer and Hub manifests. See [docs/RELEASING.md](docs/RELEASING.md) |
+| `installer/`, `tools/`, `.github/workflows/release.yml` | Inno Setup, version resources, installer and update manifest. See [docs/RELEASING.md](docs/RELEASING.md) |
 | `mockups/` | Standalone drawing reference for the window (`crates/fanctl/src/app/ui.rs` ports `mockups/src/ui.rs`); not a workspace member. See [mockups/README.md](mockups/README.md) |
 
 Use one board-table entry for a supported chip on a new board. Store physical names, tach-pin

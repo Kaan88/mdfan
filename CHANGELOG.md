@@ -2,9 +2,9 @@
 
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
-## 0.5.0-rc.3 - 2026-12-24
+## 0.5.0 - 2026-12-24
 
-- Check for a new mdfan version from the tray once a day, also while the window is closed. The tray announces each version once and offers **Update available…** in its menu. It follows **Check for updates automatically** and stays off when Hub manages updates. Built and unit-tested, not run with an elevated engine.
+- Check for a new mdfan version from the tray once a day, also while the window is closed. The tray announces each version once and offers **Update available…** in its menu. It follows **Check for updates automatically**. Built and unit-tested, not run with an elevated engine.
 - Hide **AI tuning** for now. Configurations you saved from it stay and work as before.
 - Mark the active entry in **Configurations** and explain why **Switch** or **Delete** is unavailable.
 - Offer **Pause** in the window while the engine is still starting, also when it waits for headers left by an earlier run after **Resume**. When Overview shows **Header recovery needed**, use **Pause control** in the tray.
@@ -16,6 +16,7 @@ Each release's section below is published as its GitHub release notes. The relea
 - Keep NVIDIA fans at their speed when a configuration is applied, unless it no longer controls them. Built and unit-tested, not run on hardware.
 - Stop saying Fan Control is running after it has exited while headers left by an earlier run are still being checked, and check them right away. Built and unit-tested, not run on hardware.
 - Refresh existing temperature icons when Windows recreates the taskbar so readings keep updating and the main icon stays hidden while numeric icons are active.
+- Always check for mdfan's own updates. Hub, which could take them over, is retired.
 
 ## 0.4.0 - 2026-12-17
 

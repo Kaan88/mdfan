@@ -28,7 +28,7 @@ if ($release.draft -and $Notes.Trim() -and $release.body -cne $text) {
     Invoke-RestMethod -Method Patch -Uri "$Releases/$($release.id)" -Headers $Headers -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
 }
 $upload = $release.upload_url -replace '\{.*$', ''
-$assets = @("mdfan-setup-$Version.exe", 'mdfan-update.txt', "release-notes-$Version.md", 'hub.txt')
+$assets = @("mdfan-setup-$Version.exe", 'mdfan-update.txt')
 function Test-Asset($Remote, $Digest, $Size) {
     $Remote -and $Remote.state -eq 'uploaded' -and $Remote.digest -eq $Digest -and $Remote.size -eq $Size
 }

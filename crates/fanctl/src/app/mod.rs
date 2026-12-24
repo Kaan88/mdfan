@@ -2649,9 +2649,6 @@ impl FanApp {
     /// Polls the status, updates the histories and the last-good watches, and asks for the
     /// redraw of only what changed on the page shown.
     fn on_tick(&mut self, cx: &mut Cx<'_, Message>, layout: Option<&Layout>) {
-        if self.page == Page::Settings && self.refresh_hub() {
-            cx.request_redraw_all();
-        }
         let now = cx.now();
         let now_ms = logic::unix_now_ms();
         let old_status = self.status;

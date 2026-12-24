@@ -13,7 +13,6 @@ use std::time::Duration;
 use crate::window_settings;
 use fanctl_core::child_env;
 use fanctl_core::control::UPDATE_NONE;
-use mdshared_app::settings;
 use mdshared_app::single_mutex::{self, Instance};
 use mdshared_app::update::{self, Download, Platform, UpdateManifest, Version};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -57,22 +56,9 @@ pub struct Offer {
 pub enum Event {
     Checked(Result<Option<Offer>, String>),
     Installed(Result<single_mutex::Guard, String>),
-    Managed,
-}
-
-pub fn managed_by_hub() -> bool {
-    settings::data_dir("Hub").is_none_or(|dir| hub_manages(&dir))
-}
-
-fn hub_manages(hub_dir: &Path) -> bool {
-    !matches!(fs::symlink_metadata(hub_dir.join("managed").join("mdfan")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 pub fn check() -> Event {
-    if managed_by_hub() {
-        return Event::Managed;
-    }
     let result = mdshared_fetch::fetch_file(
         "mdfan",
         MANIFEST_URL,
@@ -92,7 +78,7 @@ pub fn check() -> Event {
 pub fn tray_check() -> u8 {
     let current = Version::parse(env!("CARGO_PKG_VERSION"));
     let (Some(path), Ok(current)) = (window_settings::path(), current) else { return UPDATE_NONE };
-    if managed_by_hub() || elevated_work_running() {
+    if elevated_work_running() {
         return UPDATE_NONE;
     }
     tray_answer(&path, mdshared_app::updater::unix_now(), &current, || match check() {
@@ -202,7 +188,6 @@ pub(crate) fn update_guard(name: &str) -> Result<single_mutex::Guard, String> {
 }
 
 pub fn install(offer: &Offer) -> Event {
-    if managed_by_hub() { return Event::Managed; }
     Event::Installed((|| {
         let guard = update_guard("mdfan-update")?;
         ensure_setup_idle()?;
@@ -231,7 +216,6 @@ pub fn install_selected(selected: &str) -> Result<(), String> {
     let path = dir.path().join(setup_filename(&offer.version));
     fs::write(&path, bytes).map_err(|e| e.to_string())?;
     verify_setup(&path, &offer.setup)?;
-    if managed_by_hub() { return Err("Updates are managed by Hub.".into()); }
     ensure_setup_idle()?;
     // A system process owns the wait so Setup can replace this helper. Only fixed program
     // text reaches the interpreter. The two paths are native data in the child's environment.
@@ -739,18 +723,5 @@ windows-x86_64.size: 3\n";
         assert!(elevated_work_running_for(&setup, &barrier), "the barrier exists");
         drop(held);
         assert!(!elevated_work_running_for(&setup, &barrier), "both gone again");
-    }
-
-    #[test]
-    fn only_mdfans_hub_marker_stands_down_its_updater() {
-        let local = tempfile::tempdir().unwrap();
-        let hub = local.path().join("Hub");
-        let managed = hub.join("managed");
-        fs::create_dir_all(&managed).unwrap();
-        fs::write(managed.join("mdcap"), "hub").unwrap();
-        fs::write(local.path().join("mdfan"), "hub").unwrap();
-        assert!(!hub_manages(&hub));
-        fs::write(managed.join("mdfan"), "hub").unwrap();
-        assert!(hub_manages(&hub));
     }
 }

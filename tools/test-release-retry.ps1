@@ -21,7 +21,7 @@ function Invoke-RestMethod($Method, $Uri, $Headers, $ContentType, $Body, $InFile
     }
 }
 function Reset-Release($Version, [bool]$Draft, [bool]$Prerelease) {
-    $names = @("mdfan-setup-$Version.exe", 'mdfan-update.txt', "release-notes-$Version.md", 'hub.txt')
+    $names = @("mdfan-setup-$Version.exe", 'mdfan-update.txt')
     Get-ChildItem -LiteralPath $dist | Remove-Item
     foreach ($name in $names) { [IO.File]::WriteAllText((Join-Path $dist $name), $name) }
     $first = $names[0]
@@ -34,8 +34,8 @@ function Reset-Release($Version, [bool]$Draft, [bool]$Prerelease) {
 function Assert-Calls($Expected) {
     if (($operations -join ',') -cne ($Expected -join ',')) { throw "Unexpected calls: $($operations -join ',')" }
 }
-function Expected-Uploads($Version) {
-    @('Delete mdfan-update.txt', 'Post upload?name=mdfan-update.txt', "Post upload?name=release-notes-$Version.md", 'Post upload?name=hub.txt')
+function Expected-Uploads {
+    @('Delete mdfan-update.txt', 'Post upload?name=mdfan-update.txt')
 }
 try {
     New-Item -ItemType Directory -Path $dist | Out-Null
@@ -44,7 +44,7 @@ try {
     $arguments = Reset-Release '1' $true $false
     & "$PSScriptRoot/publish-release.ps1" @arguments
     if ($fakeRelease.draft -or $fakeRelease.prerelease) { throw 'Matching draft was not published as a release' }
-    Assert-Calls ((Expected-Uploads '1') + 'Patch releases/7 {"draft":false}')
+    Assert-Calls ((Expected-Uploads) + 'Patch releases/7 {"draft":false}')
     $operations.Clear()
     & "$PSScriptRoot/publish-release.ps1" @arguments
     if ($operations.Count) { throw 'Published retry made a change' }
@@ -55,7 +55,7 @@ try {
         & "$PSScriptRoot/publish-release.ps1" @arguments 6>$null
         $want = !$case.Flag
         if ($fakeRelease.draft -or $fakeRelease.prerelease -ne $want) { throw "Draft for $($case.Version) was not corrected" }
-        Assert-Calls (@("Patch releases/7 {`"prerelease`":$("$want".ToLowerInvariant())}") + (Expected-Uploads $case.Version) + 'Patch releases/7 {"draft":false}')
+        Assert-Calls (@("Patch releases/7 {`"prerelease`":$("$want".ToLowerInvariant())}") + (Expected-Uploads) + 'Patch releases/7 {"draft":false}')
     }
 
     # A published release with the wrong flag is refused without any change.

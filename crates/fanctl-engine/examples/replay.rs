@@ -207,7 +207,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         n += 1;
                     }
                 }
-                (n > 0).then(|| (shift, sum / n as f32))
+                (n > 0).then_some((shift, sum / n as f32))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((shift, mae)) = best

@@ -2,7 +2,7 @@
 
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
-## Unreleased
+## 0.5.0-rc.2 - 2026-12-24
 
 - Hide **AI tuning** for now. Configurations you saved from it stay and work as before.
 - Mark the active entry in **Configurations** and explain why **Switch** or **Delete** is unavailable.

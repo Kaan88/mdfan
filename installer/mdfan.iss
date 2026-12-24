@@ -37,7 +37,7 @@
 
 #ifndef AppVersion
   ; Fallback for compiling by hand; tools\build-installer.ps1 always passes /DAppVersion.
-  #define AppVersion "0.5.0-rc.1"
+  #define AppVersion "0.5.0-rc.2"
 #endif
 
 ; Where the built window exe comes from. /DMdfanExe=<path> swaps in a stand-in, so the script

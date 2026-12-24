@@ -2,7 +2,7 @@
 
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
-## 0.5.0-rc.2 - 2026-12-24
+## 0.5.0-rc.3 - 2026-12-24
 
 - Check for a new mdfan version from the tray once a day, also while the window is closed. The tray announces each version once and offers **Update available…** in its menu. It follows **Check for updates automatically** and stays off when Hub manages updates. Built and unit-tested, not run with an elevated engine.
 - Hide **AI tuning** for now. Configurations you saved from it stay and work as before.

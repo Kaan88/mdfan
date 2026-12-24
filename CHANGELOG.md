@@ -4,6 +4,8 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
+- Refresh existing temperature icons when Windows recreates the taskbar so readings keep updating and the main icon stays hidden while numeric icons are active.
+
 ## 0.4.0 - 2026-12-17
 
 - Add **Configurations → AI tuning** with an automated workload suite, one clipboard prompt for Silent, Balanced and Cool, and a side-by-side preview that saves separate configurations for repeat testing.

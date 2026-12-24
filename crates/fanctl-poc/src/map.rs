@@ -285,3 +285,76 @@ pub fn run_maps(board: &BoardDescription, out: Out) -> Result<Answer, String> {
     }
     Ok(Answer::ok(json!({ "board": board.name, "maps": maps.loads().iter().map(map_json).collect::<Vec<_>>() })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+    use fanctl_core::cooling_map::Reading;
+
+    fn parse(args: &[&str]) -> Result<MapRequest, String> {
+        parse_map_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn map_arguments() {
+        let request = |load: &str, limit_c| Ok(MapRequest { load: load.into(), limit_c });
+        assert_eq!(parse(&["CPU load"]), request("CPU load", DEFAULT_LIMIT_C));
+        assert_eq!(parse(&["  Rust build ", "--limit", "99"]), request("Rust build", 99.0));
+        assert_eq!(parse(&["x", "--limit=50"]), request("x", 50.0));
+        // The limit is in bytes: a name of 31 letters fits, 16 of two bytes each do not.
+        assert!(parse(&[&"a".repeat(31)]).is_ok());
+        for bad in [&[][..], &[""], &["  "], &["--limit", "80"], &["x", "--limit"], &["x", "80"], &["x", "--limit", "99.5"], &["x", "--limit=49"],
+            &["x", "--limit", "NaN"], &["x", "--limit", "hot"], &["x", "--limit", "80", "90"], &["a\nb"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse(&[&"a".repeat(32)]).is_err());
+        assert!(parse(&[&"é".repeat(16)]).is_err());
+    }
+
+    fn reading(duty: u8, cpu: f32) -> Reading {
+        Reading { duty, cpu, gpu: Some(48.24), rpm: Some(900), settled: true, seconds: 95 }
+    }
+
+    fn group(name: &str, header: u8, readings: Vec<Reading>) -> GroupMap {
+        GroupMap { name: name.into(), headers: vec![header], readings, limited: false }
+    }
+
+    fn map(load: &str, unix_s: u64, headers: &[u8]) -> LoadMap {
+        let groups = headers.iter().map(|&header| group("Fan", header, vec![reading(100, 60.0), reading(50, 63.0)])).collect();
+        LoadMap { load: load.into(), unix_s, limit_c: 90.0, groups }
+    }
+
+    #[test]
+    fn a_partial_map_never_replaces_a_fuller_one() {
+        let dir = std::env::temp_dir().join(format!("mdfan-poc-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |load: &str| Maps::load(&dir, BOARD).unwrap().get(load).map(|map| map.unix_s);
+        assert_eq!(store(&dir, BOARD, &map("CPU load", 1, &[0]), true), Ok(true), "better than none");
+        assert_eq!(store(&dir, BOARD, &map("CPU load", 2, &[0, 2]), true), Ok(true));
+        assert_eq!(store(&dir, BOARD, &map("CPU load", 3, &[0]), true), Ok(false));
+        assert_eq!(store(&dir, BOARD, &map("Rust build", 4, &[0]), true), Ok(true));
+        assert_eq!((at("CPU load"), at("Rust build")), (Some(2), Some(4)));
+        // A finished run counts whatever it covers: the fans may have changed.
+        assert_eq!(store(&dir, BOARD, &map("CPU load", 5, &[0]), false), Ok(true));
+        assert_eq!((at("CPU load"), at("Rust build")), (Some(5), Some(4)));
+        std::fs::write(dir.join(fanctl_core::cooling_map::FILE), "not json").unwrap();
+        assert!(store(&dir, BOARD, &map("CPU load", 6, &[0]), false).unwrap_err().starts_with("the map could not be stored"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_map_says_what_each_group_does() {
+        let useful = group("CPU fan", 0, vec![reading(100, 60.0), reading(60, 64.04)]);
+        assert_eq!(group_line(&useful), "CPU fan: at 60% instead of 100%, CPU +4.0 °C, GPU +0.0 °C. Speed helps up to full duty.");
+        let useless = GroupMap { limited: true, ..group("Top", 4, vec![reading(100, 60.0), reading(40, 60.5)]) };
+        assert_eq!(group_line(&useless), "Top: at 40% instead of 100%, CPU +0.5 °C, GPU +0.0 °C. More speed than 40% did not help. The limit ended its steps.");
+        let hot = GroupMap { limited: true, ..group("Rear", 2, vec![reading(100, 96.0)]) };
+        assert_eq!(group_line(&hot), "Rear: no duty below 100% was read. The limit ended its steps.");
+        let json = map_json(&LoadMap { groups: vec![useful, hot], ..map("CPU load", 5, &[]) });
+        assert_eq!(json["groups"][0]["effect"], json!({ "cpu_rise": 4.0, "gpu_rise": 0.0, "knee": 100 }));
+        assert_eq!(json["groups"][0]["readings"][1], json!({ "duty": 60, "cpu": 64.0, "gpu": 48.2, "rpm": 900, "settled": true, "seconds": 95 }));
+        assert_eq!(json["groups"][1]["effect"], Value::Null);
+        assert_eq!((ago(59), ago(7_200), ago(200_000)), ("0 min ago".into(), "2 h ago".into(), "2 days ago".into()));
+    }
+}

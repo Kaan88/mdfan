@@ -101,3 +101,25 @@ pub fn tenth(value: f32) -> Option<f64> {
 pub fn degrees(value: f32) -> String {
     if value.is_finite() { format!("{value:.0}°C") } else { "-".into() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_outcome_is_one_document_that_says_whether_it_worked() {
+        assert_eq!(document("maps", &Ok(Answer::ok(json!({ "b": 1, "a": null })))), r#"{"schema":1,"command":"maps","ok":true,"a":null,"b":1}"#);
+        assert_eq!(document("map", &Ok(Answer::failed("stopped", json!({ "partial": true })))),
+            r#"{"schema":1,"command":"map","ok":false,"error":"stopped","partial":true}"#);
+        let plain = document("hold", &Err("say \"why\"\nhere".into()));
+        assert_eq!(plain, r#"{"schema":1,"command":"hold","ok":false,"error":"say \"why\"\nhere"}"#);
+        assert_eq!(plain.lines().count(), 1);
+    }
+
+    #[test]
+    fn missing_readings_are_null_and_dashes() {
+        assert_eq!((tenth(51.649), tenth(f32::NAN), tenth(f32::INFINITY)), (Some(51.6), None, None));
+        assert_eq!((degrees(51.6), degrees(f32::NAN)), ("52°C".into(), "-".into()));
+    }
+}

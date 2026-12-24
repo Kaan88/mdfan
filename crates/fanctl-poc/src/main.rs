@@ -470,4 +470,30 @@ mod tests {
         assert!(parse_test_args(&["set".to_string(), "9".to_string(), "40".to_string()]).is_err());
         assert!(parse_test_args(&["release".to_string(), "9".to_string()]).is_err());
     }
+
+    #[test]
+    fn engine_commands_parse_and_only_they_answer_in_json() {
+        let parse = |args: &[&str]| parse_test_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert!(matches!(parse(&["engine"]), Ok(Action::Engine)));
+        assert!(matches!(parse(&["maps"]), Ok(Action::Maps)));
+        assert!(matches!(parse(&["map", "CPU load"]), Ok(Action::Map(_))));
+        assert!(matches!(parse(&["presets", "--save"]), Ok(Action::Presets { save: true })));
+        assert!(matches!(parse(&["validate", "a.toml"]), Ok(Action::Validate(_))));
+        assert!(matches!(parse(&["calibrate", "all"]), Ok(Action::Calibrate(calibrate::Selection::All))));
+        assert!(parse(&["engine", "x"]).is_err() && parse(&["maps", "x"]).is_err());
+        let take = |args: &[&str]| {
+            let mut args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let json = take_json(&mut args);
+            (json, args.join(" "))
+        };
+        for command in JSON_COMMANDS {
+            assert_eq!(take(&[command, "--json", "x"]), (true, format!("{command} x")));
+            assert_eq!(take(&[command, "x"]), (false, format!("{command} x")));
+        }
+        // The hardware commands keep refusing it.
+        for command in ["set", "release", "log", "--once"] {
+            assert_eq!(take(&[command, "--json"]), (false, format!("{command} --json")));
+        }
+        assert!(parse(&["--once", "--json"]).is_err());
+    }
 }

@@ -111,3 +111,37 @@ pub fn run_presets(board: &BoardDescription, save: bool, out: Out) -> Result<Ans
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_arguments() {
+        let parse = |args: &[&str]| parse_presets_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!((parse(&[]), parse(&["--save"])), (Ok(false), Ok(true)));
+        assert!(parse(&["Silent"]).is_err() && parse(&["--save", "--save"]).is_err());
+    }
+
+    #[test]
+    fn a_preset_takes_a_free_name_and_switches_nothing() {
+        let dir = std::env::temp_dir().join(format!("mdfan-poc-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let configurations = Configurations::new(dir.clone());
+        configurations.initialize(&Config::example()).unwrap();
+        let save = |base: &str| save_new(&configurations, base, &Config::generic()).map(|name| name.to_string());
+        assert_eq!(save("Silent"), Ok("Silent".into()));
+        assert_eq!(save("Silent"), Ok("Silent 2".into()));
+        assert_eq!(save("SILENT"), Ok("SILENT 3".into()), "names differ by more than case");
+        // A folder in the way is not a configuration, and is left alone.
+        let folder = configurations.path(&Name::parse("Silent 4").unwrap());
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(save("Silent"), Ok("Silent 5".into()));
+        assert!(folder.is_dir());
+        assert_eq!(save("Default"), Ok("Default 2".into()));
+        assert_eq!(configurations.active().unwrap(), Name::default());
+        assert_eq!(configurations.load(&Name::default(), None).unwrap(), Config::example());
+        assert!(save("a/b").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

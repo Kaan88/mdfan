@@ -47,3 +47,33 @@ pub fn run_validate(board: &BoardDescription, path: &Path, out: Out) -> Result<A
     out.error(&error);
     Ok(Answer::failed(error, data))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+    use fanctl_core::config::Config;
+
+    #[test]
+    fn every_problem_is_listed_and_a_syntax_error_is_one() {
+        let of = |text: &str| parse_config(text.as_bytes(), Some(BOARD)).err().map(|error| problems(&error.to_string()));
+        assert_eq!(of(&Config::example().to_toml()), None);
+        let mut config = Config::example();
+        config.poll_interval_ms = 91_000;
+        config.channels[0].start_duty = 101;
+        let found = of(&config.to_toml()).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|line| line.contains("poll_interval_ms")) && found.iter().any(|line| line.contains("start_duty")), "{found:?}");
+        let syntax = of("poll_interval_ms = \n").unwrap();
+        assert!(syntax.len() == 1 && syntax[0].starts_with("TOML parse error"), "{syntax:?}");
+    }
+
+    #[test]
+    fn validate_takes_one_file() {
+        let parse = |args: &[&str]| parse_validate_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse(&["a b.toml"]), Ok(PathBuf::from("a b.toml")));
+        for bad in [&[][..], &[""], &["--save"], &["a.toml", "b.toml"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}

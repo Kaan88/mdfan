@@ -144,3 +144,46 @@ fn print_status(status: &Value, block: &StatusBlock, out: Out) {
         out.line(format!("{:<4} {:<14} {:<32} {rpm:>5}  {duty:>7}  {state}", header["index"], text(&header["name"]), text(&header["profile"])));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+    use fanctl_core::status::HELD;
+
+    #[test]
+    fn names_come_from_the_configuration_only_while_the_engine_runs_it() {
+        let active = (Name::default(), Config::example());
+        let mut block = StatusBlock { state: EngineState::Running as u32, cpu_package: 51.64, ..StatusBlock::default() };
+        block.config_revision = named_revision(active.1.revision(), active.0.as_str());
+        let channel = &mut block.channels[2];
+        (channel.controlled, channel.identify, channel.rpm, channel.rpm_valid, channel.applied_duty) = (1, HELD, 812, 1, 40.0);
+        let status = status_json(BOARD, Some(&active), &block);
+        assert_eq!((&status["state"], &status["configuration"], &status["configuration_loaded"]), (&json!("running"), &json!("Default"), &json!(true)));
+        assert_eq!((&status["cpu"], &status["gpu"]), (&json!(51.6), &Value::Null));
+        assert_eq!(status["headers"].as_array().unwrap().len(), BOARD.headers.len());
+        let header = &status["headers"][2];
+        assert_eq!((&header["fan"], &header["profile"]), (&json!(active.1.channels[2].name), &json!(active.1.profile_for(&active.1.channels[2]))));
+        assert_eq!((&header["held"], &header["rpm"], &header["applied_duty"]), (&json!(true), &json!(812), &json!(40.0)));
+        assert_eq!((&status["headers"][0]["rpm"], &status["headers"][0]["controlled"]), (&Value::Null, &json!(false)));
+        // An engine from before the name was published reports the settings alone.
+        block.config_revision = active.1.revision();
+        assert!(runs(&block, &active.0, &active.1));
+        // Another configuration, or none that can be read: no name is claimed.
+        block.config_revision ^= 1;
+        let status = status_json(BOARD, Some(&active), &block);
+        assert_eq!((&status["configuration"], &status["configuration_loaded"]), (&json!("Default"), &json!(false)));
+        assert_eq!((&status["headers"][2]["fan"], &status["headers"][2]["profile"]), (&Value::Null, &Value::Null));
+        assert_eq!(status_json(BOARD, None, &block)["configuration"], Value::Null);
+    }
+
+    #[test]
+    fn a_stopped_or_silent_engine_is_not_running() {
+        let mut block = StatusBlock { state: EngineState::Paused as u32, unix_ms: 100_000, ..StatusBlock::default() };
+        assert_eq!(check_live(&block, 100_000 + STALE_MS), Ok(()));
+        assert!(check_live(&block, 100_001 + STALE_MS).unwrap_err().contains("15 s old"));
+        block.state = EngineState::Stopped as u32;
+        block.set_message("Stopped from the tray");
+        assert_eq!(check_live(&block, 100_000).unwrap_err(), "the mdfan engine is not running. Its last message: Stopped from the tray");
+    }
+}

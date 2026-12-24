@@ -92,8 +92,6 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. Mix can combine several curves. Fan Control imports support [all five tested mix functions](docs/FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Auto filters small fluctuations below the load zone and responds to the temperature trend near load. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
 
-In **Configurations → AI tuning**, run an [automatic benchmark suite](docs/USING-MDFAN.md#ai-tuning), copy one prompt for Silent, Balanced and Cool suggestions, then preview and save alternatives as separate configurations. The window shares no data online for tuning.
-
 ## Temperature tray icons
 
 Open **Sensors → Tray icons** to add individual CPU, GPU or custom

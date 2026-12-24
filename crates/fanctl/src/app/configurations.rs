@@ -17,6 +17,9 @@ pub(super) use tuning::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
 
 pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
 
+/// Whether Configurations offers AI tuning. Hidden for now: this button is its only way in.
+const SHOW_AI_TUNING: bool = false;
+
 #[derive(Clone)]
 enum Form {
     New,
@@ -105,7 +108,9 @@ impl ConfigLayout {
                 view.set(target, Rect::new(x + offset, y + 130.0, width, 32.0));
             }
             view.set(T::ConfigCancel, Rect::new(x, row, 88.0, 32.0));
-            view.set(T::Tune(TuneAction::Open), Rect::new(body.right() - 166.0, row, 146.0, 32.0));
+            if SHOW_AI_TUNING {
+                view.set(T::Tune(TuneAction::Open), Rect::new(body.right() - 166.0, row, 146.0, 32.0));
+            }
         }
         view
     }
@@ -655,6 +660,18 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn ai_tuning_is_offered_only_when_shown() {
+        let f = Fixture::new("hidden-tuning");
+        let mut bmp = mdshared_text::Bitmap::new(860, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let layout = Layout::compute(&mut p, &f.app, 860.0, 600.0);
+        let targets: Vec<T> = layout.configurations.targets().collect();
+        assert!(targets.contains(&T::ConfigNew));
+        assert_eq!(targets.iter().any(|t| matches!(t, T::Tune(_))), SHOW_AI_TUNING);
     }
 
     #[test]

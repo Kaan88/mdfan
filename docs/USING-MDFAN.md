@@ -18,6 +18,8 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 
 ## AI tuning
 
+> AI tuning is hidden for now, so **Configurations** has no button for it. This section describes how it works when shown.
+
 Open **Configurations → AI tuning** with a saved configuration the engine has confirmed. Choose **Run suite** once and leave the PC otherwise idle. The window starts and stops each workload automatically. It can be minimized. The top line shows which load is running and about how long is left, counting only the loads that will run. Escape, Back, another page, closing the window and using a Fan Control import ask first: **Keep running** is the default, and the suite keeps recording while the question is open. **Cancel suite** stops at once. Switching configurations from the tray also ends the run, and so does signing out or shutting down, without a question. If the window is in the background when the suite finishes or stops with an error, its taskbar button flashes. Use a normally launched window; workloads refuse elevation.
 
 | Phase | What runs |

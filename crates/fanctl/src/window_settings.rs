@@ -37,7 +37,7 @@ pub struct Preferences {
     pub tuning: Tuning,
 }
 
-/// What the AI tuning suite runs and for how long. A temperature limit of 0 is off: the CPU
+/// What the AI tuning suite and Tune fans run, and for how long. A temperature limit of 0 is off: the CPU
 /// and GPU already protect themselves, so mdfan only stops a run when the user asks it to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -51,11 +51,23 @@ pub struct Tuning {
     pub cooldown_seconds: u16,
     pub cpu_limit_c: u16,
     pub gpu_limit_c: u16,
+    /// Tune fans: fans are not slowed further once the CPU or the GPU reaches this. The file
+    /// leaves it out at its default.
+    #[serde(skip_serializing_if = "is_default_step_limit")]
+    pub step_limit_c: u16,
 }
 
 /// (minimum, maximum, step) of warm-up, measurement, cooldown, CPU limit and GPU limit.
 pub const TUNING_RANGES: [(u16, u16, u16); 5] =
     [(0, 600, 30), (60, 900, 30), (0, 300, 15), (70, 105, 5), (60, 95, 5)];
+
+/// The lowest and highest step limit of Tune fans. The engine ends every hold at 100 °C.
+pub const STEP_LIMITS: (u16, u16) = (70, 99);
+const DEFAULT_STEP_LIMIT: u16 = fanctl_core::cooling_map::DEFAULT_LIMIT_C as u16;
+
+fn is_default_step_limit(limit: &u16) -> bool {
+    *limit == DEFAULT_STEP_LIMIT
+}
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -69,6 +81,7 @@ impl Default for Tuning {
             cooldown_seconds: 30,
             cpu_limit_c: 0,
             gpu_limit_c: 0,
+            step_limit_c: DEFAULT_STEP_LIMIT,
         }
     }
 }
@@ -88,6 +101,7 @@ impl Tuning {
                 *value = (*value).clamp(min, max);
             }
         }
+        self.step_limit_c = self.step_limit_c.clamp(STEP_LIMITS.0, STEP_LIMITS.1);
         if !(self.rust_build || self.cpu_render || self.gpu_render || self.combined) {
             self.cpu_render = true;
         }

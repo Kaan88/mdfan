@@ -152,7 +152,7 @@ pub(super) fn check_limits(
     Ok(())
 }
 
-pub(super) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
+pub(in crate::app::configurations) const LOADS: [&str; 5] = ["Idle", "Rust build", "CPU render", "GPU render", "Combined"];
 pub(super) const NOISE: [&str; 4] = ["Unrated", "Quiet", "Audible", "Loud"];
 
 #[derive(Clone, Debug, Serialize)]

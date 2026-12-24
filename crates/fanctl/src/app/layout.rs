@@ -178,7 +178,7 @@ impl Layout {
         l.rail_rows = app.rail.layout(l.rail, &super::ui::rail_look(&app.pal, app.high_contrast));
         l.head = Rect::new(l.left, content.y, l.width, 50.0);
         if app.configurations_open() {
-            l.configurations = super::configurations::ConfigLayout::new(&l, app);
+            l.configurations = super::configurations::ConfigLayout::new(p, &l, app);
         } else {
             match app.page {
                 Page::Overview => l.overview(p, app),
@@ -822,7 +822,7 @@ impl Layout {
             T::SetupProfile => self.setup.profile,
             T::SetupTach => self.setup.tach,
             T::SetupCaseFan => self.setup.case_fan,
-            T::Tune(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            T::Tune(_) | T::TuneFans(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => self.configurations.rect_of(t),
             T::FanRow(i) => self.fan_rows.get(i).copied().unwrap_or_default(),
             T::Profile(i) => self.segs.get(i).copied().unwrap_or_default(),

@@ -1,5 +1,5 @@
-//! The question before something in this window ends a running AI tuning suite. The suite keeps
-//! recording while it is shown, and every way out except "Stop suite" keeps it running.
+//! The question before something in this window ends a running AI tuning suite or Tune fans. It
+//! keeps running while the question is shown, and every way out except the Stop button keeps it.
 
 use fanctl_core::fancontrol_import::Import;
 use mdshared_ui::controls::button::{self, Kind, Look};
@@ -19,6 +19,8 @@ pub(super) enum Leave {
     Page(Page),
     Close,
     Import(Box<Import>),
+    /// Apply the pending edits. Only Tune fans asks: its run goes on under the other pages.
+    Apply,
 }
 
 impl Leave {
@@ -33,12 +35,30 @@ impl Leave {
             Self::Import(_) => {
                 "Using the import opens Curves and stops the suite, and you would have to run it again. It keeps recording while you decide."
             }
+            Self::Apply => "Applying the edits stops the suite, and you would have to run it again.",
+        }
+    }
+
+    /// The same for Tune fans.
+    fn fans_text(&self) -> &'static str {
+        match self {
+            Self::Back | Self::Page(_) | Self::Import(_) => {
+                "The load that runs now has to be measured again. Finished loads are kept. You can use other pages without stopping it."
+            }
+            Self::Close => {
+                "Closing the window stops it. The load that runs now has to be measured again, and finished loads are kept. You can minimize the window instead."
+            }
+            Self::Apply => {
+                "Applying the edits changes the configuration that is being measured, so it stops. Finished loads are kept. You can apply the edits when it is done."
+            }
         }
     }
 }
 
 pub(super) struct Question {
     leave: Leave,
+    /// It is about Tune fans, not the AI tuning suite.
+    fans: bool,
     sheet: Sheet<T>,
     pressed: Armed<T>,
     hover: Option<T>,
@@ -66,15 +86,20 @@ impl Question {
         let card = self.sheet.card();
         overlay::draw_dialog_card(p, pal, card);
         let inner = card.inset(24.0);
-        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, "Stop the running suite?", pal.text, inner.w);
-        p.paragraph(Face::Ui, 13.0, inner.x, inner.y + 30.0, inner.w, self.leave.text(), pal.text);
+        let (title, text, stop_label) = if self.fans {
+            ("Stop Tune fans?", self.leave.fans_text(), "Stop")
+        } else {
+            ("Stop the running suite?", self.leave.text(), "Stop suite")
+        };
+        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, title, pal.text, inner.w);
+        p.paragraph(Face::Ui, 13.0, inner.x, inner.y + 30.0, inner.w, text, pal.text);
         let y = inner.bottom() - 30.0;
         let keep_w = button::width(p, "Keep running", Kind::Primary);
-        let stop_w = button::width(p, "Stop suite", Kind::Secondary);
+        let stop_w = button::width(p, stop_label, Kind::Secondary);
         let keep = Rect::new(inner.right() - keep_w, y, keep_w, 30.0);
         self.buttons = [keep, Rect::new(keep.x - 8.0 - stop_w, y, stop_w, 30.0)];
         for (target, rect, label, kind) in [
-            (T::LeaveStop, self.buttons[1], "Stop suite", Kind::Secondary),
+            (T::LeaveStop, self.buttons[1], stop_label, Kind::Secondary),
             (T::LeaveKeep, self.buttons[0], "Keep running", Kind::Primary),
         ] {
             app.focus.add_in(self.sheet.scope(), target);
@@ -91,13 +116,15 @@ impl Question {
 }
 
 impl FanApp {
-    /// Asks before `leave` ends a running suite. False when nothing records: go ahead.
+    /// Asks before `leave` ends a running suite or Tune fans. False when nothing runs: go ahead.
     pub(super) fn ask_to_leave(&mut self, leave: Leave) -> bool {
-        if !self.tuning_recording() {
+        let fans = self.tuning_fans();
+        if !self.tuning_recording() && !fans {
             return false;
         }
         // The rail may already show the page that was chosen.
-        self.rail.set_selected(configurations::RAIL_ID);
+        let shown = if self.configurations_open() { configurations::RAIL_ID } else { self.page.index() as u32 };
+        self.rail.set_selected(shown);
         if let Some(question) = &mut self.question {
             question.leave = leave;
             return true;
@@ -105,6 +132,7 @@ impl FanApp {
         self.let_go();
         self.question = Some(Question {
             leave,
+            fans,
             sheet: Sheet::open(&mut self.focus, T::LeaveScope, Some(T::LeaveKeep)),
             pressed: Armed::default(),
             hover: None,
@@ -122,9 +150,14 @@ impl FanApp {
         question.sheet.close(&mut self.focus);
         if stop {
             match question.leave {
+                Leave::Back if question.fans => self.leave_tune_fans(),
                 Leave::Back => self.leave_tuning(),
                 Leave::Page(page) => self.go_to_page(page),
                 Leave::Import(import) => self.accept_import(import.config),
+                Leave::Apply => {
+                    self.stop_tune_fans();
+                    self.do_apply();
+                }
                 Leave::Close => return true,
             }
         }

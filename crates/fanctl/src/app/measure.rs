@@ -97,6 +97,16 @@ impl FanApp {
         self.measure.board = Some(board.name);
     }
 
+    /// What is known about the fans of the board shown.
+    pub(super) fn calibrations(&self) -> &Calibrations {
+        &self.measure.stored
+    }
+
+    /// How many fans could be measured and are not yet.
+    pub(super) fn unmeasured(&self) -> usize {
+        self.measurable().into_iter().filter(|&i| self.measure.stored.fan(i).is_none()).count()
+    }
+
     fn store_measured(&mut self) {
         if let Some(root) = &self.measure.root
             && let Err(error) = self.measure.stored.save(root)
@@ -135,7 +145,7 @@ impl FanApp {
 
     /// Whether a new measurement may start now.
     fn may_measure(&self) -> bool {
-        !self.measuring() && self.view.controlling() && !self.identify_busy()
+        !self.measuring() && !self.tuning_fans() && self.view.controlling() && !self.identify_busy()
     }
 
     pub(super) fn measure_enabled(&self, t: T) -> bool {
@@ -175,6 +185,9 @@ impl FanApp {
                 n => format!(" · {n} waiting"),
             };
             return format!("Measuring {name} · {:.0}%{waiting}", active.run.progress() * 100.0);
+        }
+        if self.tuning_fans() {
+            return "Tune fans is running".into();
         }
         if !self.view.controlling() {
             return "Start or resume the engine to measure".into();

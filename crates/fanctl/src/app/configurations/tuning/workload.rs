@@ -19,7 +19,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Clone, Debug)]
-pub(super) enum Task {
+pub(in crate::app::configurations) enum Task {
     Idle,
     Rust(PathBuf),
     Render(PathBuf, &'static str),
@@ -41,7 +41,7 @@ impl Task {
     }
 }
 
-pub(super) fn unelevated() -> bool {
+pub(in crate::app::configurations) fn unelevated() -> bool {
     // SAFETY: query our own process token; only take ownership after a successful open.
     unsafe {
         let mut raw = std::ptr::null_mut();
@@ -65,7 +65,7 @@ pub(super) fn unelevated() -> bool {
 /// The programs a suite can use, as found on disk. Finding them scans folders, so the window
 /// keeps the result and looks again only when it opens, its loads change or a run starts.
 #[derive(Clone, Default)]
-pub(super) struct Tools {
+pub(in crate::app::configurations) struct Tools {
     pub rustc: Option<PathBuf>,
     pub blender: Option<PathBuf>,
 }
@@ -117,7 +117,7 @@ impl Tools {
     }
 }
 
-pub(super) fn find_tools() -> Tools {
+pub(in crate::app::configurations) fn find_tools() -> Tools {
     let rustc = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".rustup")))
@@ -142,9 +142,12 @@ pub(super) fn find_tools() -> Tools {
     Tools { rustc, blender }
 }
 
+/// A worker that reports nothing new for this long has stalled.
+const STALLED: Duration = Duration::from_secs(45);
+
 // The UI owns the only sender. Closing the window, cancellation or a stalled UI
 // stops the runner, independently of the next render or compiler invocation.
-pub(super) struct Worker {
+pub(in crate::app::configurations) struct Worker {
     cancel: Arc<AtomicBool>,
     heartbeat: Sender<Instant>,
     progress: Receiver<u64>,
@@ -180,14 +183,26 @@ impl Worker {
     }
 
     pub fn poll(&mut self) -> Option<u64> {
-        self.heartbeat.send(Instant::now()).ok()?;
+        self.check().ok()
+    }
+
+    /// The work finished so far, or why there will be no more. Each call also tells the worker
+    /// that the window is alive: without one for [`WATCHDOG`] it ends.
+    pub fn check(&mut self) -> Result<u64, &'static str> {
+        self.heartbeat
+            .send(Instant::now())
+            .map_err(|_| "The load ended early.")?;
         for count in self.progress.try_iter() {
             if count > self.count {
                 self.last = Instant::now();
                 self.count = count;
             }
         }
-        (self.last.elapsed() < Duration::from_secs(45)).then_some(self.count)
+        if self.last.elapsed() < STALLED {
+            Ok(self.count)
+        } else {
+            Err("The load finished no work for 45 seconds.")
+        }
     }
 }
 

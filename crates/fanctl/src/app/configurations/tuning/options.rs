@@ -24,7 +24,7 @@ pub(super) const PRESETS: [(&str, [u16; 3]); 3] = [
 
 impl Options {
     /// Idle is the baseline every comparison needs, so it always runs.
-    pub(super) fn load(&self, i: usize) -> bool {
+    pub(in crate::app::configurations) fn load(&self, i: usize) -> bool {
         [
             true,
             self.rust_build,
@@ -110,7 +110,7 @@ impl Options {
     }
 
     /// The options after this action, or `None` when it would change nothing.
-    pub(super) fn after(mut self, action: TuneAction) -> Option<Self> {
+    pub(in crate::app::configurations) fn after(mut self, action: TuneAction) -> Option<Self> {
         match action {
             TuneAction::Load(i) => self.flip(i),
             TuneAction::Less(i) => self.step(i, false),

@@ -6,7 +6,9 @@ pub mod calibration;
 pub mod config;
 pub mod configurations;
 pub mod control;
+pub mod cooling_map;
 pub mod fancontrol_import;
+pub mod generator;
 pub mod history;
 pub mod hold;
 #[cfg(windows)]

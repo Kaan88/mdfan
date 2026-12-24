@@ -21,6 +21,10 @@
   `PendingHeaders`, save its state and arm restoration before writing. Restore BIOS control on
   every exit path and clear the record only after an automatic-mode readback. Refuse manual
   writes while Fan Control runs and enforce a 50% minimum for pump headers.
+- Keep every limit of a hold (`MSG_HOLD`) in the engine, in `crates/fanctld/src/daemon.rs`: only a
+  header with a profile, the pump minimum, a lease that runs out, and an end whenever the fans are
+  given back, a temperature reading is missing or one reads 100 °C. Any program can post the
+  message, so never rely on its sender to end a hold or to stay within limits.
 - Keep the engine free of the UI toolkit, winit and fonts, keep dependencies few, and avoid
   per-tick allocation in the engine. Pin every `mdshared-*` crate at the same `rev` in the root
   `Cargo.toml` and in `mockups/Cargo.toml`, and follow the toolkit's `docs/PORTING.md`.
@@ -66,7 +70,7 @@ sparklines differ slightly on every run.
 | `crates/fanctl-engine` | Hardware-free curve, sensor, hysteresis and failsafe logic |
 | `crates/fanctld` | Engine process and tray, the `Board` interface, startup hand-back, restore policy, logon task (`task.rs`) and fake-board tests |
 | `crates/fanctl` | Window, status reader, updater, demo and headless screenshots (`shots.rs`). Follow the pinned toolkit's `docs/PORTING.md` |
-| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`) |
+| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`), and `hold`, which touches no hardware and asks the running engine instead |
 | `crates/fanctl-engine/examples/replay.rs` and `tools/parity_load.py` | Offline replay and reference-load tooling |
 | `installer/`, `tools/`, `.github/workflows/release.yml` | Inno Setup, version resources, installer and update manifest. See [docs/RELEASING.md](docs/RELEASING.md) |
 | `mockups/` | Standalone drawing reference for the window (`crates/fanctl/src/app/ui.rs` ports `mockups/src/ui.rs`); not a workspace member. See [mockups/README.md](mockups/README.md) |

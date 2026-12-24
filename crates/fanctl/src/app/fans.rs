@@ -174,7 +174,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
                 .status
                 .as_ref()
                 .filter(|_| controlling)
-                .map_or(0, |s| s.channels[i].identify);
+                .map_or(0, |s| s.channels[i].identify_seconds());
             let pending = app.identify_sent[i].is_some();
             let active = seconds > 0 || pending;
             let label = logic::identify_label(seconds, pending);

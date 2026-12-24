@@ -98,6 +98,8 @@ Restart the computer to recover a manual channel without a usable record.
   handover passed. Six paired LibreHardwareMonitor comparisons differed by at most
   0.25 °C for CPU, 1 °C for GPU and board inputs, and 3.34 RPM for fans.
   Sensor-loss injection was skipped. No pump was attached.
+- Holding a header at a fixed duty (`fanctl-poc hold`): built and unit-tested
+  against a fake board, not run on this board.
 
 ## Optional motherboard temperatures
 

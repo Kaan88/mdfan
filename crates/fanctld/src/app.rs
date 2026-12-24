@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::BoardIdentity;
 use fanctl_core::configurations::Name;
-use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, SHOW_UPDATE_ARG, SHOW_UPDATE_PROPERTY, WINDOW_EXE};
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_HOLD, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, SHOW_UPDATE_ARG, SHOW_UPDATE_PROPERTY, WINDOW_EXE, hold_duty};
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
@@ -344,6 +344,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
             request(Request::Identify(wparam));
 
         }
+        MSG_HOLD => request(Request::Hold(wparam, hold_duty(lparam))),
         MSG_PAUSE => request(Request::Pause),
         MSG_RESUME => request(Request::Resume),
         MSG_EXIT => quit("stopped by the uninstaller", Stop::Deliberate),
@@ -610,7 +611,7 @@ pub fn run() -> ExitCode {
     let taskbar_created = win::register_message("TaskbarCreated");
     TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
     // Not MSG_EXIT: only an elevated process may stop the engine that way.
-    win::allow_messages(hwnd, &[MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, taskbar_created]);
+    win::allow_messages(hwnd, &[MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, MSG_HOLD, taskbar_created]);
 
     let mut tray = Tray::new(hwnd);
     tray.add("mdfan · starting");

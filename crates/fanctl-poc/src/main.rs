@@ -5,8 +5,10 @@
 //! Phase 2: guarded writes — `set` (manual PWM for a bounded time, then
 //! restore to BIOS auto) and `release` (hand stuck channels back to the
 //! BIOS). The restore runs in a guard's Drop on every exit path.
+//! `hold` touches no hardware: it asks the running engine to hold a header (see `hold.rs`).
 
 mod control;
+mod hold;
 mod log;
 
 use std::io::{self, Write};
@@ -63,14 +65,22 @@ Usage:
                                           record temperatures and every channel's RPM, PWM
                                           and mode as CSV (read-only; default 1000 ms;
                                           runs fine next to Fan Control)
+  fanctl-poc hold <idx> <percent> [--for <seconds>]
+                                          ask the running mdfan engine to hold a header at
+                                          <percent> in place of its curve, show what the
+                                          engine reports, then give the header back to its
+                                          curve (Ctrl+C ends it early)
   fanctl-poc --help, -h                   this help
 
   idx       fan channel index (see fanctl-poc --once)
   percent   20-100; pump headers require 50-100
   duration  1-120 s, default 15 s
+  hold      percent 0-100 (the engine keeps a pump at 50 or more), 1-600 s, default 30 s
 
 Hardware access goes through PawnIO and must run as Administrator.
-set and release refuse to run while Fan Control (FanControl.exe) is running.";
+set and release refuse to run while Fan Control (FanControl.exe) is running.
+hold reads and writes no hardware itself, so it needs neither: the engine does the work,
+only for a header it controls, and ends the hold by itself if this program is closed.";
 
 /// Console control handler.
 /// Ctrl+C / Ctrl+Break: flag the main loops (checked every 50 ms) so the
@@ -107,6 +117,7 @@ enum Action {
     Set(control::SetRequest),
     Release(control::ChannelSelection),
     Log(log::LogRequest),
+    Hold(hold::HoldRequest),
 }
 
 fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, String> {
@@ -125,6 +136,7 @@ fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, Strin
         "set" => Ok(Action::Set(control::parse_set_args(&args[1..], identity.supported()?)?)),
         "release" => Ok(Action::Release(control::parse_release_args(&args[1..], identity.supported()?)?)),
         "log" => Ok(Action::Log(log::parse_log_args(&args[1..])?)),
+        "hold" => Ok(Action::Hold(hold::parse_hold_args(&args[1..], identity.supported()?)?)),
         other => Err(format!("unknown argument: {other}\n\n{HELP}")),
     }
 }
@@ -171,6 +183,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Action::Hold(request) = action {
+        // No hardware and no elevation: the engine does the work. A closed console ends
+        // this program at once, and the engine then ends the hold when its lease runs out.
+        unsafe {
+            SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+        return match hold::run_hold(board, request) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if !is_elevated() {
         eprintln!("fanctl-poc must be run as Administrator.");
         eprintln!("Hardware access goes through the PawnIO kernel driver, which requires elevation.");
@@ -219,7 +245,7 @@ fn main() -> ExitCode {
             detect_for_board(&dll, board)?
         };
         match action {
-            Action::Help => unreachable!("handled above"),
+            Action::Help | Action::Hold(_) => unreachable!("handled above"),
             Action::Status { once } => run_status(&dll, &isa_mutex, board, chip.as_ref(), once),
             Action::Set(request) => control::run_set(chip.as_ref(), &isa_mutex, board, request),
             Action::Release(selection) => control::run_release(chip.as_ref(), &isa_mutex, board, selection),
@@ -373,6 +399,11 @@ mod tests {
             parse_test_args(&["release".to_string(), "all".to_string()]),
             Ok(Action::Release(control::ChannelSelection::All))
         ));
+        assert!(matches!(
+            parse_test_args(&["hold".to_string(), "2".to_string(), "0".to_string()]),
+            Ok(Action::Hold(hold::HoldRequest { index: 2, percent: 0, seconds: hold::DEFAULT_SECONDS }))
+        ));
+        assert!(parse_test_args(&["hold".to_string(), "9".to_string(), "40".to_string()]).is_err());
         assert!(parse_test_args(&["set".to_string(), "9".to_string(), "40".to_string()]).is_err());
         assert!(parse_test_args(&["release".to_string(), "9".to_string()]).is_err());
     }

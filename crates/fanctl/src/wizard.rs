@@ -53,17 +53,17 @@ impl Wizard {
             return;
         }
         if let Some(reading) = reading
-            && (reading.identify > 0 || seconds.is_some())
+            && (reading.identify_seconds() > 0 || seconds.is_some())
         {
             let rpm = (reading.rpm_valid == 1).then_some(reading.rpm);
             let peak = peak.max(rpm);
-            if reading.identify == 0 {
+            if reading.identify_seconds() == 0 {
                 let tach = self.headers[self.index].has_tach
                     && (baseline.max(peak).is_some_and(|rpm| rpm > 0)
                         || logic::channel_of(&self.draft, self.index).is_some_and(|c| c.tach));
                 self.step = Step::Answer { tach };
             } else {
-                self.step = Step::Testing { until, baseline, peak, seconds: Some(reading.identify) };
+                self.step = Step::Testing { until, baseline, peak, seconds: Some(reading.identify_seconds()) };
             }
         }
     }

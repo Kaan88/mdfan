@@ -2,6 +2,10 @@
 
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
+## Unreleased
+
+- Add `fanctl-poc hold <index> <percent>`: the engine runs one fan at a fixed speed in place of its curve and returns it to the curve by itself, also when the command is closed. A pump stays at 50% or more. This is the first step of reworking AI tuning into fan calibration and measurement. See **Holding a fan** in the guide. Built and unit-tested, not run on hardware.
+
 ## 0.5.0 - 2026-12-24
 
 - Check for a new mdfan version from the tray once a day, also while the window is closed. The tray announces each version once and offers **Update available…** in its menu. It follows **Check for updates automatically**. Built and unit-tested, not run with an elevated engine.

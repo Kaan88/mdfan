@@ -118,7 +118,21 @@ If a fan starts and then slows to zero, check the lowest duty at which it keeps 
 
 ## Stall alerts
 
-A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. The zero-RPM timer excludes the configured spin-up interval. Five seconds of valid positive speed or a successful zero-duty command clear an active alert. A lower nonzero command by itself does not clear the warning. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
+A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. The zero-RPM timer excludes the configured spin-up interval. Five seconds of valid positive speed or a successful zero-duty command clear an active alert. A lower nonzero command by itself does not clear the warning. Pausing resets monitoring, and the header under Identify or a [hold](#holding-a-fan) is excluded meanwhile. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
+
+## Holding a fan
+
+A hold makes the engine run one header at a fixed duty in place of its curve. Fan calibration and measurement will build on it; the window does not use it yet. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc --once` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C.
+
+The engine keeps a hold within its own rules, whatever asks for it:
+
+- It holds only a header that has a profile, and only while it controls the fans.
+- A pump stays at 50% or more. The header's own minimum, Start and Stop settings do not apply to a hold.
+- A hold lasts ten seconds unless it is renewed, so it ends by itself when the program that asked for it is closed.
+- Pause, Fan Control, sleep and exit end every hold as the fans go back to the BIOS. A header that loses its profile loses its hold.
+- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and there was one when a hold began, or when either reads 100 °C, where every curve is at full duty. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing. The engine's status message and log say "Holds ended" with the reason.
+
+The curve keeps working unseen during a hold and takes over when it ends. If the fan then reads 0 RPM, the engine first runs it at full duty for two seconds, unless the curve wants it stopped. A fan without a speed reading gets the same restart when it was stopped before the hold or the hold ran it slower than before. A held header raises no stall alert. Identify on a held header runs as usual and returns to the hold.
 
 ## Managing curves and sensors
 

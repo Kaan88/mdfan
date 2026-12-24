@@ -116,7 +116,7 @@ version and mapping name for an incompatible layout and test the size, field off
 3. Prepare a config with appropriate profiles and floors for the verified header roles. Start the
    engine only after single-header control and restoration work. Verify the reported board,
    controls and roles in the window. Check pause, resume, and normal exit, including that the
-   fans return to BIOS auto. Verify Identify on a BIOS-controlled system header, loss and return of a sensor, Fan Control handover, and sleep/resume. End the engine from Task Manager while it controls a fan, start it again and check that the log reports the header "left manual by an earlier process; verified automatic control" before control resumes. Record mode readback after hand-back and any recovery needed. Keep the pump at 50% or higher. Separate the actual engine/installer results from fake-board test results in the board page.
+   fans return to BIOS auto. Verify Identify on a BIOS-controlled system header, loss and return of a sensor, Fan Control handover, and sleep/resume. Run `fanctl-poc hold <idx> 40` on a system header and check that its speed follows, that Ctrl+C and closing the terminal both return it to its curve, and that a fan held at 0% runs again afterwards. End the engine from Task Manager while it controls a fan, start it again and check that the log reports the header "left manual by an earlier process; verified automatic control" before control resumes. Record mode readback after hand-back and any recovery needed. Keep the pump at 50% or higher. Separate the actual engine/installer results from fake-board test results in the board page.
 
 ## Pull request checklist
 

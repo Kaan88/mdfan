@@ -78,6 +78,7 @@ The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to le
 | NVIDIA display driver reinstall (2026-12-17) | Owner verified monitoring on `e036b3f`: 189 consecutive ticks, two missing GPU samples, automatic recovery 2.266 s after the first miss, no controller or worker restart. Manual GPU control was off. |
 | Applying a curve edit to a running fan (2026-12-16) | Owner verified on `0370382` that the edit did not reapply the startup boost. Physical stop and timed restart still need verification on a fan that supports zero RPM. |
 | Identify and stall alerts | Built and unit-tested against a fake board, not run on hardware |
+| Holding a header at a fixed duty (`fanctl-poc hold`) and its end by lease, pause and restart from 0 RPM | Built and unit-tested against a fake board, not run on hardware |
 | Startup hand-back of recorded headers and the **Header recovery needed** state | Built and unit-tested, not run on hardware |
 | Recovery handshake after a failed PWM command write | Built and unit-tested, not run on hardware |
 | 250 ms snapshot deadline with a busy EC | Built and unit-tested, not run on hardware |

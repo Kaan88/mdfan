@@ -396,13 +396,14 @@ fn running_requires_clean_confirmed_status_and_stops_on_stall_or_switch() {
     app.tuning_shot(false);
     let original = app.status.unwrap();
     assert!(app.tune_ready().is_ok());
-    for mutation in 0..5 {
+    for mutation in 0..6 {
         let mut s = original;
         match mutation {
             0 => s.channels[1].stalled = 1,
             1 => s.channels[2].identify = 1,
             2 => s.config_revision = 0,
             3 => s.channels[0].manual = 0,
+            4 => s.channels[2].identify = fanctl_core::status::HELD,
             _ => s.channels[0].controlled = 0,
         }
         app.configurations.as_mut().unwrap().tuning.recording = Some(Recording::new(

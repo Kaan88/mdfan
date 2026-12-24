@@ -350,9 +350,10 @@ impl FanApp {
             return Err("Waiting for the engine to confirm the active configuration.");
         }
         if !(s.message().is_empty() || measure::gap_warning(s, &self.saved))
-            || s.channels.iter().any(|c| c.identify != 0 || c.stalled != 0)
+            || s.channels.iter().any(|c| c.identify_seconds() != 0 || c.held() || c.stalled != 0)
         {
-            return Err("Resolve engine warnings and finish Identify before recording.");
+            // A held fan is off its curve: what it does says nothing about the configuration.
+            return Err("Resolve engine warnings and finish Identify or a hold before recording.");
         }
         let mut controlled = false;
         for c in &self.saved.channels {

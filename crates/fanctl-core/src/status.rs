@@ -68,7 +68,9 @@ pub struct ChannelStatus {
     pub manual: u8,
     /// 1 when the config assigns a profile to this channel.
     pub controlled: u8,
-    /// Seconds left of an Identify run (the header at full speed), 0 when none.
+    /// Seconds left of an Identify run (the header at full speed) in the low bits, 0 when none,
+    /// and [`HELD`]. Read it through [`ChannelStatus::identify_seconds`] and
+    /// [`ChannelStatus::held`]. The flag uses a bit of v3 that was always zero.
     pub identify: u8,
     /// 1 when the engine detected a stall. This uses a zeroed reserved byte of v3.
     pub stalled: u8,
@@ -78,6 +80,25 @@ pub struct ChannelStatus {
     pub target_duty: f32,
     /// The duty written this tick, %; NaN when not controlled.
     pub applied_duty: f32,
+}
+
+/// Bit of [`ChannelStatus::identify`] set while a hold has this header: it runs at the held
+/// duty, or at full duty to restart after one, and not at its curve's
+/// (`MSG_HOLD` in [`control`](crate::control)).
+pub const HELD: u8 = 0x80;
+// The Identify countdown never reaches the flag's bit.
+const _: () = assert!(crate::control::IDENTIFY_SECONDS < HELD);
+
+impl ChannelStatus {
+    /// Seconds left of an Identify run, 0 when none.
+    pub fn identify_seconds(&self) -> u8 {
+        self.identify & !HELD
+    }
+
+    /// Whether a hold has this header.
+    pub fn held(&self) -> bool {
+        self.identify & HELD != 0
+    }
 }
 
 #[repr(C)]
@@ -287,6 +308,18 @@ mod tests {
         assert_eq!(read.channels[15].stalled, 1);
         assert_eq!(read.message(), "ok");
         assert_eq!(read.seq % 2, 0);
+    }
+
+    #[test]
+    fn the_hold_flag_shares_the_identify_byte_without_changing_its_seconds() {
+        let mut channel = StatusBlock::default().channels[0];
+        assert!(!channel.held());
+        channel.identify = crate::control::IDENTIFY_SECONDS;
+        assert_eq!((channel.identify_seconds(), channel.held()), (5, false));
+        channel.identify |= HELD;
+        assert_eq!((channel.identify_seconds(), channel.held()), (5, true));
+        channel.identify = HELD;
+        assert_eq!((channel.identify_seconds(), channel.held()), (0, true));
     }
 
     #[test]

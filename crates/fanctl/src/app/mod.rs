@@ -2841,7 +2841,7 @@ impl FanApp {
                 self.hist.push(slot, value);
             }
             for i in 0..CHANNEL_COUNT {
-                if block.channels[i].identify > 0
+                if block.channels[i].identify_seconds() > 0
                     || self.identify_sent[i].is_some_and(|at| now.duration_since(at) >= WAIT)
                 {
                     self.identify_sent[i] = None;

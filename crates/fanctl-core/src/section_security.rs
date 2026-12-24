@@ -1,5 +1,8 @@
 //! Validate the kernel object's security before using a named telemetry mapping.
-use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile};
+
+use crate::status::{SHM_NAME, StatusBlock, read_consistent};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, IsWellKnownSid,
@@ -38,6 +41,35 @@ pub unsafe fn trusted(handle: HANDLE) -> bool {
     });
     unsafe { LocalFree(descriptor) };
     valid
+}
+
+/// The engine's latest status block, through a mapping kept only for this read. `None` when
+/// no engine of this logon session publishes one, the section is not an administrator's or
+/// SYSTEM's, or the block could not be read between two writes.
+pub fn latest_status() -> Option<StatusBlock> {
+    let name: Vec<u16> = SHM_NAME.encode_utf16().chain([0]).collect();
+    // SAFETY: the name is NUL-terminated. The handle is closed below.
+    let map = unsafe { OpenFileMappingW(FILE_MAP_READ | READ_CONTROL_ACCESS, 0, name.as_ptr()) };
+    if map.is_null() {
+        return None;
+    }
+    // SAFETY: `map` is a live section handle opened with READ_CONTROL.
+    let status = if unsafe { trusted(map) } {
+        // SAFETY: a read-only view of a full block of the engine's section, unmapped below.
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, size_of::<StatusBlock>()) };
+        if view.Value.is_null() {
+            None
+        } else {
+            // SAFETY: the view is page-aligned and readable for a full block.
+            let block = unsafe { read_consistent(view.Value.cast()) };
+            unsafe { UnmapViewOfFile(view) };
+            block
+        }
+    } else {
+        None
+    };
+    unsafe { CloseHandle(map) };
+    status
 }
 
 #[cfg(test)]

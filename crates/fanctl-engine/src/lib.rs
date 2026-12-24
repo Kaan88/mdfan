@@ -59,6 +59,10 @@ pub struct ChannelCommand {
     /// held graph can still change its output after edits to the minimum.
     /// The daemon compares applied duty against the last hardware command.
     pub write: bool,
+    /// The duty is the failsafe's full duty, not the curve's: the profile's temperature input
+    /// is missing or, for a curve other than a graph, at the critical temperature. The daemon
+    /// lets no hold stand in for it.
+    pub failsafe: bool,
 }
 
 /// One tick's results, reused by the engine every tick (no per-tick allocation).
@@ -80,7 +84,9 @@ pub struct TickOutput {
 /// Intel's TjMax and the same value CoolerControl uses for a missing temperature, so every
 /// curve reaches full duty exactly where the emergency path lands.
 /// TODO(verify): confirm 100 °C is also the right failsafe temperature for the GPU core.
-const CRITICAL_TEMP: f64 = 100.0;
+/// The daemon ends a hold at the same temperature, so a held header is back on its curve
+/// where the curve is at full duty.
+pub const CRITICAL_TEMP: f64 = 100.0;
 const MAX_DUTY_VALUE: u8 = 100;
 
 /// One configured profile, prepared for the engine: the curve normalised (sorted, monotonic,
@@ -528,6 +534,13 @@ impl Engine {
         })
     }
 
+    /// Whether a built-in source (0 the CPU package, 1 the GPU core) counts as missing as of
+    /// the last tick: no reading for longer than the grace, or not back without a gap for
+    /// [`RECOVERY_SECONDS`] yet. Its profiles are at full duty meanwhile.
+    pub fn source_missing(&self, slot: usize) -> bool {
+        self.failsafe.get(slot).copied().unwrap_or(true)
+    }
+
     /// The daemon supplies a fresh restricted-worker snapshot before each tick.
     pub fn set_files(&mut self, files: [Option<f32>; 16]) {
         self.files = files;
@@ -620,7 +633,7 @@ impl Engine {
                 let applied = Self::apply_limits(channel, stepped, now_secs);
                 *out = ChannelCommand {
                     controlled: true, target_duty: Some(f32::from(duty)), applied_duty: Some(applied),
-                    write: prev != Some(applied),
+                    write: prev != Some(applied), failsafe: false,
                 };
             }
         }
@@ -666,6 +679,7 @@ impl Engine {
         channel.last_written = Some(MAX_DUTY_VALUE);
         ChannelCommand {
             controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
+            failsafe: true,
         }
     }
 
@@ -734,6 +748,7 @@ impl Engine {
             target_duty: target_duty.map(f32::from),
             applied_duty: applied,
             write: data.duty.is_some(),
+            failsafe: false,
         }
     }
 }

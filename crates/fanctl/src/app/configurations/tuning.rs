@@ -1,5 +1,5 @@
 //! In-memory measurements and a clipboard-only exchange with the user's assistant.
-mod awake;
+pub(super) mod awake;
 mod hold;
 mod measure;
 mod options;
@@ -7,7 +7,7 @@ mod proposal;
 #[cfg(test)]
 mod tests;
 mod view;
-mod workload;
+pub(super) mod workload;
 
 use super::{FanApp, Manager, Name, T};
 use crate::logic::EngineView;
@@ -15,7 +15,8 @@ use fanctl_core::board::BoardDescription;
 use fanctl_core::config::named_revision;
 pub(in crate::app) use hold::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
 use mdshared_ui::platform;
-use measure::{LOADS, NOISE, Recording, Report};
+pub(super) use measure::LOADS;
+use measure::{NOISE, Recording, Report};
 use proposal::Preview;
 use std::collections::VecDeque;
 pub(super) use view::{draw, layout};

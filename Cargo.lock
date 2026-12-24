@@ -776,6 +776,8 @@ dependencies = [
  "embed-resource",
  "fanctl-core",
  "fanctl-hw",
+ "serde",
+ "serde_json",
  "windows-sys 0.101.0",
 ]
 

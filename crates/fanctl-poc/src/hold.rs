@@ -7,7 +7,6 @@
 //! without elevation their messages take the same way as the window's. When a command is killed
 //! instead of ended, the engine ends its holds by itself once their lease runs out.
 
-use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -17,10 +16,12 @@ use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, HOLD_SECONDS, MSG_HOLD
 use fanctl_core::hold::{Renewal, ended, refusal};
 use fanctl_core::section_security::latest_status;
 use fanctl_core::status::StatusBlock;
+use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::CTRL_C_PRESSED;
+use crate::report::{Answer, Out, degrees, tenth};
 
 /// Default `--for` duration of `hold` (seconds).
 pub const DEFAULT_SECONDS: u64 = 30;
@@ -33,6 +34,9 @@ const TAKEN_WITHIN: Duration = Duration::from_secs(HOLD_SECONDS as u64);
 const FOLLOW_END: Duration = Duration::from_secs(12);
 /// No status for this long: the engine is gone.
 const STATUS_WITHIN: Duration = Duration::from_secs(8);
+/// A status that stays the same for this long, three of the longest poll intervals: the engine
+/// hangs, or it is gone and the window still keeps its last status readable.
+const TICK_WITHIN: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
 /// The holds a command keeps with the running engine, and the engine's ticks.
@@ -42,6 +46,7 @@ pub struct Session {
     renewals: [Renewal; CHANNEL_COUNT],
     tick: Option<u64>,
     status_at: Instant,
+    tick_at: Instant,
 }
 
 impl Session {
@@ -53,7 +58,8 @@ impl Session {
         if window.is_null() {
             return Err("the mdfan engine is not running. Start it, then run this again.".into());
         }
-        Ok(Self { window, want: [None; CHANNEL_COUNT], renewals: [Renewal::default(); CHANNEL_COUNT], tick: None, status_at: Instant::now() })
+        let now = Instant::now();
+        Ok(Self { window, want: [None; CHANNEL_COUNT], renewals: [Renewal::default(); CHANNEL_COUNT], tick: None, status_at: now, tick_at: now })
     }
 
     fn post(&self, index: usize, lparam: isize) -> Result<(), String> {
@@ -92,11 +98,14 @@ impl Session {
         Ok(())
     }
 
-    /// Ends every hold of this session. An engine that is gone has ended them already.
-    pub fn end_all(&mut self) {
+    /// Ends every hold of this session. False when the engine could not be asked: one that is
+    /// gone has ended them already.
+    pub fn end_all(&mut self) -> bool {
+        let mut asked = true;
         for index in 0..CHANNEL_COUNT {
-            let _ = self.set(index, None);
+            asked &= self.set(index, None).is_ok();
         }
+        asked
     }
 
     /// Waits for the engine's next tick, keeping the holds renewed. `Ok(None)` when Ctrl+C
@@ -113,7 +122,11 @@ impl Session {
                     self.status_at = now;
                     if self.tick != Some(block.tick) {
                         self.tick = Some(block.tick);
+                        self.tick_at = now;
                         return Ok(Some(block));
+                    }
+                    if now.duration_since(self.tick_at) >= TICK_WITHIN {
+                        return Err("the engine no longer updates its status. It may have stopped.".into());
                     }
                 }
                 None if now.duration_since(self.status_at) >= STATUS_WITHIN => {
@@ -156,7 +169,7 @@ pub struct HoldRequest {
 
 /// Parse and validate `hold <idx> <percent> [--for <seconds>]`.
 pub fn parse_hold_args(args: &[String], board: &BoardDescription) -> Result<HoldRequest, String> {
-    let usage = "usage: fanctl-poc hold <idx> <percent> [--for <seconds>]  \
+    let usage = "usage: fanctl-poc hold <idx> <percent> [--for <seconds>] [--json]  \
                  (percent 0-100, duration 1-600 s, default 30 s)";
     let (index, percent, rest) = match args {
         [index, percent, rest @ ..] => (index, percent, rest),
@@ -190,7 +203,6 @@ pub fn parse_index(text: &str, board: &BoardDescription, usage: &str) -> Result<
 pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> String {
     let channel = &block.channels[index];
     let percent = |value: f32| if value.is_finite() { format!("{value:.0}%") } else { "-".into() };
-    let temp = |value: f32| if value.is_finite() { format!("{value:.0}°C") } else { "-".into() };
     let state = match (channel.held(), channel.identify_seconds()) {
         (_, seconds) if seconds > 0 => "identify",
         (true, _) => "held",
@@ -201,33 +213,49 @@ pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> St
         "t+{seconds:>3}s  {header}  {state:<8}  applied {:>4}  curve {:>4}  {rpm:>5} rpm  CPU {}  GPU {}",
         percent(channel.applied_duty),
         percent(channel.target_duty),
-        temp(block.cpu_package),
-        temp(block.gpu_core),
+        degrees(block.cpu_package),
+        degrees(block.gpu_core),
     )
 }
 
+/// What a held header does, as JSON.
+fn reading(block: &StatusBlock, index: usize) -> Value {
+    let channel = &block.channels[index];
+    json!({
+        "applied_duty": tenth(channel.applied_duty),
+        "curve_duty": tenth(channel.target_duty),
+        "rpm": (channel.rpm_valid == 1).then_some(channel.rpm),
+        "cpu": tenth(block.cpu_package),
+        "gpu": tenth(block.gpu_core),
+    })
+}
+
 /// `hold`: post, renew, report, end.
-pub fn run_hold(board: &BoardDescription, request: HoldRequest) -> Result<ExitCode, String> {
+pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Result<Answer, String> {
     let HoldRequest { index, percent, seconds } = request;
     let header = board.headers[index];
     let mut session = Session::open()?;
-    println!("Asking the mdfan engine to hold {} (index {index}) at {percent}% for {seconds} s. Ctrl+C ends it.", header.name);
+    out.line(format!("Asking the mdfan engine to hold {} (index {index}) at {percent}% for {seconds} s. Ctrl+C ends it.", header.name));
     if percent < header.min_duty() {
-        println!("{} can drive a pump: the engine keeps a pump at {}% or more.", header.name, header.min_duty());
+        out.line(format!("{} can drive a pump: the engine keeps a pump at {}% or more.", header.name, header.min_duty()));
     }
     session.set(index, Some(percent))?;
     let started = Instant::now();
     let until = started + Duration::from_secs(seconds);
     let mut taken = false;
     let mut last = None;
+    let mut last_held = None;
     let outcome: Result<(), String> = loop {
         let Some(block) = session.next_tick(Some(until))? else {
             break if taken { Ok(()) } else { Err(last.as_ref().map_or_else(
                 || "the engine published no status in time.".to_string(),
                 |block| refusal(block, index, header.name))) };
         };
-        println!("{}", line(started.elapsed().as_secs(), header.name, &block, index));
+        out.line(line(started.elapsed().as_secs(), header.name, &block, index));
         let held = block.channels[index].held();
+        if held {
+            last_held = Some(reading(&block, index));
+        }
         if taken && !held {
             break Err(ended(&block));
         }
@@ -239,22 +267,35 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest) -> Result<ExitCo
     };
     // End it whatever happened: an engine that never took the hold ignores this.
     let asked = session.set(index, None);
+    let interrupted = CTRL_C_PRESSED.load(Ordering::Relaxed);
+    let mut released = None;
     if taken && outcome.is_ok() && asked.is_ok() {
         // Ctrl+C ended the hold, not the wish to see it end.
         CTRL_C_PRESSED.store(false, Ordering::Relaxed);
-        if session.released(&[index], |block| println!("{}", line(started.elapsed().as_secs(), header.name, block, index))) {
-            println!("{} is back on its curve.", header.name);
+        let over = session.released(&[index], |block| out.line(line(started.elapsed().as_secs(), header.name, block, index)));
+        if over {
+            out.line(format!("{} is back on its curve.", header.name));
         } else {
-            println!("{} still reports the hold. The engine ends it within {HOLD_SECONDS} s by itself.", header.name);
+            out.line(format!("{} still reports the hold. The engine ends it within {HOLD_SECONDS} s by itself.", header.name));
         }
+        released = Some(over);
     }
-    match outcome {
-        Ok(()) => Ok(ExitCode::SUCCESS),
+    let data = json!({
+        "header": { "index": index, "name": header.name },
+        "percent": percent,
+        "seconds": seconds,
+        "held": taken,
+        "interrupted": interrupted,
+        "released": released,
+        "reading": last_held,
+    });
+    Ok(match outcome {
+        Ok(()) => Answer::ok(data),
         Err(why) => {
-            eprintln!("error: {why}");
-            Ok(ExitCode::FAILURE)
+            out.error(&why);
+            Answer::failed(why, data)
         }
-    }
+    })
 }
 
 #[cfg(test)]

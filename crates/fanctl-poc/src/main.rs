@@ -5,14 +5,23 @@
 //! Phase 2: guarded writes — `set` (manual PWM for a bounded time, then
 //! restore to BIOS auto) and `release` (hand stuck channels back to the
 //! BIOS). The restore runs in a guard's Drop on every exit path.
-//! `hold` touches no hardware: it asks the running engine to hold a header (see `hold.rs`).
+//! `hold`, `calibrate` and `map` touch no hardware: they ask the running engine to hold headers
+//! (see `hold.rs`). `engine`, `maps`, `presets` and `validate` read what is published or stored,
+//! and `presets --save` adds configurations. All of these answer in JSON with `--json` (see
+//! `report.rs`).
 
 mod calibrate;
 mod control;
+mod engine;
 mod hold;
 mod log;
+mod map;
+mod presets;
+mod report;
+mod validate;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -49,7 +58,8 @@ static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 /// Set while nothing is pending a restore; cleared by the restore guard when a
 /// restore becomes pending and set again once the restore ran. The console
 /// control handler waits on this for CTRL_CLOSE_EVENT so Windows does not kill
-/// the process before the restore finished.
+/// the process before the restore finished. A `map` run clears it too, until its holds are
+/// ended and its map is stored.
 static RESTORE_DONE: AtomicBool = AtomicBool::new(true);
 
 const HELP: &str = "\
@@ -74,18 +84,36 @@ Usage:
   fanctl-poc calibrate <idx>|all          measure a fan through holds of the running engine:
                                           top speed, the lowest duty it keeps turning at and
                                           the duty that starts it; stored for the window
+  fanctl-poc engine                       what the running mdfan engine reports: state,
+                                          temperatures and every header
+  fanctl-poc map <load name> [--limit <°C>]
+                                          measure where the temperatures settle at each fan
+                                          speed under a load. Start the load yourself and keep
+                                          it running evenly until the end: this program never
+                                          starts one. Stored under the name
+  fanctl-poc maps                         the stored maps and what each group of fans does
+  fanctl-poc presets [--save]             build Silent, Balanced and Cool from the active
+                                          configuration, the calibrations and the maps. --save
+                                          stores them under free names and switches nothing
+  fanctl-poc validate <file.toml>         check a configuration for this board and list every
+                                          problem; the file is only read
   fanctl-poc --help, -h                   this help
 
   idx       fan channel index (see fanctl-poc --once)
   percent   20-100; pump headers require 50-100
   duration  1-120 s, default 15 s
   hold      percent 0-100 (the engine keeps a pump at 50 or more), 1-600 s, default 30 s
+  limit     50-99 °C, default 90: a group is not slowed further once the CPU or GPU reaches it
+  --json    for hold, calibrate, engine, map, maps, presets and validate: stdout carries one
+            JSON document at the end, with schema, command, ok and, on failure, error.
+            Progress goes to stderr. The exit code is 0 only when ok is true
 
 Hardware access goes through PawnIO and must run as Administrator.
 set and release refuse to run while Fan Control (FanControl.exe) is running.
-hold and calibrate read and write no hardware themselves, so they need neither: the engine
-does the work, only for a header it controls, and ends a hold by itself if this program is
-closed. calibrate never runs a pump header below 50%.";
+hold, calibrate and map read and write no hardware themselves, so they need neither: the
+engine does the work, only for a header it controls, and ends a hold by itself if this program
+is closed. calibrate and map never run a pump header below 50%. engine, maps, presets and
+validate need neither, too.";
 
 /// Console control handler.
 /// Ctrl+C / Ctrl+Break: flag the main loops (checked every 50 ms) so the
@@ -124,6 +152,24 @@ enum Action {
     Log(log::LogRequest),
     Hold(hold::HoldRequest),
     Calibrate(calibrate::Selection),
+    Engine,
+    Map(map::MapRequest),
+    Maps,
+    Presets { save: bool },
+    Validate(PathBuf),
+}
+
+/// The commands that answer in JSON with `--json`. None of them touches hardware.
+const JSON_COMMANDS: [&str; 7] = ["hold", "calibrate", "engine", "map", "maps", "presets", "validate"];
+
+/// Takes `--json` out of the arguments of a command that knows it, and says whether it was there.
+fn take_json(args: &mut Vec<String>) -> bool {
+    if !args.first().is_some_and(|command| JSON_COMMANDS.contains(&command.as_str())) {
+        return false;
+    }
+    let count = args.len();
+    args.retain(|arg| arg != "--json");
+    args.len() < count
 }
 
 fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, String> {
@@ -144,6 +190,12 @@ fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, Strin
         "log" => Ok(Action::Log(log::parse_log_args(&args[1..])?)),
         "hold" => Ok(Action::Hold(hold::parse_hold_args(&args[1..], identity.supported()?)?)),
         "calibrate" => Ok(Action::Calibrate(calibrate::parse_calibrate_args(&args[1..], identity.supported()?)?)),
+        "engine" | "maps" if args.len() > 1 => Err(format!("unexpected argument {:?}: usage: fanctl-poc {first} [--json]", args[1])),
+        "engine" => Ok(Action::Engine),
+        "maps" => Ok(Action::Maps),
+        "map" => Ok(Action::Map(map::parse_map_args(&args[1..])?)),
+        "presets" => Ok(Action::Presets { save: presets::parse_presets_args(&args[1..])? }),
+        "validate" => Ok(Action::Validate(validate::parse_validate_args(&args[1..])?)),
         other => Err(format!("unknown argument: {other}\n\n{HELP}")),
     }
 }
@@ -170,14 +222,13 @@ fn is_elevated() -> bool {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let out = report::Out { json: take_json(&mut args) };
+    let command = args.first().cloned().unwrap_or_default();
     let identity = BoardIdentity::read();
     let action = match parse_args(&args, &identity) {
         Ok(action) => action,
-        Err(message) => {
-            eprintln!("error: {message}");
-            return ExitCode::FAILURE;
-        }
+        Err(message) => return report::finish(&command, out, Err(message)),
     };
     if let Action::Help = action {
         println!("{HELP}");
@@ -185,29 +236,28 @@ fn main() -> ExitCode {
     }
     let board = match identity.supported() {
         Ok(board) => board,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return report::finish(&command, out, Err(error)),
     };
-    if let Action::Hold(_) | Action::Calibrate(_) = action {
-        // No hardware and no elevation: the engine does the work. A closed console ends
-        // this program at once, and the engine then ends the hold when its lease runs out.
+    if let Action::Hold(_) | Action::Calibrate(_) | Action::Map(_) = action {
+        // A closed console ends `hold` and `calibrate` at once, and the engine then ends their
+        // holds when the lease runs out. `map` has a few seconds to store what it has.
         unsafe {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         }
-        let result = match action {
-            Action::Hold(request) => hold::run_hold(board, request),
-            Action::Calibrate(selection) => calibrate::run_calibrate(board, selection),
-            _ => unreachable!("matched above"),
-        };
-        return match result {
-            Ok(code) => code,
-            Err(message) => {
-                eprintln!("error: {message}");
-                ExitCode::FAILURE
-            }
-        };
+    }
+    // No hardware and no elevation: the engine does the work, or files are read.
+    let answer = match &action {
+        Action::Hold(request) => Some(hold::run_hold(board, *request, out)),
+        Action::Calibrate(selection) => Some(calibrate::run_calibrate(board, *selection, out)),
+        Action::Engine => Some(engine::run_engine(board, out)),
+        Action::Map(request) => Some(map::run_map(board, request, out)),
+        Action::Maps => Some(map::run_maps(board, out)),
+        Action::Presets { save } => Some(presets::run_presets(board, *save, out)),
+        Action::Validate(path) => Some(validate::run_validate(board, path, out)),
+        Action::Help | Action::Status { .. } | Action::Set(_) | Action::Release(_) | Action::Log(_) => None,
+    };
+    if let Some(answer) = answer {
+        return report::finish(&command, out, answer);
     }
     if !is_elevated() {
         eprintln!("fanctl-poc must be run as Administrator.");
@@ -257,7 +307,8 @@ fn main() -> ExitCode {
             detect_for_board(&dll, board)?
         };
         match action {
-            Action::Help | Action::Hold(_) | Action::Calibrate(_) => unreachable!("handled above"),
+            Action::Help | Action::Hold(_) | Action::Calibrate(_) | Action::Engine | Action::Map(_) | Action::Maps
+            | Action::Presets { .. } | Action::Validate(_) => unreachable!("handled above"),
             Action::Status { once } => run_status(&dll, &isa_mutex, board, chip.as_ref(), once),
             Action::Set(request) => control::run_set(chip.as_ref(), &isa_mutex, board, request),
             Action::Release(selection) => control::run_release(chip.as_ref(), &isa_mutex, board, selection),

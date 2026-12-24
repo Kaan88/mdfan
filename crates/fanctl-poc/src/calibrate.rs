@@ -3,7 +3,6 @@
 //!
 //! Like `hold`, it reads and writes no hardware itself and needs no elevation.
 
-use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -12,13 +11,16 @@ use fanctl_core::calibration::{Calibrations, Fan, Next, Run};
 use fanctl_core::config::Config;
 use fanctl_core::configurations::Configurations;
 use fanctl_core::status::StatusBlock;
+use serde_json::{Value, json};
 
 use crate::CTRL_C_PRESSED;
+use crate::engine::active;
 use crate::hold::{Session, line, parse_index};
+use crate::report::{Answer, Out};
 
-const USAGE: &str = "usage: fanctl-poc calibrate <idx>|all";
+const USAGE: &str = "usage: fanctl-poc calibrate <idx>|all [--json]";
 /// How long the first status of the engine is waited for.
-const FIRST_STATUS: Duration = Duration::from_secs(8);
+pub const FIRST_STATUS: Duration = Duration::from_secs(8);
 
 /// Which headers to calibrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,9 +42,7 @@ pub fn parse_calibrate_args(args: &[String], board: &BoardDescription) -> Result
 /// The configuration the engine runs, for each header's speed signal and pump role. `None`
 /// when it cannot be read: the board's own description is used then.
 fn active_config(board: &BoardDescription) -> Option<Config> {
-    let configurations = Configurations::for_user().ok()?;
-    let name = configurations.active().ok()?;
-    configurations.load(&name, Some(board)).ok()
+    active(board).ok().map(|(_, config)| config)
 }
 
 /// The headers `selection` names, with the reason a header named alone cannot be measured.
@@ -73,12 +73,27 @@ pub fn summary(fan: &Fan) -> String {
     format!("{}: top speed {} rpm, runs from {}% ({} rpm), {start}.", fan.header, fan.max_rpm, fan.min_duty, fan.min_rpm)
 }
 
+/// What a calibration found, as JSON.
+pub fn fan_json(fan: &Fan) -> Value {
+    json!({
+        "index": fan.index,
+        "header": fan.header,
+        "max_rpm": fan.max_rpm,
+        "min_duty": fan.min_duty,
+        "min_rpm": fan.min_rpm,
+        "stops": fan.stops,
+        "start_duty": fan.start_duty,
+        "table": fan.table.iter().map(|(duty, rpm)| json!({ "duty": duty, "rpm": rpm })).collect::<Vec<_>>(),
+        "unix_s": fan.unix_s,
+    })
+}
+
 /// One header's run. `Ok(None)` when Ctrl+C ended it.
-fn calibrate_one(session: &mut Session, board: &BoardDescription, config: Option<&Config>, index: usize) -> Result<Option<Fan>, String> {
+fn calibrate_one(session: &mut Session, board: &BoardDescription, config: Option<&Config>, index: usize, out: Out) -> Result<Option<Fan>, String> {
     let header = board.headers[index];
     let channel = config.and_then(|config| config.channels.iter().find(|channel| usize::from(channel.index) == index));
     let mut run = Run::new(index, header, channel)?;
-    println!("Calibrating {} (index {index}). Ctrl+C ends it.", header.name);
+    out.line(format!("Calibrating {} (index {index}). Ctrl+C ends it.", header.name));
     session.set(index, Some(run.duty()))?;
     let started = Instant::now();
     let outcome = loop {
@@ -88,7 +103,7 @@ fn calibrate_one(session: &mut Session, board: &BoardDescription, config: Option
             Err(why) => break Err(why),
         };
         let next = run.tick(&block);
-        println!("{}  {}", line(started.elapsed().as_secs(), header.name, &block, index), run.stage());
+        out.line(format!("{}  {}", line(started.elapsed().as_secs(), header.name, &block, index), run.stage()));
         match next {
             Next::Hold(duty) => {
                 if let Err(why) = session.set(index, Some(duty)) {
@@ -101,7 +116,7 @@ fn calibrate_one(session: &mut Session, board: &BoardDescription, config: Option
     };
     let interrupted = CTRL_C_PRESSED.swap(false, Ordering::Relaxed);
     if session.set(index, None).is_ok() && !session.released(&[index], |_| {}) {
-        println!("{} still reports the hold. The engine ends it by itself within seconds.", header.name);
+        out.line(format!("{} still reports the hold. The engine ends it by itself within seconds.", header.name));
     }
     if interrupted {
         CTRL_C_PRESSED.store(true, Ordering::Relaxed);
@@ -110,7 +125,7 @@ fn calibrate_one(session: &mut Session, board: &BoardDescription, config: Option
 }
 
 /// `calibrate`: one run per header, each stored as soon as it is done.
-pub fn run_calibrate(board: &BoardDescription, selection: Selection) -> Result<ExitCode, String> {
+pub fn run_calibrate(board: &BoardDescription, selection: Selection, out: Out) -> Result<Answer, String> {
     let mut session = Session::open()?;
     let config = active_config(board);
     let block = session.next_tick(Some(Instant::now() + FIRST_STATUS))?
@@ -118,27 +133,41 @@ pub fn run_calibrate(board: &BoardDescription, selection: Selection) -> Result<E
     let indices = headers_to_measure(selection, board, config.as_ref(), &block)?;
     let root = Configurations::for_user().map_err(|error| error.to_string())?.root().to_path_buf();
     let mut stored = Calibrations::load(&root, board).map_err(|error| format!("the stored calibrations could not be read: {error}"))?;
-    println!("A run takes about two minutes a fan: full speed, down in steps until it stops, then up until it starts.");
-    println!("Keep the PC idle. The fan's curve is off meanwhile; the engine ends the run at 100 °C.");
-    let mut failed = false;
+    out.line("A run takes about two minutes a fan: full speed, down in steps until it stops, then up until it starts.");
+    out.line("Keep the PC idle. The fan's curve is off meanwhile; the engine ends the run at 100 °C.");
+    let mut fans = Vec::new();
+    let mut failed = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut interrupted = false;
     for index in indices {
-        match calibrate_one(&mut session, board, config.as_ref(), index) {
+        match calibrate_one(&mut session, board, config.as_ref(), index, out) {
             Ok(Some(fan)) => {
-                println!("{}", summary(&fan));
+                out.line(summary(&fan));
+                fans.push(fan_json(&fan));
                 stored.set(fan);
-                stored.save(&root).map_err(|error| format!("the calibration could not be stored: {error}"))?;
+                if let Err(error) = stored.save(&root) {
+                    let why = format!("the calibration could not be stored: {error}");
+                    out.error(&why);
+                    errors.push(why);
+                    break;
+                }
             }
             Ok(None) => {
-                println!("Stopped. {} is not measured.", board.headers[index].name);
-                return Ok(ExitCode::FAILURE);
+                let why = format!("Stopped. {} is not measured.", board.headers[index].name);
+                out.line(&why);
+                errors.push(why);
+                interrupted = true;
+                break;
             }
             Err(why) => {
-                eprintln!("error: {why}");
-                failed = true;
+                out.error(&why);
+                failed.push(json!({ "index": index, "header": board.headers[index].name, "error": why }));
+                errors.push(why);
             }
         }
     }
-    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    let data = json!({ "fans": fans, "failed": failed, "interrupted": interrupted });
+    Ok(if errors.is_empty() { Answer::ok(data) } else { Answer::failed(errors.join(" "), data) })
 }
 
 #[cfg(test)]

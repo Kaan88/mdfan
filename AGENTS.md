@@ -33,12 +33,13 @@
   Cite upstream files in source comments and list ports in [NOTICE.md](NOTICE.md).
 - Describe verification precisely. Use “built and unit-tested, not run on hardware” when the board
   owner has yet to run the change.
-- Keep **AI tuning** accurate when changing curves, sensors, header roles, response behavior,
-  telemetry, workloads or safety limits. Review `crates/fanctl/src/app/configurations/tuning/`
-  (especially `proposal.rs`, `measure.rs` and `tests.rs`) and the [guide](docs/USING-MDFAN.md#ai-tuning).
-  Share limits between prompt and validator. Explicitly classify new fields and variants, allow-list
-  exported data, and keep new outputs locked until reviewed. Extend prompt-to-preview tests with
-  real board defaults, privacy checks and invalid edits. Run `cargo test -p fanctl -- tuning::tests`.
+- Keep **Tune fans** right when changing curves, sensors, header roles, response behavior, status
+  fields, loads or safety limits. Review the generator (`crates/fanctl-core/src/generator.rs`),
+  which must return only configurations that are valid for the board, keep pump and fan minimums
+  and leave fans it did not measure alone, and the [guide](docs/USING-MDFAN.md#tune-fans). Every
+  way out of a run must end its holds and its load.
+- The JSON of `fanctl-poc` (`report.rs`) is an interface for scripts. Raise `SCHEMA` when a field
+  changes its meaning or goes away.
 - Add a line for every user-visible change under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md),
   with the issue number when there is one. Releases publish their section as the release notes.
 - Keep docs, screenshots and examples neutral: no personal names, user names, local paths or
@@ -70,8 +71,9 @@ sparklines differ slightly on every run.
 | `crates/fanctl-engine` | Hardware-free curve, sensor, hysteresis and failsafe logic |
 | `crates/fanctld` | Engine process and tray, the `Board` interface, startup hand-back, restore policy, logon task (`task.rs`) and fake-board tests |
 | `crates/fanctl` | Window, status reader, updater, demo and headless screenshots (`shots.rs`). Follow the pinned toolkit's `docs/PORTING.md` |
-| `crates/fanctl-core/src/hold.rs`, `calibration.rs` | The sender's side of a hold (renewal, reading a refusal from the status) and the fan measurement: the run, fed one status block per engine tick, and its stored results. The window (`app/measure.rs`) and `fanctl-poc calibrate` drive the same run |
-| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`), and `hold` and `calibrate`, which touch no hardware and ask the running engine instead |
+| `crates/fanctl-core/src/hold.rs`, `calibration.rs` | The sender's side of a hold (renewal, one program at a time, reading a refusal from the status) and the fan measurement: the run, fed one status block per engine tick, and its stored results. The window (`app/measure.rs`) and `fanctl-poc calibrate` drive the same run |
+| `crates/fanctl-core/src/cooling_map.rs`, `generator.rs` | The measurement under load, fed like the one above, and the pure generator of Silent, Balanced and Cool from stored results. The window (`app/configurations/tune_fans.rs`, which also starts the loads) and `fanctl-poc map` and `presets` drive the same code |
+| `crates/fanctl-poc` | Diagnostic and recovery CLI (`--once`, `set`, `release`, `log`), and the commands that touch no hardware and ask the running engine or read files instead, with `--json` for scripts |
 | `crates/fanctl-engine/examples/replay.rs` and `tools/parity_load.py` | Offline replay and reference-load tooling |
 | `installer/`, `tools/`, `.github/workflows/release.yml` | Inno Setup, version resources, installer and update manifest. See [docs/RELEASING.md](docs/RELEASING.md) |
 | `mockups/` | Standalone drawing reference for the window (`crates/fanctl/src/app/ui.rs` ports `mockups/src/ui.rs`); not a workspace member. See [mockups/README.md](mockups/README.md) |

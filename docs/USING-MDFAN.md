@@ -16,59 +16,36 @@ The engine reads and writes user configuration and logs on limited-token workers
 
 A valid switch also cancels Identify. An empty file or an incomplete save missing its channel list is refused. Use `channel = []` for an explicitly empty assignment list. For hand editing, save the whole document via atomic replacement and reload it in the window before making further edits. [TOML reference](CONFIG.md)
 
-## AI tuning
+## Tune fans
 
-> AI tuning is hidden for now, so **Configurations** has no button for it. This section describes how it works when shown.
+**Configurations → Tune fans** measures what each fan does for the temperatures while the PC works, and builds **Silent**, **Balanced** and **Cool** configurations from that. Nothing is uploaded and no AI is involved.
 
-Open **Configurations → AI tuning** with a saved configuration the engine has confirmed. Choose **Run suite** once and leave the PC otherwise idle. The window starts and stops each workload automatically. It can be minimized. The top line shows which load is running and about how long is left, counting only the loads that will run. Escape, Back, another page, closing the window and using a Fan Control import ask first: **Keep running** is the default, and the suite keeps recording while the question is open. **Cancel suite** stops at once. Switching configurations from the tray also ends the run, and so does signing out or shutting down, without a question. If the window is in the background when the suite finishes or stops with an error, its taskbar button flashes. Use a normally launched window; workloads refuse elevation.
+1. [Measure the fans](#measuring-fans) first. Tune fans then slows each one as far as it still turns. A fan that was not measured is not slowed below 30%.
+2. Choose the loads and the temperature limit, then **Start**. The page says about how long it takes: roughly an hour for each load with five separate fans. Choose fewer loads for a shorter run, and leave the PC otherwise idle.
+3. Compare the three results and choose **Save** for the ones you want to try. Each becomes a new configuration. The active one stays as it is until you **Switch**.
 
-| Phase | What runs |
+![Tune fans before a run (demo data)](../crates/fanctl/screenshots/tune-fans.png)
+
+| Load | What runs |
 |---|---|
-| Idle | No generated load. Background apps can affect this baseline. |
-| Rust build | Repeated optimized object compilation of a fixed generated Rust library, using the stable x64 MSVC rustup toolchain when installed. No project checkout, package downloads or build scripts. |
-| CPU render | Blender Cycles on CPU, or a built-in parallel Mandelbrot render with no delay between frames if Blender is absent. |
-| GPU render | Blender Cycles on one CUDA device: a textured 1080p scene with frames sized to keep the card busy for about three seconds each. Requires a GPU reading and exactly one NVIDIA device reported by NVML. |
-| Combined | The same scene with both CPU and CUDA enabled, in frames of about 15 seconds. Its **Work** count is therefore coarse, most of all in short measurements. This measures rendering under mixed load. |
+| Rust build | Compiles the same generated code over and over. Needs the stable x64 MSVC Rust toolchain. |
+| CPU render | Blender on all CPU cores, or a built-in renderer without Blender. |
+| GPU render | Blender on the GPU. Needs Blender, a GPU temperature reading and exactly one NVIDIA card. |
+| Combined | Blender on the CPU and the GPU at once, with the same needs. |
 
-mdfan looks for Blender 4.2 or newer in its standard Program Files folder and uses a factory scene in background mode. It uses temporary working folders. Before a run, the window names the chosen loads it will skip because Rust, Blender or a GPU reading is missing. It looks again when you open AI tuning or Options, change the workloads or start a run. Some problems, such as several NVIDIA devices, show only once Blender starts. Missing tools and failed workloads appear as skipped. Windows is kept from sleeping while a suite runs; the display can still turn off. With the default options the full sequence takes about 22 minutes: 60 seconds of warm-up and three minutes of measurement per phase, with 30 seconds between phases. **Work** counts completed compilations, CPU frames, or fixed blocks of 16 samples per pixel for GPU render and Combined, during measurement. Compare it only between runs of the same load. **Duty** averages the commands across assigned headers. **P95** is the temperature at or below which 95% of the observed samples fell. The window samples roughly once per second and can miss brief peaks. **Quiet**, **Audible** and **Loud** are optional noise ratings by ear. Choose the same rating again to clear it.
+mdfan finds Blender 4.2 or newer in its standard Program Files folder. A load that cannot run here says why and is left out. Loads run without administrator rights and refuse to start in a window that has them.
 
-**Options** chooses the suite. The choices are saved for this Windows user and are locked while a suite runs. Hold **−** or **+** to repeat it.
+**What a run does.** Under each load, all fans mdfan controls first run at full speed until the temperatures settle. Then one group of fans at a time is slowed in up to four steps, and mdfan notes where the CPU and the GPU settle at each. Fans in a group are slowed together. A pump stays at 50% or more. The fans run at fixed speeds through [holds](#holding-a-fan), so the engine's rules for a hold apply all the time.
 
-The time presets set only the warm-up, measurement and cooldown. Workloads and stop limits stay as they are. No preset is highlighted when the times match none of them.
+**Temperature limit.** A group is not slowed further once the CPU or the GPU reaches it, 90 °C unless you change it. This is a limit for the measurement only. At 100 °C the engine ends the run and brings the fans to full speed.
 
-| Preset | Warm-up | Measurement | Cooldown | All five phases |
-|---|---|---|---|---|
-| Quick | 30 s | 1 min 30 s | 15 s | About 11 min |
-| Standard | 1 min | 3 min | 30 s | About 22 min |
-| Thorough | 2 min | 5 min | 1 min | About 39 min |
+**During a run** you can use other pages or minimize the window. Back, closing the window, applying edits and using a Fan Control import ask first, and **Keep running** is the default. **Stop** ends the run at once. It also ends when you pause the engine, switch configurations from the tray or restart the engine, and when a temperature reading is lost. The fans go back to their curves and the load ends with the run, also when the window is closed or crashes. Windows is kept from sleeping meanwhile. If the window is in the background when a run ends by itself, its taskbar button flashes.
 
-Quick suits a first look. Large coolers may not reach a steady temperature in that time, so prefer Standard or Thorough for comparing configurations.
+**The results** show, for each configuration, the temperatures and the average fan speed to expect under each load, then which fans help the CPU, the GPU or neither, and why each curve is the way it is. They are predictions from one group of fans at a time, so check a saved configuration under your own load. A fan that helps neither is kept slow until it gets hot. Silent may stop a case fan while the PC is cool if the fan was measured, can start again from rest and has a minimum duty of 0%.
 
-| Option | Default | Range |
-|---|---|---|
-| Rust build, CPU render, GPU render, Combined | On | At least one stays on. Idle always runs as the baseline. |
-| Warm-up | 1 min | 0 to 10 min |
-| Measurement | 3 min | 1 to 15 min |
-| Cooldown | 30 s | 0 to 5 min |
-| CPU stop limit | Off (hardware protection only) | 70 to 105 °C, starting at 95 °C when switched on |
-| GPU stop limit | Off (hardware protection only) | 60 to 95 °C, starting at 85 °C when switched on |
+![Tune fans results with three configurations to save (demo data)](../crates/fanctl/screenshots/tune-fans-results.png)
 
-A load that reaches a stop limit is marked **Stopped at your limit** and gives no result. The suite then cools down and continues:
-
-- The next load starts once the cooldown is over and the reading is below your limit, or at least 5 °C below it if the previous load was stopped.
-- mdfan waits up to 5 minutes for that after the cooldown. It then starts the load if the reading is below the limit at all. Otherwise the remaining loads are marked **Not started: at your limit** and the suite ends.
-- Reaching a limit during Idle ends the suite.
-
-No temperature stops a load unless you set a stop limit. Current CPUs and GPUs throttle themselves near their own limits, and many CPUs are designed to reach 95 °C or more under a full render. A component held at its limit does not get hotter while its throughput falls, so compare **Work** as well as temperatures there. Keep the hardware's own protections enabled. Short measurements can finish without a completed frame on slow hardware, which appears as skipped.
-
-The suite requires a CPU reading even when no curve uses it. It starts only with complete readings: CPU, GPU, derived sensors and RPM where a fan reports it. A derived sensor showing 100 °C that its sources do not explain counts as missing, because the engine uses that value for missing data. While a suite runs, samples without complete readings are dropped. It stops if the gap lasts longer than about 3 seconds, or two missed readings at slow poll intervals, or if too few samples remain. A brief NVIDIA fan control or file sensor warning is treated the same way. Stale readings, an engine restart, a configuration change, a stall or any other engine warning stop the suite at once. The benchmark leaves fan control with the running configuration.
-
-**Run again** keeps the finished results until the new suite completes. Cancelling, leaving, an error or a repeat without enough successful loads brings them back with their noise ratings.
-
-1. After idle and at least one load succeed, choose **Copy AI prompt**. If no curve point can be lowered, or none can change at all, the window and the prompt say so and give the reason. Review the text before sharing it with your chosen assistant. It includes the board model, physical and configured header roles, sensor definitions, fan settings, aggregated temperatures, RPM, duty and activity counts. User-defined names are replaced with IDs or physical header labels. No API key or upload is involved.
-2. Copy the AI's whole reply and choose **Preview reply**. mdfan finds the JSON block in it and refuses a reply that has none or more than one. Copying only the block works too. The limit is 64 KB. Compare **Silent**, **Balanced** and **Cool** side by side. Each change names the fans it affects by your own names; these names are not part of the prompt. An empty alternative means keep the current settings. Ratings are subjective; the app has no microphone or sound-level data.
-3. **Save copy** creates an inactive configuration. Use **Back** twice and **Switch** to test the selected copy. The original remains available for rollback. The proposals can change up to four existing Graph or Linear duty points by at most five percentage points each. Pump and dual-purpose headers, GPU fan curves, inputs to composed curves, zero floors and fans that may stop are excluded. A stop threshold below the header's minimum duty has no effect, so it does not exclude the curve. Points at or above 75 °C can only be raised, and so can a point whose next point is above 75 °C. 0% and 100% points stay fixed. The active configuration, fan assignments, response settings and limits are never edited by the reply.
-4. Keep this window open. Run the suite on the copy under similar ambient conditions. It must use the same workloads and times as the previous run; stop limits may differ. If they do not match, choose **Use previous options**. mdfan also says before running if a tool the previous run used is unavailable. **Previous** shows the source measurements. The next prompt includes both runs and the edits, and requires the same successful workloads. Prefer repeatable improvements at similar throughput. If temperatures rise too much or the difference is within ordinary variation, switch back or keep the better measured copy. Saved configurations persist; measurement history is limited to the current window and its last 12 other rounds.
+Finished loads are kept per board in `cooling-map.json` in the configuration folder. **Show results** builds the configurations from them again without a new run, also after a restart or a change of the active configuration. Measure again after changing fans, the cooler or the case.
 
 ## Fans and Find my fans
 
@@ -130,9 +107,9 @@ If a fan starts and then slows to zero, check the lowest duty at which it keeps 
 
 Results are stored per board in `calibration.json` in the configuration folder and serve every configuration. Measure a fan again after replacing it or changing its control mode in the BIOS.
 
-Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. It sets Start to the duty that started the fan and Stop to the lowest duty it kept turning at, for each fan with a profile, and leaves Duration alone. These are pending edits: **Apply** saves them.
+Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. For each fan with a profile it sets Start to the duty that started the fan, Duration to the time it took, and Stop to the lowest duty it kept turning at. A Minimum above 0% that would let the fan stall is raised to that duty too. These are pending edits: **Apply** saves them.
 
-From a terminal, `fanctl-poc calibrate <index>` or `fanctl-poc calibrate all` runs the same measurement without the window and stores it in the same file. It needs no administrator rights.
+From a terminal, `fanctl-poc calibrate` runs the same measurement without the window. See [Commands](#commands-for-scripts-and-ai-agents).
 
 ## Stall alerts
 
@@ -140,7 +117,7 @@ A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM samp
 
 ## Holding a fan
 
-A hold makes the engine run one header at a fixed duty in place of its curve. [Measure](#measuring-fans) works through holds, and Overview marks a fan under one **held**. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc --once` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C.
+A hold makes the engine run one header at a fixed duty in place of its curve. [Measure](#measuring-fans) and [Tune fans](#tune-fans) work through holds, and Overview marks a fan under one **held**. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc engine` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C. Only one mdfan program can measure or hold fans at a time.
 
 The engine keeps a hold within its own rules, whatever asks for it:
 
@@ -148,9 +125,27 @@ The engine keeps a hold within its own rules, whatever asks for it:
 - A pump stays at 50% or more. The header's own minimum, Start and Stop settings do not apply to a hold.
 - A hold lasts ten seconds unless it is renewed, so it ends by itself when the program that asked for it is closed.
 - Pause, Fan Control, sleep and exit end every hold as the fans go back to the BIOS. A header that loses its profile loses its hold.
-- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and there was one when a hold began, or when either reads 100 °C, where every curve is at full duty. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing. The engine's status message and log say "Holds ended" with the reason.
+- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and the engine had one before, or when either reads 100 °C. After 100 °C the fans that were held run at full speed, and no hold is taken, until the CPU and the GPU are below 90 °C. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing or at 100 °C. The engine's status message and log say "Holds ended" with the reason.
 
 The curve keeps working unseen during a hold and takes over when it ends. If the fan then reads 0 RPM, the engine first runs it at full duty for two seconds, unless the curve wants it stopped. A fan without a speed reading gets the same restart when it was stopped before the hold or the hold ran it slower than before. A fan held below full speed raises no stall alert. A pump does, and so does any fan held at full speed. Identify on a held header runs as usual and returns to the hold.
+
+## Commands for scripts and AI agents
+
+`fanctl-poc.exe` in the installation folder can do the same work without the window, so a script or an AI agent can measure, try and check on its own. None of these commands needs administrator rights or touches hardware: they ask the running engine, which keeps its rules for a hold, or read and write files in the configuration folder. None of them changes which configuration is active.
+
+| Command | What it does |
+|---|---|
+| `engine` | What the running engine reports: its state, the temperatures and every header with its index |
+| `hold <index> <percent> [--for <seconds>]` | [Holds](#holding-a-fan) a fan and reports what happens |
+| `calibrate <index>` or `calibrate all` | [Measures](#measuring-fans) fans and stores the results |
+| `map <load name> [--limit <°C>]` | Measures the fans under a load, as [Tune fans](#tune-fans) does. Start the load yourself and keep it even until the end; the command never starts one. This also covers loads Tune fans does not have, such as a game or a stress test |
+| `maps` | The stored measurements under load and what each group of fans does |
+| `presets [--save]` | Builds Silent, Balanced and Cool from what is stored. `--save` adds them as new configurations |
+| `validate <file.toml>` | Checks a configuration for this board and lists every problem |
+
+Add `--json` to get one JSON document on standard output, with progress on standard error. It has `schema`, `command`, `ok` and, on failure, `error`. The exit code is 0 only when `ok` is true. `fanctl-poc --help` lists the limits of each argument.
+
+Tune fans and `map` share their stored results, so **Show results** in the window includes loads measured from a terminal.
 
 ## Managing curves and sensors
 

@@ -5,33 +5,30 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 
 ## Now: tuning rework
 
-AI tuning recorded what the current curves do and asked an AI for small point changes. It never changed a fan speed, so nothing showed how temperature answers to fan speed. The rework measures that directly. Each phase is one pull request and needs a check on hardware.
+mdfan measures how temperatures answer to fan speed and builds configurations from that. All five phases are built and unit-tested. None has run on hardware, so the [checks below](#hardware-checks-still-open) come before a release.
 
-| ID | Phase | Size | State |
-|---|---|---|---|
-| T1 | **Engine hold.** The engine holds a header at a fixed duty in place of its curve, for a short lease the sender renews. It ends by itself when the lease runs out, on pause, Fan Control, sleep and exit, when a temperature reading is lost and at 100 °C. The pump minimum stays. A fan the hold may have stopped restarts at full duty. See [Holding a fan](USING-MDFAN.md#holding-a-fan). | M | Built and unit-tested, not run on hardware |
-| T2 | **Calibration.** Per fan: starting duty, lowest steady duty, top RPM and the duty-to-RPM relationship, measured with holds and stored per header. Pumps are never stopped. See [Measuring fans](USING-MDFAN.md#measuring-fans). | L | Built and unit-tested, not run on hardware |
-| T3 | **Cooling map.** Under each load, step the fans down with holds and record where temperatures settle: which fans cool the CPU or the GPU, and where more speed stops helping. | L | Open |
-| T4 | **Generator.** Silent, Balanced and Cool built from the map without an AI. It may choose curve types and sources, not only move points. It replaces the prompt, the reply preview and the limit of four changes of five points. AI tuning returns to the window with this phase. | L | Open |
-| T5 | **Agent tools.** Commands that answer in JSON: calibrate, measure with holds or a trial configuration, validate. An AI agent can then run the loop itself, within the same limits. | M | Open |
+| ID | Phase | Guide |
+|---|---|---|
+| T1 | **Engine hold** | [Holding a fan](USING-MDFAN.md#holding-a-fan) |
+| T2 | **Calibration** | [Measuring fans](USING-MDFAN.md#measuring-fans) |
+| T3 | **Cooling map** | [Tune fans](USING-MDFAN.md#tune-fans) |
+| T4 | **Generator** and the Tune fans page | [Tune fans](USING-MDFAN.md#tune-fans) |
+| T5 | **Agent tools** | [Commands](USING-MDFAN.md#commands-for-scripts-and-ai-agents) |
 
-Kept from AI tuning: the load runner, measurement, options, stop limits and the results screen.
+Left out so far:
 
-Loads for T3, since OCCT offers no way for another program to start a test on its personal editions:
-
-- mdfan's own CPU and GPU loads at fixed levels, as the default. A GPU load that needs no installed program is wanted; whether Direct3D makes that practical is unchecked.
-- A Rust build and a Blender render as everyday loads. These shape most of a curve.
-- FurMark 2 and Prime95 when installed, for the top of a curve only. FurMark 2 documents its command line; Prime95's is unconfirmed.
-- Recording while the user runs a load of their own, such as a game.
+- A trial configuration for scripts: run one for a limited time without switching to it. It needs an engine change.
+- A GPU load that needs no installed program. Whether Direct3D makes that practical is unchecked.
+- FurMark 2 and Prime95 as loads when installed, for the top of a curve only. FurMark 2 documents its command line; Prime95's is unconfirmed. OCCT offers no way for another program to start a test on its personal editions. All three work with `fanctl-poc map` when you start them yourself.
+- A shorter run. Five separate fans take about an hour for each load.
 
 ## Then: quality of life
 
 | ID | Improvement | Size |
 |---|---|---|
-| Q11 | Add **Save and switch**, then **Run same test**, to the preview. | M |
-| Q12 | Show previous and current results with the difference in one table. | M |
-| Q13 | Add **Retry this load** and **Continue suite** after a skip or failure. | M |
-| Q14 | Keep finished measurements after the window closes, with a clear button. | M |
+| Q11 | Add **Save and switch** to the results of Tune fans. | S |
+| Q12 | Run the loads of a saved result again and show expected and measured temperatures side by side. | M |
+| Q13 | Add **Retry this load** to Tune fans after a failure. | S |
 | Q15 | Give the Curves graph more height at minimum window size by collapsing Response. | M |
 
 ## Later: features
@@ -57,7 +54,6 @@ Not ordered yet:
 
 ## Waiting
 
-- AI tuning stays hidden until T4. To show the current version, set `SHOW_AI_TUNING` in `crates/fanctl/src/app/configurations.rs`, restore its README paragraph and changelog entries from commit `7fd7fd2`, drop the "Hide AI tuning" changelog line if it is unreleased, remove the note in USING-MDFAN.md and render the screenshots. Q11 to Q14 are decided again with T4, which replaces the preview they build on.
 - PWM/DC reporting (#27) and stopping PWM fans through DC mode: no documented way to detect or switch the mode at runtime on either supported board.
 - Tracked issues: #9 release signature, #17 named object security, #18 limited token at startup.
 
@@ -65,8 +61,9 @@ Not ordered yet:
 
 - T1: `fanctl-poc hold` on a case fan and on the pump header, ending by Ctrl+C, by closing its terminal and by Pause; a fan held at 0% restarting when the hold ends
 - T2: **Measure** on a case fan that stops, on one that turns at 0% and on the pump; **Stop** and closing the window part-way; whether a real fan's speed settles within the run's limits; **Use measured**, then Apply, and the fan starting and stopping at those duties
-- An AI tuning proposal saved, switched to and compared with a repeat run
-- A full AI tuning suite with sleep enabled, a stop limit reached under load and a brief GPU reading gap
+- T3 and T4: **Tune fans** with one load and then all four: whether temperatures settle within a step, the time against the estimate, **Stop** and closing the window part-way, the load ending with them, and sleep staying off. Then a saved Silent, Balanced and Cool under the same load against their expected temperatures
+- T5: `fanctl-poc map` with a load of your own, then `presets --save`
+- The held fans at full speed after 100 °C, until it is below 90 °C
 - Restarting a fan from 0 RPM
 - NVIDIA fans at full speed from 75 °C, holding until the card cools to 70 °C
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control

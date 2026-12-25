@@ -62,16 +62,15 @@ const DURATION_STEP_MS: u32 = 100;
 /// The header's settings with what its fan's measurement says; `None` when that changes
 /// nothing. Start is the duty that starts the fan from rest, for as long as it took to turn.
 /// A Minimum above 0% is to keep the fan turning, so it is raised to where the fan does. With one
-/// of 0% the fan may rest: Stop is raised to just above the duty that stopped it. The fan stands
-/// still below that anyway, but only one that was switched off gets its Start again. Higher, up to
-/// the lowest steady duty, it may well be running now and must not be switched off.
+/// of 0% the fan may rest, and Stop is raised to the same duty: one percent less stopped the fan,
+/// so no turning fan is switched off, and only one that was switched off gets its Start again.
 /// A fan that was never stopped (a pump, or one that turns at 0%) has nothing to start or stop.
 pub(super) fn with_measured(fan: &Fan, channel: &Channel) -> Option<Channel> {
     let start_duty = fan.start_duty.filter(|_| fan.stops)?;
     let next = Channel {
         start_duty: start_duty.max(fan.min_duty),
         start_duration_ms: fan.start_ms.min(DURATION_MAX_MS).next_multiple_of(DURATION_STEP_MS),
-        stop_duty: if channel.min_duty == 0 { channel.stop_duty.max(fan.stopped_at()? + 1) } else { channel.stop_duty },
+        stop_duty: if channel.min_duty == 0 { channel.stop_duty.max(fan.min_duty) } else { channel.stop_duty },
         min_duty: if channel.min_duty == 0 { 0 } else { channel.min_duty.max(fan.min_duty) },
         ..channel.clone()
     };
@@ -670,27 +669,41 @@ mod tests {
         // Meant to keep turning, it now runs where it does instead of at a Minimum it stalls at.
         assert!(engine_output(&fan, (20, 0), &[38.4; 6]).iter().all(|duty| *duty >= 25));
         assert!(engine_output(&fan, (40, 0), &[38.4; 6]).iter().all(|duty| *duty >= 40), "a higher Minimum stays");
-        // Allowed to rest, it is switched off at 15%, where it stood still anyway. So it gets its
-        // pulse once the curve asks for 30%, which keeps it turning but never starts it.
-        for stop in [0, 10] {
-            let out = engine_output(&fan, (0, stop), &[32.0, 32.0, 32.0, 44.0, 44.0]);
-            assert_eq!(&out[..3], [0, 0, 0], "Stop {stop}: {out:?}");
-            assert!(out[3] >= 35, "Stop {stop}: {out:?}");
+        // Allowed to rest, it is switched off wherever it stands still, also at 23%. So it gets
+        // its pulse once the curve asks for 30%, which keeps it turning but never starts it.
+        for (stop, temp) in [(0, 32.0), (10, 32.0), (0, 38.4), (21, 38.4)] {
+            let out = engine_output(&fan, (0, stop), &[44.0, 44.0, 44.0, 44.0, temp, temp, temp, temp, 44.0, 44.0]);
+            assert!(out[6..8] == [0, 0] && out[8] >= 35, "Stop {stop} at {temp}: {out:?}");
         }
     }
 
     #[test]
-    fn use_measured_stops_no_fan_at_a_duty_that_may_keep_it_turning() {
-        // 20% stopped it and 25% did not: it may well turn at the 23% its curve asks for.
+    fn use_measured_starts_the_fan_after_every_duty_it_stands_still_at() {
+        // Turns from 25% and starts at 35%. Whatever way the curve takes, no duty is between 0%
+        // and 25%, and the first one after 0% starts the fan.
+        let fan = measured(25, 35, 2_000);
+        for step in [0.4_f32, 0.8, 2.0, 7.0, 23.0] {
+            let up: Vec<f32> = (0..).map(|n| 24.0 + step * n as f32).take_while(|temp| *temp < 70.0).collect();
+            let temps: Vec<f32> = up.iter().chain(up.iter().rev()).chain(&up).copied().collect();
+            let out = engine_output(&fan, (0, 0), &temps);
+            for pair in out.windows(2) {
+                assert!(pair[1] == 0 || pair[1] >= if pair[0] == 0 { 35 } else { 25 }, "{step}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn use_measured_stops_no_fan_at_a_duty_that_keeps_it_turning() {
+        // 24% stopped it and 25% did not.
         let fan = measured(25, 35, 2_000);
         let channel = Channel { min_duty: 0, stop_duty: 0, ..Config::example().channels[2].clone() };
         let next = with_measured(&fan, &channel).unwrap();
-        assert_eq!((next.start_duty, next.start_duration_ms, next.stop_duty, next.min_duty), (35, 2_000, 21, 0));
+        assert_eq!((next.start_duty, next.start_duration_ms, next.stop_duty, next.min_duty), (35, 2_000, 25, 0));
         assert_eq!(with_measured(&fan, &next), None, "nothing left to use");
-        let out = engine_output(&fan, (0, 0), &[38.4; 6]);
-        assert!(out.iter().all(|duty| *duty >= 23), "{out:?}");
+        let out = engine_output(&fan, (0, 0), &[40.0; 6]);
+        assert!(out.iter().all(|duty| *duty >= 25), "{out:?}");
         // One the user has set is raised as far, and a higher one stays.
-        for (set, stop) in [(10, 21), (21, 21), (30, 30)] {
+        for (set, stop) in [(10, 25), (25, 25), (30, 30)] {
             assert_eq!(with_measured(&fan, &Channel { stop_duty: set, ..channel.clone() }).unwrap().stop_duty, stop);
         }
         // With a Minimum the fan never rests, so Stop stays as it is.
@@ -779,8 +792,8 @@ mod tests {
         bench.run_to_end();
         // The demo's SYS_FAN1 stops below 22% and starts from rest at 32%.
         let Row::Measured(fan) = bench.app.measure_row(2) else { panic!("{:?}", bench.app.measure_row(2)) };
-        assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (25, true, Some(35)));
-        assert!(fan.max_rpm > 1700 && fan.min_rpm > 900, "{fan:?}");
+        assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (22, true, Some(32)));
+        assert!(fan.max_rpm > 1700 && fan.min_rpm > 700, "{fan:?}");
         assert_eq!(bench.app.measure_note(), (HELP.to_owned(), false));
         bench.tick();
         assert!(!bench.app.status.unwrap().channels[2].held(), "the hold is over");
@@ -788,25 +801,25 @@ mod tests {
 
         // Start / Stop offers the values; using them is an edit like any other. The header has
         // a Minimum, so it gets no Stop.
-        assert_eq!(changes(&bench.app), [(2, 35, 0)]);
+        assert_eq!(changes(&bench.app), [(2, 32, 0)]);
         bench.app.measure.open = false;
         let layout = bench.layout();
         assert!(layout.use_measured.w > 0.0 && layout.use_measured.right() < layout.measure.x);
         assert!(layout.measure.right() < layout.start_stop.x);
         bench.app.measure_action(T::UseMeasured, bench.now());
         let channel = &bench.app.edit.channels[2];
-        assert_eq!((channel.start_duty, channel.stop_duty), (35, 0));
+        assert_eq!((channel.start_duty, channel.stop_duty), (32, 0));
         assert!((1_000..=4_000).contains(&channel.start_duration_ms) && channel.start_duration_ms.is_multiple_of(100), "{channel:?}");
         assert_eq!(bench.app.nums[T::StartDuration(2).num_slot().unwrap()].nf.value(), f64::from(channel.start_duration_ms));
-        assert_eq!(bench.app.nums[T::StartDuty(2).num_slot().unwrap()].nf.value(), 35.0);
+        assert_eq!(bench.app.nums[T::StartDuty(2).num_slot().unwrap()].nf.value(), 32.0);
         assert!(!bench.app.pending.is_empty());
         assert_eq!(bench.app.measured_changes(), []);
         assert_eq!(bench.layout().use_measured.w, 0.0, "nothing left to use");
         bench.app.do_revert();
-        assert_eq!(changes(&bench.app), [(2, 35, 0)]);
+        assert_eq!(changes(&bench.app), [(2, 32, 0)]);
         bench.app.edit.channels[2].min_duty = 0;
         bench.app.measure_action(T::UseMeasured, bench.now());
-        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 21.0);
+        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 22.0);
         assert_eq!(bench.app.measured_changes(), [], "nothing left to use");
         bench.app.do_revert();
         // Made a header without a speed signal since, it keeps what it has.
@@ -1031,14 +1044,14 @@ mod tests {
         bench.run_to_end();
         assert!(!bench.app.measure_note().1, "{:?}", bench.app.measure_note());
         let stored = Calibrations::load(&dir, BOARD).unwrap();
-        assert_eq!(stored.fan(2).map(|fan| (fan.min_duty, fan.start_duty)), Some((25, Some(35))));
+        assert_eq!(stored.fan(2).map(|fan| (fan.min_duty, fan.start_duty)), Some((22, Some(32))));
         // Another window, or the same one later, starts from the file.
         let mut later = Bench::new();
         assert_eq!(later.app.measure_row(2), Row::NotMeasured);
         later.app.measure.root = Some(dir.clone());
         later.app.load_measured();
         assert!(matches!(later.app.measure_row(2), Row::Measured(_)));
-        assert_eq!(changes(&later.app), [(2, 35, 0)]);
+        assert_eq!(changes(&later.app), [(2, 32, 0)]);
         // A file that cannot be read says so and measures from nothing.
         std::fs::write(dir.join(fanctl_core::calibration::FILE), "not json").unwrap();
         later.app.load_measured();

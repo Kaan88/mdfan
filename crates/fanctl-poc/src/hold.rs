@@ -30,9 +30,9 @@ pub const DEFAULT_SECONDS: u64 = 30;
 pub const MAX_SECONDS: u64 = 600;
 /// The engine takes a hold on its next tick, at most five seconds away.
 const TAKEN_WITHIN: Duration = Duration::from_secs(HOLD_SECONDS as u64);
-/// How long the end of a hold is followed: a tick to end it, two seconds of restart, a tick
-/// to report.
-const FOLLOW_END: Duration = Duration::from_secs(12);
+/// How long the end of a hold is followed: a tick to end it, the longest restart (a Duration of
+/// ten seconds and eight more for a fan that does not turn yet), a tick to report.
+const FOLLOW_END: Duration = Duration::from_secs(30);
 /// No status for this long: the engine is gone.
 const STATUS_WITHIN: Duration = Duration::from_secs(8);
 /// How long a command waits for its first status from the engine.
@@ -221,7 +221,7 @@ pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> St
         (true, _) => "held",
         _ if channel.after_hold() => "restart",
         _ if channel.applied_duty.is_finite() => "curve",
-        _ if channel.manual == 0 => "BIOS",
+        _ if channel.manual == 0 && index < block.channel_count() => "BIOS",
         _ => "unknown",
     };
     let rpm = if channel.rpm_valid == 1 { channel.rpm.to_string() } else { "-".into() };
@@ -416,5 +416,10 @@ mod tests {
         block.channels[2].rpm_valid = 0;
         block.channels[2].applied_duty = f32::NAN;
         assert!(line(120, "SYS_FAN1", &block, 2).contains("t+120s  SYS_FAN1  identify  applied    -  curve  30%      - rpm"));
+        // An engine that has not opened the hardware reports no header: nobody knows who has it.
+        block.channels[2].identify = 0;
+        assert!(line(3, "SYS_FAN1", &block, 2).contains("  unknown  "));
+        block.set_board("board", CHANNEL_COUNT);
+        assert!(line(3, "SYS_FAN1", &block, 2).contains("  BIOS  "));
     }
 }

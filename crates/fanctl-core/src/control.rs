@@ -49,7 +49,8 @@ pub const MSG_EXIT: u32 = WM_APP + 4;
 /// After 100 °C the headers that were held run at full duty, and no hold is taken, until the
 /// CPU and the GPU are below 90 °C: a curve on an average or with a slow response may still ask
 /// for little then. A header a hold slowed that reads 0 RPM at the end, or has no speed
-/// reading, runs at full duty for two seconds first, unless its curve wants it stopped. The
+/// reading, first runs at full duty for two seconds or the longer Duration set for it, and up
+/// to eight more while it still reads 0 RPM, unless its curve wants it stopped. The
 /// status block marks a held header with [`HELD`](crate::status::HELD) and one at full duty
 /// after a hold with [`AFTER_HOLD`](crate::status::AFTER_HOLD).
 ///

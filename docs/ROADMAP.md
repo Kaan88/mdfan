@@ -69,6 +69,7 @@ Not ordered yet:
 - T5: `fanctl-poc map` with a load of your own, then `presets --save`
 - The held fans at full speed after 100 °C, until it is below 90 °C
 - Restarting a fan from 0 RPM
+- A case fan with a Start duty and a curve below its stopping point getting its Start again, at most every 30 seconds
 - NVIDIA fans at full speed from 75 °C, holding until the card cools to 70 °C
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
 - Upgrade from 0.5.0 and uninstall

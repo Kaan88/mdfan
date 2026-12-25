@@ -526,6 +526,15 @@ impl Engine {
         *self = next;
     }
 
+    /// The next tick starts this header's fan as from rest: it stands still although it is
+    /// driven, or its starting write failed. False when that would not raise its duty.
+    pub fn start_again(&mut self, index: usize) -> bool {
+        let Some(channel) = self.channels.get_mut(index).and_then(Option::as_mut) else { return false };
+        if channel.last_written.is_none_or(|duty| duty == 0 || duty > channel.start_duty) { return false; }
+        channel.commanded_on = false;
+        true
+    }
+
     /// Whether this physical header is inside an explicitly timed spin-up window.
     /// Use the same monotonic clock as tick. Legacy one-tick pulses have no grace.
     pub fn starting(&self, index: usize, now_secs: f64) -> bool {

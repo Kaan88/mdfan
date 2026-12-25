@@ -2,7 +2,7 @@
 
 Each release's section below is published as its GitHub release notes. The release workflow refuses to build a tag whose version has no section here. Changes land under Unreleased first; a release renames that heading to `## <version> - <date>`.
 
-## Unreleased
+## 0.6.0 - 2026-12-25
 
 - Add **Measure** to Fans → Start / Stop: mdfan runs a fan through its speeds and finds its top speed, the lowest duty it keeps turning at and the duty that starts it. **Use measured** fills Start and Duration from the result and raises a Stop or Minimum at which the fan would stall. A pump is never run below 50%. `fanctl-poc calibrate <index>|all` does the same from a terminal. See **Measuring fans** in the guide. Built and unit-tested, not run on hardware.
 - Overview marks a fan that a hold runs at a fixed speed as **held**.

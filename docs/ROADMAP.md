@@ -5,7 +5,7 @@ Sizes are S, M or L. IDs stay the same when the order changes.
 
 ## Now: tuning rework
 
-mdfan measures how temperatures answer to fan speed and builds configurations from that. All five phases are built and unit-tested. None has run on hardware, so the [checks below](#hardware-checks-still-open) come before a release.
+mdfan measures how temperatures answer to fan speed and builds configurations from that. All five phases are in 0.6.0, built and unit-tested. None has run on hardware yet: see the [checks below](#hardware-checks-still-open).
 
 | ID | Phase | Guide |
 |---|---|---|

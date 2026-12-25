@@ -69,8 +69,9 @@ pub struct ChannelStatus {
     /// 1 when the config assigns a profile to this channel.
     pub controlled: u8,
     /// Seconds left of an Identify run (the header at full speed) in the low bits, 0 when none,
-    /// and [`HELD`]. Read it through [`ChannelStatus::identify_seconds`] and
-    /// [`ChannelStatus::held`]. The flag uses a bit of v3 that was always zero.
+    /// and [`HELD`] or [`AFTER_HOLD`]. Read it through [`ChannelStatus::identify_seconds`],
+    /// [`ChannelStatus::held`] and [`ChannelStatus::after_hold`]. The flags use bits of v3 that
+    /// were always zero: a window from before holds takes them for a long Identify run.
     pub identify: u8,
     /// 1 when the engine detected a stall. This uses a zeroed reserved byte of v3.
     pub stalled: u8,
@@ -83,21 +84,28 @@ pub struct ChannelStatus {
 }
 
 /// Bit of [`ChannelStatus::identify`] set while a hold has this header: it runs at the held
-/// duty, or at full duty to restart after one, and not at its curve's
-/// (`MSG_HOLD` in [`control`](crate::control)).
+/// duty and not at its curve's (`MSG_HOLD` in [`control`](crate::control)).
 pub const HELD: u8 = 0x80;
-// The Identify countdown never reaches the flag's bit.
-const _: () = assert!(crate::control::IDENTIFY_SECONDS < HELD);
+/// Bit of [`ChannelStatus::identify`] set when a hold is over and its header runs at full duty
+/// before the curve has it again: the fan rested, or a temperature reached the limit of a hold.
+pub const AFTER_HOLD: u8 = 0x40;
+// The Identify countdown never reaches the flags' bits.
+const _: () = assert!(crate::control::IDENTIFY_SECONDS < AFTER_HOLD);
 
 impl ChannelStatus {
     /// Seconds left of an Identify run, 0 when none.
     pub fn identify_seconds(&self) -> u8 {
-        self.identify & !HELD
+        self.identify & !(HELD | AFTER_HOLD)
     }
 
     /// Whether a hold has this header.
     pub fn held(&self) -> bool {
         self.identify & HELD != 0
+    }
+
+    /// Whether this header runs at full duty after a hold.
+    pub fn after_hold(&self) -> bool {
+        self.identify & AFTER_HOLD != 0
     }
 }
 

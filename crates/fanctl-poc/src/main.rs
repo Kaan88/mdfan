@@ -99,7 +99,7 @@ Usage:
                                           problem; the file is only read
   fanctl-poc --help, -h                   this help
 
-  idx       fan channel index (see fanctl-poc --once)
+  idx       fan channel index (see fanctl-poc engine, or --once without the engine)
   percent   20-100; pump headers require 50-100
   duration  1-120 s, default 15 s
   hold      percent 0-100 (the engine keeps a pump at 50 or more), 1-600 s, default 30 s
@@ -162,14 +162,14 @@ enum Action {
 /// The commands that answer in JSON with `--json`. None of them touches hardware.
 const JSON_COMMANDS: [&str; 7] = ["hold", "calibrate", "engine", "map", "maps", "presets", "validate"];
 
-/// Takes `--json` out of the arguments of a command that knows it, and says whether it was there.
+/// Takes one `--json` out of the arguments of a command that knows it, and says whether it was
+/// there. A second one is left for the command to refuse, as any argument it does not know.
 fn take_json(args: &mut Vec<String>) -> bool {
     if !args.first().is_some_and(|command| JSON_COMMANDS.contains(&command.as_str())) {
         return false;
     }
-    let count = args.len();
-    args.retain(|arg| arg != "--json");
-    args.len() < count
+    let at = args.iter().position(|arg| arg == "--json");
+    at.map(|at| args.remove(at)).is_some()
 }
 
 fn parse_args(args: &[String], identity: &BoardIdentity) -> Result<Action, String> {
@@ -489,11 +489,12 @@ mod tests {
         for command in JSON_COMMANDS {
             assert_eq!(take(&[command, "--json", "x"]), (true, format!("{command} x")));
             assert_eq!(take(&[command, "x"]), (false, format!("{command} x")));
+            assert_eq!(take(&[command, "--json", "--json"]), (true, format!("{command} --json")));
         }
         // The hardware commands keep refusing it.
         for command in ["set", "release", "log", "--once"] {
             assert_eq!(take(&[command, "--json"]), (false, format!("{command} --json")));
         }
-        assert!(parse(&["--once", "--json"]).is_err());
+        assert!(parse(&["--once", "--json"]).is_err() && parse(&["engine", "--json"]).is_err());
     }
 }

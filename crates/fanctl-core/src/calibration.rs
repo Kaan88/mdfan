@@ -16,9 +16,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::board::{BoardDescription, Header};
-use crate::config::Channel;
-use crate::hold;
+use crate::board::{BoardDescription, Header, HeaderRole};
+use crate::config::{Channel, PUMP_MIN_DUTY};
+use crate::hold::{self, Feed};
 use crate::status::StatusBlock;
 
 /// The step of the sweep down from full duty, in percent. Stop and start are found to half
@@ -62,6 +62,9 @@ pub struct Fan {
     pub stops: bool,
     /// The lowest tested duty that started it from rest; `None` when it never stopped.
     pub start_duty: Option<u8>,
+    /// How long that duty had been on when the fan was seen to keep turning, in milliseconds:
+    /// a shorter pulse may not start it. 0 when it never stopped.
+    pub start_ms: u32,
     /// Settled speed per duty, from full duty down.
     pub table: Vec<(u8, u16)>,
     /// When it was measured, in seconds since the Unix epoch.
@@ -84,16 +87,18 @@ impl Fan {
         Some((f32::from(below.1) + (f32::from(above.1) - f32::from(below.1)) * share).round() as u16)
     }
 
+    /// Whether a run on `board` can have found this.
     fn valid(&self, board: &BoardDescription) -> bool {
-        board.headers.get(usize::from(self.index)).is_some_and(|header| header.name == self.header)
-            && self.max_rpm > 0
-            && self.min_duty <= 100
-            && self.start_duty.is_none_or(|duty| duty <= 100)
-            && !self.table.is_empty()
-            && self.table.len() <= MAX_TABLE
-            && self.table[0].0 == 100
+        let Some(header) = board.headers.get(usize::from(self.index)).filter(|header| header.name == self.header) else { return false };
+        self.table.len() <= MAX_TABLE
+            && self.table.first() == Some(&(100, self.max_rpm))
+            && self.table.last() == Some(&(self.min_duty, self.min_rpm))
             && self.table.windows(2).all(|pair| pair[0].0 > pair[1].0)
-            && self.table.iter().any(|(duty, _)| *duty == self.min_duty)
+            && self.table.iter().all(|(_, rpm)| *rpm > 0)
+            && self.stops == self.start_duty.is_some()
+            && self.stops == (self.start_ms > 0)
+            && self.start_duty.is_none_or(|duty| (self.min_duty..=100).contains(&duty))
+            && (header.role != HeaderRole::Pump || (self.min_duty >= PUMP_MIN_DUTY && !self.stops))
     }
 }
 
@@ -104,8 +109,11 @@ pub enum Next {
     Hold(u8),
     /// End the hold: the fan is measured.
     Done(Fan),
-    /// End the hold: the run cannot go on, for this reason.
+    /// End the hold: this fan cannot be measured, for this reason.
     Failed(String),
+    /// End the hold: the engine does not hold it, or is no longer the one the run began with.
+    /// No other fan can be measured now either.
+    Stopped(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,9 +145,9 @@ pub struct Run {
     floor: u8,
     phase: Phase,
     duty: u8,
-    /// The engine tick last seen, and the first one's time.
-    tick: Option<u64>,
-    started_ms: Option<u64>,
+    /// The duty [`Phase::Start`] goes on from when the fan had to rest again.
+    from: Option<u8>,
+    feed: Feed,
     /// When this duty was first waited for, and when the status first showed it applied.
     asked_ms: Option<u64>,
     applied_ms: Option<u64>,
@@ -168,8 +176,8 @@ impl Run {
             floor: header.configured(channel).min_duty(),
             phase: Phase::Down,
             duty: 100,
-            tick: None,
-            started_ms: None,
+            from: None,
+            feed: Feed::default(),
             asked_ms: None,
             applied_ms: None,
             recent: [0; SAMPLES],
@@ -205,7 +213,7 @@ impl Run {
             Phase::Down => 0.6 * down,
             Phase::Kick => 0.62,
             Phase::Half => 0.68,
-            Phase::Rest => 0.75,
+            Phase::Rest => self.from.map_or(0.75, |from| 0.8 + 0.2 * f32::from(from) / 100.0),
             Phase::Start => 0.8 + 0.2 * f32::from(self.duty) / 100.0,
         }
     }
@@ -249,7 +257,13 @@ impl Run {
         }
     }
 
-    fn done(&self, start_duty: Option<u8>, now_ms: u64) -> Next {
+    /// To [`Phase::Start`]: where it was interrupted, or at the lowest steady duty.
+    fn start(&mut self) -> Next {
+        let from = self.from.take().or(self.min.map(|(duty, _)| duty)).unwrap_or(100);
+        self.go(Phase::Start, from)
+    }
+
+    fn done(&self, start: Option<(u8, u64)>) -> Next {
         let Some((min_duty, min_rpm)) = self.min else {
             return Next::Failed(format!("{} gave no steady speed.", self.name));
         };
@@ -260,62 +274,75 @@ impl Run {
             min_duty,
             min_rpm,
             stops: self.stop.is_some(),
-            start_duty,
+            start_duty: start.map(|(duty, _)| duty),
+            start_ms: start.map_or(0, |(_, ms)| ms as u32),
             table: self.table.clone(),
-            unix_s: now_ms / 1000,
+            unix_s: self.feed.unix_s(),
         })
     }
 
     /// One engine tick. A block of a tick already seen changes nothing.
     pub fn tick(&mut self, block: &StatusBlock) -> Next {
-        if self.tick == Some(block.tick) {
+        if !self.feed.take(block) {
             return Next::Hold(self.duty);
         }
-        self.tick = Some(block.tick);
-        let now = block.unix_ms;
-        let started = *self.started_ms.get_or_insert(now);
-        if now.saturating_sub(started) >= RUN_MAX_MS {
+        if let Some(why) = self.feed.changed(block) {
+            return Next::Stopped(format!("Calibrating {} stopped: {why}", self.name));
+        }
+        let now = self.feed.ms();
+        if now >= RUN_MAX_MS {
             return Next::Failed(format!("Calibrating {} took too long.", self.name));
         }
         let channel = &block.channels[self.index];
         if !hold::applied(block, self.index, self.duty) {
             if self.seen_held && !channel.held() {
-                return Next::Failed(format!("Calibrating {} stopped: {}", self.name, hold::ended(block)));
+                return Next::Stopped(format!("Calibrating {} stopped: {}", self.name, hold::ended(block)));
+            }
+            self.seen_held |= channel.held();
+            // Whatever ran over the hold (Identify) may have set the fan turning, and then any
+            // duty that keeps it turning looks like one that starts it: to rest once more.
+            if self.phase == Phase::Start && (self.applied_ms.is_some() || channel.identify_seconds() > 0) {
+                self.from = Some(self.duty);
+                return self.go(Phase::Rest, 0);
             }
             let asked = *self.asked_ms.get_or_insert(now);
-            // A duty the engine showed once is waited for again: Identify may run over it.
+            // A duty the engine showed once is waited for again.
             self.applied_ms = None;
             self.count = 0;
             self.sampled_ms = None;
-            if now.saturating_sub(asked) >= APPLY_MS {
-                return Next::Failed(format!("Calibrating {} stopped: {}", self.name, hold::refusal(block, self.index, self.name)));
+            if now - asked >= APPLY_MS {
+                return Next::Stopped(format!("Calibrating {} stopped: {}", self.name, hold::refusal(block, self.index, self.name)));
             }
-            self.seen_held |= channel.held();
             return Next::Hold(self.duty);
         }
         self.seen_held = true;
-        let applied = *self.applied_ms.get_or_insert(now);
+        let Some(applied) = self.applied_ms else {
+            // The engine reads the speed before it writes the duty: this one belongs to the last.
+            self.applied_ms = Some(now);
+            return Next::Hold(self.duty);
+        };
         if channel.rpm_valid != 1 {
             let since = *self.missing_ms.get_or_insert(now);
-            if now.saturating_sub(since) >= MISSING_MS {
+            if now - since >= MISSING_MS {
                 return Next::Failed(format!("{} gives no speed reading.", self.name));
             }
             return Next::Hold(self.duty);
         }
         self.missing_ms = None;
-        if self.sampled_ms.is_some_and(|at| now.saturating_sub(at) < SAMPLE_MS) {
+        if self.sampled_ms.is_some_and(|at| now - at < SAMPLE_MS) {
             return Next::Hold(self.duty);
         }
         self.sampled_ms = Some(now);
         self.recent.rotate_left(1);
         self.recent[SAMPLES - 1] = channel.rpm;
         self.count += 1;
-        let elapsed = now.saturating_sub(applied);
+        let elapsed = now - applied;
         match (self.phase, self.seen(elapsed)) {
             (Phase::Start, _) => {
                 if self.tail(2).is_some_and(|tail| tail.iter().all(|rpm| *rpm > 0)) {
-                    self.done(Some(self.duty), now)
-                } else if elapsed >= START_MS && self.count >= 2 {
+                    self.done(Some((self.duty, elapsed)))
+                } else if elapsed >= START_MS && self.count >= 2 && (channel.rpm == 0 || elapsed >= 2 * START_MS) {
+                    // A fan that has just begun to turn gets one more reading.
                     if self.duty >= 100 {
                         return Next::Failed(format!("{} did not start again, even at full duty.", self.name));
                     }
@@ -332,7 +359,7 @@ impl Run {
                 self.table.push((self.duty, rpm));
                 self.min = Some((self.duty, rpm));
                 if self.duty <= self.floor {
-                    self.done(None, now)
+                    self.done(None)
                 } else {
                     self.go(Phase::Down, self.duty.saturating_sub(STEP))
                 }
@@ -351,6 +378,7 @@ impl Run {
                 let stop = self.stop.unwrap_or(0);
                 self.go(Phase::Half, stop + HALF)
             }
+            (Phase::Kick, Seen::Stopped) if elapsed < START_MS => Next::Hold(self.duty),
             (Phase::Kick, Seen::Stopped) => Next::Failed(format!("{} did not start again at full duty.", self.name)),
             (Phase::Half, Seen::Steady(rpm)) => {
                 self.table.push((self.duty, rpm));
@@ -358,15 +386,11 @@ impl Run {
                 self.go(Phase::Rest, 0)
             }
             (Phase::Half, Seen::Stopped) => {
-                // It rests already: start from the lowest steady duty.
+                // It rests already.
                 self.stop = Some(self.duty);
-                let from = self.min.map_or(100, |(duty, _)| duty);
-                self.go(Phase::Start, from)
+                self.start()
             }
-            (Phase::Rest, Seen::Stopped) => {
-                let from = self.min.map_or(100, |(duty, _)| duty);
-                self.go(Phase::Start, from)
-            }
+            (Phase::Rest, Seen::Stopped) => self.start(),
             (Phase::Rest, Seen::Steady(_)) => Next::Failed(format!(
                 "{} stopped at {}% but turns at 0%: its speed reading is not reliable enough to calibrate.",
                 self.name, self.stop.unwrap_or(0)
@@ -416,6 +440,17 @@ impl Calibrations {
         self.fans.iter().find(|fan| usize::from(fan.index) == index)
     }
 
+    /// Stores `fan` in place of an earlier calibration of its header, among the calibrations as
+    /// they are now: another program may have stored one meanwhile. A file that cannot be read
+    /// is left alone.
+    pub fn store(root: &Path, board: &BoardDescription, fan: Fan) -> io::Result<Self> {
+        let _lock = crate::configurations::lock_measurements(root)?;
+        let mut stored = Self::load(root, board)?;
+        stored.set(fan);
+        stored.save(root)?;
+        Ok(stored)
+    }
+
     /// Puts `fan` in place of an earlier calibration of its header.
     pub fn set(&mut self, fan: Fan) {
         self.fans.retain(|other| other.index != fan.index);
@@ -423,7 +458,7 @@ impl Calibrations {
         self.fans.sort_by_key(|fan| fan.index);
     }
 
-    pub fn save(&self, root: &Path) -> io::Result<()> {
+    fn save(&self, root: &Path) -> io::Result<()> {
         std::fs::create_dir_all(root)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         crate::configurations::write_atomic(&root.join(FILE), &bytes)
@@ -436,8 +471,8 @@ pub(crate) mod tests {
     use crate::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
     use crate::status::{EngineState, HELD};
 
-    /// A fan as the status block shows it, with the engine applying each asked duty on its
-    /// next tick.
+    /// A fan as the status block shows it: each tick the engine reads the speed the fan has at
+    /// the duty before, then applies the one asked for.
     pub(crate) struct Sim {
         pub index: usize,
         /// A turning fan stops below this duty; a resting one starts from `starts_at`.
@@ -448,6 +483,11 @@ pub(crate) mod tests {
         pub poll_ms: u64,
         pub turning: bool,
         pub rpm: f32,
+        /// How long a resting fan takes to begin turning.
+        pub start_ms: u64,
+        /// The duty it runs at, and since when it is one that starts it.
+        pub duty: u8,
+        pub starting_ms: Option<u64>,
         pub ms: u64,
         pub tick: u64,
         pub asked: Vec<u8>,
@@ -455,28 +495,34 @@ pub(crate) mod tests {
 
     impl Sim {
         pub fn new(stops_below: u8, starts_at: u8) -> Self {
-            Self { index: 2, stops_below, starts_at, max_rpm: 1500.0, floor: 0, poll_ms: 1000, turning: true, rpm: 600.0, ms: 1_700_000_000_000, tick: 0, asked: Vec::new() }
+            Self { index: 2, stops_below, starts_at, max_rpm: 1500.0, floor: 0, poll_ms: 1000, turning: true, rpm: 600.0, start_ms: 0, duty: 30, starting_ms: None,
+                ms: 1_700_000_000_000, tick: 0, asked: Vec::new() }
         }
 
         pub fn step(&mut self, ask: u8) -> StatusBlock {
-            self.ms += self.poll_ms;
             self.tick += 1;
+            // The fan, in steps of a tenth of a second, at the duty it has had since the last tick.
+            for _ in 0..self.poll_ms / 100 {
+                self.ms += 100;
+                if self.turning && self.duty < self.stops_below {
+                    self.turning = false;
+                } else if self.turning || self.duty < self.starts_at {
+                    self.starting_ms = None;
+                } else if self.ms - *self.starting_ms.get_or_insert(self.ms) >= self.start_ms {
+                    self.turning = true;
+                }
+                let target = if self.turning { self.max_rpm * (0.2 + 0.8 * f32::from(self.duty) / 100.0) } else { 0.0 };
+                // About two thirds of the way per second, as a case fan answers.
+                self.rpm += (target - self.rpm) * 0.1;
+                if !self.turning && self.rpm < 60.0 {
+                    self.rpm = 0.0;
+                }
+            }
             let duty = ask.max(self.floor);
             if self.asked.last() != Some(&duty) {
                 self.asked.push(duty);
             }
-            if self.turning && duty < self.stops_below {
-                self.turning = false;
-            } else if !self.turning && duty >= self.starts_at {
-                self.turning = true;
-            }
-            let target = if self.turning { self.max_rpm * (0.2 + 0.8 * f32::from(duty) / 100.0) } else { 0.0 };
-            // About two thirds of the way per second, as a case fan answers.
-            let share = (self.poll_ms as f32 / 1000.0 * 0.65).min(1.0);
-            self.rpm += (target - self.rpm) * share;
-            if !self.turning && self.rpm < 60.0 {
-                self.rpm = 0.0;
-            }
+            self.duty = duty;
             let mut block = StatusBlock { state: EngineState::Running as u32, tick: self.tick, unix_ms: self.ms, ..StatusBlock::default() };
             let channel = &mut block.channels[self.index];
             (channel.rpm, channel.rpm_valid, channel.controlled, channel.manual) = (self.rpm.round() as u16, 1, 1, 1);
@@ -491,7 +537,7 @@ pub(crate) mod tests {
             match run.tick(&block) {
                 Next::Hold(duty) => assert_eq!(duty, run.duty()),
                 Next::Done(fan) => return Ok(fan),
-                Next::Failed(why) => return Err(why),
+                Next::Failed(why) | Next::Stopped(why) => return Err(why),
             }
         }
         panic!("the run never ended");
@@ -568,6 +614,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fan_that_starts_late_is_not_given_a_higher_duty() {
+        for poll_ms in [500, 1000, 3000, 5000] {
+            let mut sim = Sim { poll_ms, start_ms: 4_000, ..Sim::new(28, 37) };
+            let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+            assert_eq!((fan.min_duty, fan.start_duty), (30, Some(40)), "{poll_ms} ms: {:?}", sim.asked);
+            assert!((4_000..=4_000 + 3 * poll_ms.max(1_000) as u32).contains(&fan.start_ms), "a pulse this long starts it: {} at {poll_ms}", fan.start_ms);
+        }
+        let mut quick = Sim::new(28, 37);
+        assert!((900..=3_000).contains(&run(&mut quick, Run::new(2, header(2), None).unwrap()).unwrap().start_ms));
+    }
+
+    /// Runs `sim` with `over` run over the hold: it may change what the engine applies and shows.
+    fn run_over(sim: &mut Sim, mut over: impl FnMut(&Run, &mut Sim, &mut StatusBlock)) -> Result<Fan, String> {
+        let mut run = Run::new(2, header(2), None).unwrap();
+        for _ in 0..2000 {
+            let mut block = sim.step(run.duty());
+            over(&run, sim, &mut block);
+            match run.tick(&block) {
+                Next::Hold(_) => {}
+                Next::Done(fan) => return Ok(fan),
+                Next::Failed(why) | Next::Stopped(why) => return Err(why),
+            }
+        }
+        panic!("the run never ended");
+    }
+
+    #[test]
+    fn identify_during_the_start_does_not_pass_for_a_start() {
+        // It turns at 30% and starts at 57%. Identify sets it turning while a duty that does not
+        // start it is tried: before the engine applied that duty, and after.
+        for wait in [0, 3] {
+            let (mut sim, mut left, mut seen) = (Sim::new(28, 57), 5, 0);
+            let fan = run_over(&mut sim, |run, sim, block| {
+                seen += u32::from(run.phase == Phase::Start && run.duty() == 35);
+                if seen > wait && left > 0 {
+                    left -= 1;
+                    sim.duty = 100;
+                    (block.channels[2].identify, block.channels[2].applied_duty) = (HELD | left, 100.0);
+                    if left == 0 { block.channels[2].identify = HELD | 1; }
+                }
+            }).unwrap();
+            assert_eq!((left, fan.min_duty, fan.start_duty), (0, 30, Some(60)), "after {wait}: {:?}", sim.asked);
+        }
+    }
+
+    #[test]
+    fn a_changed_wall_clock_neither_stretches_nor_ends_a_run() {
+        let undisturbed = {
+            let mut sim = Sim::new(28, 37);
+            (run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap().start_duty, sim.tick)
+        };
+        for jump in [3_600_000_i64, -3_600_000] {
+            for at in (5..undisturbed.1).step_by(7) {
+                let mut sim = Sim::new(28, 37);
+                let fan = run_over(&mut sim, |_, sim, block| {
+                    if sim.tick >= at { block.unix_ms = block.unix_ms.checked_add_signed(jump).unwrap(); }
+                }).unwrap();
+                assert_eq!(fan.start_duty, undisturbed.0, "{jump} at {at}");
+                assert!(sim.tick.abs_diff(undisturbed.1) <= 20, "{jump} at {at}: {} ticks, not {}", sim.tick, undisturbed.1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_ends_when_the_engine_or_its_configuration_changes() {
+        let ends = |change: fn(&mut StatusBlock)| run_over(&mut Sim::new(28, 37), |_, sim, block| if sim.tick >= 40 { change(block) }).unwrap_err();
+        assert_eq!(ends(|block| block.config_revision = 9), "Calibrating SYS_FAN1 stopped: the engine took a changed configuration.");
+        assert_eq!(ends(|block| block.pid = 9), "Calibrating SYS_FAN1 stopped: the engine was restarted.");
+        // Full duty after a hold that a temperature ended is no hold to go on with.
+        let why = ends(|block| {
+            (block.channels[2].identify, block.channels[2].applied_duty) = (crate::status::AFTER_HOLD, 100.0);
+            block.set_message("Holds ended: a temperature reached 100 °C.");
+        });
+        assert_eq!(why, "Calibrating SYS_FAN1 stopped: the engine ended the hold. Holds ended: a temperature reached 100 °C.");
+    }
+
+    #[test]
     fn a_run_fails_with_the_reason_when_it_cannot_measure() {
         // No speed signal by configuration.
         let mut config = crate::config::Config::example();
@@ -591,7 +714,7 @@ pub(crate) mod tests {
                 break;
             }
         }
-        assert_eq!(last, Next::Failed("Calibrating SYS_FAN1 stopped: the engine is not controlling the fans, so there is nothing to hold.".into()));
+        assert_eq!(last, Next::Stopped("Calibrating SYS_FAN1 stopped: the engine is not controlling the fans, so there is nothing to hold.".into()));
         assert_eq!(block.tick, 13, "after the time a slow engine may take");
 
         // The engine ends the hold part-way.
@@ -604,7 +727,7 @@ pub(crate) mod tests {
         let mut block = sim.step(calibration.duty());
         block.channels[2].identify = 0;
         block.set_message("Holds ended: a temperature reached 100 °C.");
-        assert_eq!(calibration.tick(&block), Next::Failed(
+        assert_eq!(calibration.tick(&block), Next::Stopped(
             "Calibrating SYS_FAN1 stopped: the engine ended the hold. Holds ended: a temperature reached 100 °C.".into()));
 
         // The speed reading goes away.
@@ -640,7 +763,7 @@ pub(crate) mod tests {
     #[test]
     fn speeds_between_measured_duties_are_interpolated() {
         let fan = Fan {
-            index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty: 30, min_rpm: 600, stops: true, start_duty: Some(40),
+            index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty: 30, min_rpm: 600, stops: true, start_duty: Some(40), start_ms: 2_000,
             table: vec![(100, 1500), (50, 900), (30, 600)], unix_s: 0,
         };
         assert_eq!(fan.rpm_at(100), Some(1500));
@@ -657,12 +780,20 @@ pub(crate) mod tests {
         assert_eq!(Calibrations::load(&dir, BOARD).unwrap().fans(), []);
         let fan = |index: u8| Fan {
             index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty: 30, min_rpm: 600, stops: true,
-            start_duty: Some(40), table: vec![(100, 1500), (30, 600)], unix_s: 5,
+            start_duty: Some(40), start_ms: 2_000, table: vec![(100, 1500), (30, 600)], unix_s: 5,
         };
         let mut stored = Calibrations::load(&dir, BOARD).unwrap();
         stored.set(fan(4));
         stored.set(fan(2));
-        stored.set(Fan { max_rpm: 1400, ..fan(4) });
+        stored.save(&dir).unwrap();
+        // Another program stores one meanwhile: neither result is lost.
+        stored.set(Fan { max_rpm: 1400, table: vec![(100, 1400), (30, 600)], ..fan(4) });
+        assert_eq!(Calibrations::store(&dir, BOARD, stored.fan(4).unwrap().clone()).unwrap(), stored);
+        std::thread::scope(|scope| for index in [5, 6] {
+            let (dir, fan) = (&dir, fan(index));
+            scope.spawn(move || Calibrations::store(dir, BOARD, fan).unwrap());
+        });
+        assert_eq!(Calibrations::load(&dir, BOARD).unwrap().fans().iter().map(|fan| fan.index).collect::<Vec<_>>(), [2, 4, 5, 6]);
         stored.save(&dir).unwrap();
         let loaded = Calibrations::load(&dir, BOARD).unwrap();
         assert_eq!(loaded, stored);
@@ -678,11 +809,19 @@ pub(crate) mod tests {
         std::fs::write(dir.join(FILE), &text).unwrap();
         assert_eq!(Calibrations::load(&dir, BOARD).unwrap().fans().iter().map(|fan| fan.index).collect::<Vec<_>>(), [4]);
         for bad in [Fan { index: 99, ..fan(2) }, Fan { table: vec![], ..fan(2) }, Fan { table: vec![(100, 1500), (100, 600)], ..fan(2) },
-            Fan { min_duty: 20, ..fan(2) }, Fan { max_rpm: 0, ..fan(2) }, Fan { start_duty: Some(101), ..fan(2) }] {
+            Fan { min_duty: 20, ..fan(2) }, Fan { max_rpm: 0, ..fan(2) }, Fan { start_duty: Some(101), ..fan(2) },
+            // Nothing a run can have found: a fan that stops and never started, or starts below
+            // where it stops, no speed at a steady duty, a pump that stops or runs too slowly.
+            Fan { start_duty: None, start_ms: 0, ..fan(2) }, Fan { stops: false, ..fan(2) }, Fan { start_duty: Some(25), ..fan(2) }, Fan { start_ms: 0, ..fan(2) },
+            Fan { min_rpm: 0, table: vec![(100, 1500), (30, 0)], ..fan(2) }, Fan { max_rpm: 1400, ..fan(2) }, Fan { min_rpm: 500, ..fan(2) },
+            fan(1), Fan { stops: false, start_duty: None, start_ms: 0, ..fan(1) }] {
             assert!(!bad.valid(BOARD), "{bad:?}");
         }
+        assert!(Fan { min_duty: 50, table: vec![(100, 1500), (50, 600)], stops: false, start_duty: None, start_ms: 0, ..fan(1) }.valid(BOARD));
         std::fs::write(dir.join(FILE), "not json").unwrap();
         assert_eq!(Calibrations::load(&dir, BOARD).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(Calibrations::store(&dir, BOARD, fan(2)).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "not json", "left for the user to look at");
         std::fs::write(dir.join(FILE), vec![b' '; MAX_BYTES as usize + 1]).unwrap();
         assert!(Calibrations::load(&dir, BOARD).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

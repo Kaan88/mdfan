@@ -7,7 +7,7 @@ use std::io;
 use fanctl_core::board::BoardDescription;
 use fanctl_core::calibration::Calibrations;
 use fanctl_core::config::Config;
-use fanctl_core::configurations::{Configurations, Name};
+use fanctl_core::configurations::{Configurations, MAX_NAMED, Name};
 use fanctl_core::cooling_map::Maps;
 use fanctl_core::generator::{Preset, generate};
 use serde_json::{Value, json};
@@ -45,6 +45,15 @@ pub fn save_new(configurations: &Configurations, base: &str, config: &Config) ->
         }
     }
     Err(format!("{base} could not be stored: every name up to {base} {NAMES} is taken"))
+}
+
+/// Why `wanted` more configurations cannot be stored.
+fn no_room(configurations: &Configurations, wanted: usize) -> Option<String> {
+    match configurations.list() {
+        Ok(names) if names.len() + wanted <= MAX_NAMED => None,
+        Ok(names) => Some(format!("nothing is stored: there are {} configurations, and mdfan keeps {MAX_NAMED} at most. Delete some first.", names.len())),
+        Err(error) => Some(format!("nothing is stored: the configurations could not be listed: {error}")),
+    }
 }
 
 /// One preset as JSON. `saved_as` is the name it was stored under, if it was.
@@ -88,7 +97,8 @@ pub fn run_presets(board: &BoardDescription, save: bool, out: Out) -> Result<Ans
     let maps = Maps::load(root, board).map_err(|error| format!("the stored cooling maps could not be read: {error}"))?;
     let presets = generate(board, &config, &calibrations, &maps)?;
     let mut answers = Vec::with_capacity(presets.len());
-    let mut error = None;
+    // All of them or none.
+    let mut error = if save { no_room(&configurations, presets.len()) } else { None };
     for preset in &presets {
         let mut saved_as = None;
         if save && error.is_none() {
@@ -142,6 +152,9 @@ mod tests {
         assert_eq!(configurations.active().unwrap(), Name::default());
         assert_eq!(configurations.load(&Name::default(), None).unwrap(), Config::example());
         assert!(save("a/b").is_err());
+        let room = MAX_NAMED - configurations.list().unwrap().len();
+        assert_eq!(no_room(&configurations, room), None);
+        assert!(no_room(&configurations, room + 1).unwrap().starts_with("nothing is stored"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

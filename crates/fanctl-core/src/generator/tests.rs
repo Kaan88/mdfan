@@ -28,7 +28,7 @@ fn maps(loads: Vec<(&str, Vec<GroupMap>)>) -> Maps {
 fn fan(index: u8, min_duty: u8, stops: bool) -> Fan {
     Fan {
         index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 500, stops,
-        start_duty: stops.then_some(min_duty + 5), table: vec![(100, 1500), (min_duty, 500)], unix_s: 0,
+        start_duty: stops.then_some(min_duty + 5), start_ms: if stops { 2_040 } else { 0 }, table: vec![(100, 1500), (min_duty, 500)], unix_s: 0,
     }
 }
 

@@ -390,6 +390,19 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
     Some(0)
 }
 
+/// The control tick's watchdog: a due tick runs even if its `WM_TIMER` is late, and so does one
+/// that ends a hold before the next poll.
+fn run_due_tick(hwnd: HWND) {
+    if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = Instant::now();
+    if SCHEDULE.with_borrow(|schedule| schedule.is_due(now)) || DAEMON.with_borrow(|daemon| daemon.as_ref().is_some_and(|daemon| daemon.hold_due(now))) {
+        TIMER_MS.set(0);
+        on_tick(hwnd);
+    }
+}
+
 /// Check the selector independently of the hardware poll interval (which can be five seconds).
 fn on_config_tick(hwnd: HWND) {
     if win::stop_requested() {
@@ -431,11 +444,7 @@ fn on_config_tick(hwnd: HWND) {
             }
         }
     }
-    // The control tick's watchdog: a due tick runs here even if its WM_TIMER is late.
-    if SCHEDULE.with_borrow(|schedule| schedule.is_due(Instant::now())) {
-        TIMER_MS.set(0);
-        on_tick(hwnd);
-    }
+    run_due_tick(hwnd);
     // Last, as in a tick: it may call the shell.
     poll_updates();
 }
@@ -620,7 +629,9 @@ pub fn run() -> ExitCode {
 
     let outcome = std::panic::catch_unwind(|| {
         start(hwnd);
-        win::message_loop();
+        // Windows makes a timer message only when no other one waits, and any program may post
+        // some to this window. However many it posts, a control tick that is due runs.
+        win::message_loop(|| run_due_tick(hwnd));
     });
     win::kill_timer(hwnd, TICK_TIMER);
     win::kill_timer(hwnd, CONFIG_TIMER);

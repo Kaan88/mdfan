@@ -38,12 +38,12 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     let sub = if measuring { app.measure_summary() } else { sub };
     ui::heading(p, &pal, l.left, l.head.y + 28.0, title, &sub, edge - 10.0);
     if !app.organizing {
-        button::draw(p, &pal, l.start_stop, if app.start_stop { "Done" } else { "Start / Stop" },
+        button::draw(p, &pal, l.start_stop, if measuring && app.measuring() { "Back" } else if app.start_stop { "Done" } else { "Start / Stop" },
             Kind::Secondary, app.button_look(T::StartStop, l, window_focused));
     }
     for (target, rect, label, kind) in [
         (T::UseMeasured, l.use_measured, "Use measured", Kind::Primary),
-        (T::Measure, l.measure, "Measure", Kind::Secondary),
+        (T::Measure, l.measure, if app.measuring() { "Running…" } else { "Measure" }, Kind::Secondary),
         (T::MeasureAll, l.measure_all, if app.measuring() { "Stop" } else { "Measure all" }, Kind::Secondary),
     ] {
         if rect.w > 0.0 {

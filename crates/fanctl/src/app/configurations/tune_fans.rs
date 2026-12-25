@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::{CHANNEL_COUNT, Config};
-use fanctl_core::configurations::parse_config;
+use fanctl_core::configurations::{MAX_NAMED, parse_config};
 use fanctl_core::cooling_map::{LoadMap, Maps, Next, Plan, Run};
 use fanctl_core::generator::{self, Preset};
-use fanctl_core::hold::Renewal;
+use fanctl_core::hold::{Exclusive, Renewal};
 
 use super::tuning::awake::Awake;
 use super::tuning::workload::{self, Task, Tools, Worker};
@@ -150,6 +150,8 @@ struct Active {
     holds: Holds,
     /// Since when the engine publishes no status.
     silent: Option<Instant>,
+    /// Kept to the end of the run: no other program holds fans meanwhile.
+    _turn: Option<Exclusive>,
     _awake: Option<Awake>,
 }
 
@@ -271,7 +273,7 @@ fn limit_after(limit: u16, action: FansAction) -> Option<u16> {
 /// `wanted`, or the first of "Silent 2", "Silent 3" … that no configuration has.
 fn free_name(wanted: &str, names: &[Name]) -> Option<Name> {
     std::iter::once(wanted.to_owned())
-        .chain((2..=513).map(|n| format!("{wanted} {n}")))
+        .chain((2..=MAX_NAMED + 1).map(|n| format!("{wanted} {n}")))
         .filter_map(|name| Name::parse(&name).ok())
         .find(|name| !names.contains(name))
 }
@@ -283,7 +285,7 @@ impl Manager {
         let results = self.fans.results.as_mut().ok_or("Nothing to save.")?;
         let preset = results.presets.as_ref().ok().and_then(|presets| presets.get(i)).ok_or("Nothing to save.")?;
         let names = store.list().map_err(|error| format!("Could not list configurations: {error}"))?;
-        if names.len() >= 512 {
+        if names.len() >= MAX_NAMED {
             return Err("The configuration list is full. Delete one first.".into());
         }
         let name = free_name(preset.style.name(), &names).ok_or("No free name was found.")?;
@@ -370,7 +372,7 @@ impl FanApp {
         if self.identify_busy() {
             return Err("Identify is running.".into());
         }
-        if self.status.as_ref().is_some_and(|block| block.channels.iter().any(|channel| channel.held())) {
+        if self.status.as_ref().is_some_and(|block| block.channels.iter().any(|channel| channel.held() || channel.after_hold())) {
             return Err("A fan is held at a fixed speed. Wait until that is over.".into());
         }
         if self.chosen_loads().next().is_none() {
@@ -431,13 +433,21 @@ impl FanApp {
         }
     }
 
-    /// Keeps the map of a finished load; why it could not be stored.
+    /// Keeps the map of a finished load, beside what another program may have stored
+    /// meanwhile; why it could not be stored.
     fn store_map(&mut self, map: LoadMap) -> Option<String> {
-        let root = self.measure.root.clone();
+        let (root, board) = (self.measure.root.clone(), self.description());
         let fans = self.fans_mut()?;
+        let error = match root.zip(board).map(|(root, board)| Maps::update(&root, board, |maps| maps.set(map.clone()))) {
+            Some(Ok(maps)) => {
+                fans.maps = maps;
+                return None;
+            }
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
         fans.maps.set(map);
-        let error = fans.maps.save(&root?).err()?;
-        Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}"))
+        error.map(|error| format!("The measurement could not be stored, so it lasts until mdfan closes: {error}"))
     }
 
     /// The active configuration as its file has it: the editor's copy also lists the headers
@@ -612,6 +622,7 @@ impl FanApp {
             current: None,
             holds: Holds::default(),
             silent: None,
+            _turn: self.source.turn()?,
             _awake: Awake::hold(),
         };
         self.next_load(active);
@@ -736,13 +747,15 @@ impl FanApp {
                 match current.run.tick(block) {
                     Next::Hold(wanted) => wanted,
                     Next::Done(map) => return Step::Mapped(map),
-                    Next::Failed(why) => return Step::Failed(why),
+                    // The engine ended a hold, refused one or lost a reading. The same would
+                    // meet the next load.
+                    Next::Failed(why) => return Step::Over(why),
                 }
             }
         };
         match active.holds.ask(&wanted, now, &mut *self.source) {
             Ok(()) => Step::Going,
-            Err(why) => Step::Failed(why),
+            Err(why) => Step::Over(why),
         }
     }
 
@@ -803,3 +816,6 @@ impl FanApp {
         Some((fans.scroll - from).abs() >= 0.5)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{BoardDescription, HeaderRole};
 use crate::calibration::Calibrations;
 use crate::config::{CHANNEL_COUNT, Config, PUMP_MIN_DUTY};
-use crate::hold;
+use crate::hold::{self, Feed};
 use crate::status::StatusBlock;
 
 /// The file the maps of one board are kept in, beside the configurations.
@@ -65,8 +65,6 @@ const COOL_DOWN_MS: u64 = 60_000;
 /// than this many readings.
 const LIMIT_MS: u64 = 5_000;
 const LIMIT_SAMPLES: usize = 3;
-/// The most time one tick counts for. The status carries the wall clock, which can be set.
-const TICK_MAX_MS: u64 = 15_000;
 
 const MAX_BYTES: u64 = 256 * 1024;
 
@@ -88,6 +86,9 @@ pub struct Plan {
     /// The load's name, as the map is stored and shown: "CPU load", "Rust build".
     pub load: String,
     pub groups: Vec<Group>,
+    /// Header indices the engine controls that have nothing to test: fans that only turn at
+    /// full speed. They stay at [`REFERENCE`] too, or their curves would move the temperatures.
+    pub steady: Vec<u8>,
     /// A group's steps end when the CPU or the GPU reaches this, in °C.
     pub limit_c: f32,
 }
@@ -126,15 +127,13 @@ impl Plan {
         if found.is_empty() {
             return Err("The engine controls no fan, so there is nothing to map. Give a fan a profile first.".into());
         }
-        let groups: Vec<Group> = found
-            .into_iter()
-            .map(|(_, group, floor)| Group { steps: steps_to(floor), ..group })
-            .filter(|group| !group.steps.is_empty())
-            .collect();
+        let (groups, steady): (Vec<Group>, Vec<Group>) =
+            found.into_iter().map(|(_, group, floor)| Group { steps: steps_to(floor), ..group }).partition(|group| !group.steps.is_empty());
         if groups.is_empty() {
             return Err("No controlled fan keeps turning below full speed, so there is nothing to map.".into());
         }
-        Ok(Self { load: load.to_string(), groups, limit_c })
+        let steady = steady.into_iter().flat_map(|group| group.headers).collect();
+        Ok(Self { load: load.to_string(), groups, steady, limit_c })
     }
 }
 
@@ -188,8 +187,8 @@ pub struct Effect {
     /// at the reference, in °C.
     pub cpu_rise: f32,
     pub gpu_rise: Option<f32>,
-    /// The lowest tested duty at which both temperatures stayed within [`TOLERANCE_C`] of the
-    /// reference: more speed than this did not help under this load.
+    /// The lowest duty down to which, at every tested one, both temperatures stayed within
+    /// [`TOLERANCE_C`] of the reference: more speed than this did not help under this load.
     pub knee: u8,
 }
 
@@ -206,7 +205,7 @@ impl GroupMap {
         Some(Effect {
             cpu_rise: lowest.cpu - reference.cpu,
             gpu_rise: gpu_rise(lowest),
-            knee: tested.iter().rev().find(unchanged).unwrap_or(reference).duty,
+            knee: tested.iter().take_while(unchanged).last().unwrap_or(reference).duty,
         })
     }
 
@@ -301,11 +300,7 @@ pub struct Run {
     /// The group being tested, and its step: 0 is the reference, n the plan's nth duty.
     group: usize,
     step: usize,
-    /// The engine tick last seen and its wall clock.
-    tick: Option<u64>,
-    unix_ms: Option<u64>,
-    /// The run's own clock, which follows the wall clock but never jumps.
-    clock_ms: u64,
+    feed: Feed,
     /// When this step's duties were first waited for, and when the status first showed all of
     /// them applied.
     asked_ms: Option<u64>,
@@ -338,6 +333,13 @@ impl Run {
             return Err("The temperature limit is not a number.".into());
         }
         let mut seen = [false; CHANNEL_COUNT];
+        for header in &plan.steady {
+            match seen.get_mut(usize::from(*header)) {
+                Some(seen) if !*seen => *seen = true,
+                Some(_) => return Err(format!("Fan header {header} is in the plan twice.")),
+                None => return Err(format!("The plan names a fan header that does not exist: {header}.")),
+            }
+        }
         for group in &plan.groups {
             let name = &group.name;
             if group.headers.is_empty() {
@@ -365,9 +367,7 @@ impl Run {
             plan,
             group: 0,
             step: 0,
-            tick: None,
-            unix_ms: None,
-            clock_ms: 0,
+            feed: Feed::default(),
             asked_ms: None,
             applied_ms: None,
             interruptions: 0,
@@ -389,6 +389,9 @@ impl Run {
         if self.over.is_some() {
             return holds;
         }
+        for header in &self.plan.steady {
+            holds[usize::from(*header)] = Some(REFERENCE);
+        }
         for (position, group) in self.plan.groups.iter().enumerate() {
             let duty = if position == self.group { self.duty() } else { REFERENCE };
             for header in &group.headers {
@@ -404,7 +407,7 @@ impl Run {
             (Some(Next::Done(_)), _) => return format!("{}: finished", self.plan.load),
             (Some(_), _) => return format!("{}: stopped", self.plan.load),
             (None, None) => "setting the fans",
-            (None, Some(applied)) if self.clock_ms - applied < self.lead_ms() => {
+            (None, Some(applied)) if self.feed.ms() - applied < self.lead_ms() => {
                 if self.first() { "warming up" } else { "cooling down" }
             }
             (None, Some(_)) => "settling",
@@ -443,7 +446,7 @@ impl Run {
     fn reached(&self) -> f32 {
         let steps = |groups: &[Group]| groups.iter().map(|group| 1 + group.steps.len()).sum::<usize>();
         let part = self.applied_ms.map_or(0.0, |applied| {
-            (self.clock_ms - applied) as f32 / (self.lead_ms() + STEP_MAX_MS) as f32
+            (self.feed.ms() - applied) as f32 / (self.lead_ms() + STEP_MAX_MS) as f32
         });
         let behind = (steps(&self.plan.groups[..self.group]) + self.step) as f32;
         (behind + part.min(1.0)) / steps(&self.plan.groups) as f32
@@ -454,14 +457,14 @@ impl Run {
         if let Some(over) = &self.over {
             return over.clone();
         }
-        if self.tick == Some(block.tick) {
+        if !self.feed.take(block) {
             return Next::Hold(self.holds());
         }
-        self.tick = Some(block.tick);
-        let passed = self.unix_ms.map_or(0, |last| block.unix_ms.saturating_sub(last));
-        self.unix_ms = Some(block.unix_ms);
-        self.clock_ms += passed.min(TICK_MAX_MS);
-        let over = match self.advance(block) {
+        let step = match self.feed.changed(block) {
+            Some(why) => Err(why.to_string()),
+            None => self.advance(block),
+        };
+        let over = match step {
             Ok(None) => {
                 self.progress = self.progress.max(self.reached());
                 return Next::Hold(self.holds());
@@ -478,7 +481,7 @@ impl Run {
 
     /// Takes the readings of one new tick: the map when they end the run, or why it failed.
     fn advance(&mut self, block: &StatusBlock) -> Result<Option<LoadMap>, String> {
-        let now = self.clock_ms;
+        let now = self.feed.ms();
         let mut waiting = None;
         for (index, duty) in self.holds().into_iter().enumerate() {
             let Some(duty) = duty else { continue };
@@ -597,7 +600,7 @@ impl Run {
 
     /// Whether most of the latest readings are at the limit or above. One spike is not.
     fn over_limit(&self) -> bool {
-        let recent = self.samples.iter().filter(|sample| self.clock_ms - sample.ms < LIMIT_MS).count().max(LIMIT_SAMPLES);
+        let recent = self.samples.iter().filter(|sample| self.feed.ms() - sample.ms < LIMIT_MS).count().max(LIMIT_SAMPLES);
         let limit = self.plan.limit_c;
         // Without a GPU reading its value is NaN, which is never at the limit.
         let hot = self.samples.iter().rev().take(recent).filter(|sample| sample.cpu >= limit || sample.gpu >= limit).count();
@@ -608,7 +611,7 @@ impl Run {
     /// window before it.
     fn still(&self) -> bool {
         let (before, last): (Vec<Sample>, Vec<Sample>) =
-            self.samples.iter().copied().partition(|sample| self.clock_ms - sample.ms >= WINDOW_MS);
+            self.samples.iter().copied().partition(|sample| self.feed.ms() - sample.ms >= WINDOW_MS);
         if before.len().min(last.len()) < WINDOW_SAMPLES {
             return false;
         }
@@ -623,7 +626,7 @@ impl Run {
     pub fn partial(&self) -> Option<LoadMap> {
         (!self.finished.is_empty()).then(|| LoadMap {
             load: self.plan.load.clone(),
-            unix_s: self.unix_ms.unwrap_or(0) / 1000,
+            unix_s: self.feed.unix_s(),
             limit_c: self.plan.limit_c,
             groups: self.finished.clone(),
         })
@@ -660,10 +663,14 @@ impl Maps {
         for map in &mut stored.loads {
             let mut seen = [false; CHANNEL_COUNT];
             map.groups.retain(|group| {
-                group.valid(board)
+                // A group left out takes no header from the ones after it.
+                let mut with = seen;
+                let fits = group.valid(board)
                     && group.headers.iter().all(|header| {
-                        seen.get_mut(usize::from(*header)).is_some_and(|seen| !std::mem::replace(seen, true))
-                    })
+                        with.get_mut(usize::from(*header)).is_some_and(|seen| !std::mem::replace(seen, true))
+                    });
+                if fits { seen = with; }
+                fits
             });
         }
         stored.loads.retain(|map| map.limit_c.is_finite() && !map.groups.is_empty());
@@ -680,6 +687,19 @@ impl Maps {
         self.loads.iter().find(|map| map.load == load)
     }
 
+    /// Stores what `change` makes of the maps as they are now: another program may have stored
+    /// one meanwhile. A file that cannot be read is left alone.
+    pub fn update(root: &Path, board: &BoardDescription, change: impl FnOnce(&mut Self)) -> io::Result<Self> {
+        let _lock = crate::configurations::lock_measurements(root)?;
+        let mut maps = Self::load(root, board)?;
+        let before = maps.clone();
+        change(&mut maps);
+        if maps != before {
+            maps.save(root)?;
+        }
+        Ok(maps)
+    }
+
     /// Puts `map` in place of an earlier map of its load. The maps stay in the order of their
     /// loads' names.
     pub fn set(&mut self, map: LoadMap) {
@@ -692,7 +712,7 @@ impl Maps {
         self.loads.retain(|map| map.load != load);
     }
 
-    pub fn save(&self, root: &Path) -> io::Result<()> {
+    fn save(&self, root: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         // A larger file would be refused by every later load, with all its maps.
         if bytes.len() as u64 > MAX_BYTES {
@@ -766,7 +786,7 @@ mod tests {
     }
 
     fn plan(limit_c: f32) -> Plan {
-        Plan { load: "CPU load".into(), groups: vec![group("CPU", &[0], &[80, 50]), group("Case", &[2, 4], &[70, 40])], limit_c }
+        Plan { load: "CPU load".into(), groups: vec![group("CPU", &[0], &[80, 50]), group("Case", &[2, 4], &[70, 40])], steady: vec![], limit_c }
     }
 
     /// Runs to the end. `change` may alter each block before the run sees it.
@@ -951,6 +971,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fan_with_nothing_to_test_stays_at_full_speed_for_the_whole_run() {
+        let mut sim = Sim::new(60.0, None);
+        let map = drive(&mut sim, &mut Run::new(Plan { steady: vec![5], ..plan(90.0) }).unwrap(), |_, _| {}).unwrap();
+        assert!(sim.asked.iter().all(|holds| holds[5] == Some(100)), "{:?}", sim.asked);
+        assert_eq!(map.groups.len(), 2, "it is no group of the map");
+        // The run needs its hold as much as the others.
+        let mut sim = Sim::new(60.0, None);
+        let why = drive(&mut sim, &mut Run::new(Plan { steady: vec![5], ..plan(90.0) }).unwrap(), |tick, block| {
+            if tick >= 30 { block.channels[5].identify = 0; }
+        }).unwrap_err();
+        assert_eq!(why, "Mapping CPU load stopped: the engine ended the hold.");
+    }
+
+    #[test]
+    fn a_run_ends_when_the_engine_or_its_configuration_changes() {
+        let ends = |change: fn(&mut StatusBlock)| {
+            let mut run = Run::new(plan(90.0)).unwrap();
+            drive(&mut Sim::new(60.0, None), &mut run, |tick, block| if tick >= 500 { change(block) }).map_err(|why| (why, run.partial().map(|map| map.groups.len()))).unwrap_err()
+        };
+        assert_eq!(ends(|block| block.config_revision = 9), ("Mapping CPU load stopped: the engine took a changed configuration.".into(), Some(1)));
+        assert_eq!(ends(|block| block.pid = 9).0, "Mapping CPU load stopped: the engine was restarted.");
+    }
+
+    #[test]
     fn a_plan_that_cannot_run_is_refused() {
         let refused = |change: fn(&mut Plan)| {
             let mut plan = plan(90.0);
@@ -962,6 +1006,9 @@ mod tests {
         assert!(refused(|plan| plan.groups[0].headers.clear()).contains("no fan"));
         assert!(refused(|plan| plan.groups[0].headers = vec![CHANNEL_COUNT as u8]).contains("does not exist"));
         assert!(refused(|plan| plan.groups[1].headers = vec![0]).contains("twice"));
+        assert!(refused(|plan| plan.steady = vec![4]).contains("twice"));
+        assert!(refused(|plan| plan.steady = vec![5, 5]).contains("twice"));
+        assert!(refused(|plan| plan.steady = vec![CHANNEL_COUNT as u8]).contains("does not exist"));
         assert!(refused(|plan| plan.groups[0].steps.clear()).contains("no duty"));
         assert!(refused(|plan| plan.groups[0].steps = vec![100, 50]).contains("not below 100%"));
         assert!(refused(|plan| plan.groups[0].steps = vec![50, 80]).contains("falling order"));
@@ -971,7 +1018,7 @@ mod tests {
     fn fan(index: u8, min_duty: u8) -> Fan {
         Fan {
             index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 600, stops: true,
-            start_duty: Some(min_duty), table: vec![(100, 1500), (min_duty, 600)], unix_s: 0,
+            start_duty: Some(min_duty), start_ms: 2_000, table: vec![(100, 1500), (min_duty, 600)], unix_s: 0,
         }
     }
 
@@ -1008,7 +1055,7 @@ mod tests {
         let plan = of(&config, &calibrations).unwrap();
         assert_eq!(plan.groups[1].steps, [90, 75, 65, 50]);
         assert_eq!(plan.groups[2], group("Chassis", &[2, 3], &[85, 75, 60, 45]));
-        assert_eq!(plan.groups.len(), 3);
+        assert_eq!((plan.groups.len(), &plan.steady), (3, &vec![4]));
         for index in 0..4 {
             calibrations.set(fan(index, 100));
         }
@@ -1058,6 +1105,9 @@ mod tests {
         let cooler = mapped("Case", &[2], vec![reading(100, 60.0, None), reading(50, 57.0, None)]);
         assert_eq!(cooler.effect().unwrap().knee, 50);
         assert_eq!(mapped("Case", &[2], vec![]).effect(), None);
+        // A load that dipped at the last step does not make the speeds above it useless.
+        let dipped = mapped("CPU", &[0], vec![reading(100, 70.0, None), reading(75, 70.6, None), reading(50, 78.0, None), reading(25, 70.8, None)]);
+        assert_eq!(dipped.effect().unwrap().knee, 75);
     }
 
     #[test]
@@ -1078,12 +1128,19 @@ mod tests {
         assert_eq!(stored.get("Rust build").map(|map| map.unix_s), Some(9));
         let other = crate::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
         assert_eq!(Maps::load(&dir, other).unwrap().loads(), []);
+        // Another program stores a map meanwhile: neither is lost.
+        std::thread::scope(|scope| for name in ["One", "Two"] {
+            let (dir, map) = (&dir, load(name, vec![mapped("CPU", &[0], good())]));
+            scope.spawn(move || Maps::update(dir, BOARD, |maps| maps.set(map)).unwrap());
+        });
+        assert_eq!(Maps::load(&dir, BOARD).unwrap().loads().len(), 4);
         maps.remove("CPU load");
         assert!(maps.get("CPU load").is_none());
 
         maps.set(load("Mixed", vec![
             mapped("CPU", &[0], good()),
-            mapped("CPU again", &[0], good()),
+            mapped("CPU and top", &[4, 0], good()),
+            mapped("Top", &[4], good()),
             mapped("Nowhere", &[99], good()),
             mapped("Slow pump", &[1], vec![reading(100, 60.0, None), reading(40, 65.0, None)]),
             mapped("No reference", &[2], vec![reading(80, 60.0, None)]),
@@ -1095,7 +1152,7 @@ mod tests {
         maps.save(&dir).unwrap();
         let stored = Maps::load(&dir, BOARD).unwrap();
         assert_eq!(stored.loads().iter().map(|map| map.load.as_str()).collect::<Vec<_>>(), ["Mixed", "Rust build"]);
-        assert_eq!(stored.get("Mixed").unwrap().groups, [mapped("CPU", &[0], good())]);
+        assert_eq!(stored.get("Mixed").unwrap().groups, [mapped("CPU", &[0], good()), mapped("Top", &[4], good())]);
 
         // A map too large to read back is refused and leaves the stored file alone.
         maps.set(load(&"x".repeat(MAX_BYTES as usize), vec![mapped("CPU", &[0], good())]));
@@ -1103,6 +1160,8 @@ mod tests {
         assert_eq!(Maps::load(&dir, BOARD).unwrap(), stored);
         std::fs::write(dir.join(FILE), "not json").unwrap();
         assert_eq!(Maps::load(&dir, BOARD).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(Maps::update(&dir, BOARD, |maps| maps.set(load("CPU load", vec![mapped("CPU", &[0], good())]))).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "not json", "left for the user to look at");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

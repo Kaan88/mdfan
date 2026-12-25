@@ -403,6 +403,10 @@ impl StatusSource for DemoStatus {
         Some(block)
     }
 
+    fn turn(&self) -> Result<Option<fanctl_core::hold::Exclusive>, String> {
+        Ok(None)
+    }
+
     fn hand_back(&mut self) -> Result<u32, String> {
         self.hand_back.clone()
     }

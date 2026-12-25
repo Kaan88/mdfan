@@ -3330,9 +3330,9 @@ impl App for FanApp {
                 let minimized = cx.window().is_minimized() == Some(true);
                 let (w, h) = cx.size();
                 if (cx.hidden() || minimized || w <= 0.0 || h <= 0.0)
-                    && !self.tuning_recording() && !self.tuning_fans()
+                    && !self.tuning_recording() && !self.tuning_fans() && !self.measuring()
                 {
-                    // A benchmark still needs status samples while a workload is in front.
+                    // These still need status samples, and their holds renewals, out of sight.
                 } else {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());

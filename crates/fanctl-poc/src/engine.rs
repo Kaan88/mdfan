@@ -31,6 +31,16 @@ pub fn runs(block: &StatusBlock, name: &Name, config: &Config) -> bool {
     block.config_revision == named_revision(revision, name.as_str()) || block.config_revision == revision
 }
 
+/// The active configuration, once the engine runs it: a measurement goes by its settings.
+pub fn running(board: &BoardDescription, block: &StatusBlock) -> Result<(Name, Config), String> {
+    let (name, config) = active(board)?;
+    if runs(block, &name, &config) {
+        Ok((name, config))
+    } else {
+        Err(format!("the engine does not run the configuration {name} as it is stored. If it was just changed, wait a few seconds and run this again."))
+    }
+}
+
 /// Refuses a status no engine keeps up to date.
 pub fn check_live(block: &StatusBlock, now_ms: u64) -> Result<(), String> {
     if block.state() == EngineState::Stopped {
@@ -71,6 +81,7 @@ pub fn status_json(board: &BoardDescription, active: Option<&(Name, Config)>, bl
             "profile": channel.and_then(|channel| config?.profile_for(channel)),
             "controlled": status.controlled == 1,
             "held": status.held(),
+            "restarting": status.after_hold(),
             "rpm": (status.rpm_valid == 1).then_some(status.rpm),
             "applied_duty": tenth(status.applied_duty),
             "curve_duty": tenth(status.target_duty),
@@ -134,9 +145,10 @@ fn print_status(status: &Value, block: &StatusBlock, out: Out) {
     out.line("");
     out.line("idx  header         profile                            RPM  applied  state");
     for header in status["headers"].as_array().into_iter().flatten() {
-        let state = match (&header["held"], &header["controlled"]) {
-            (Value::Bool(true), _) => "held",
-            (_, Value::Bool(true)) => "curve",
+        let state = match (&header["held"], &header["restarting"], &header["controlled"]) {
+            (Value::Bool(true), ..) => "held",
+            (_, Value::Bool(true), _) => "full speed after a hold",
+            (.., Value::Bool(true)) => "curve",
             _ => "not controlled",
         };
         let duty = header["applied_duty"].as_f64().map_or("-".into(), |duty| format!("{duty:.0}%"));

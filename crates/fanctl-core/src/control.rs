@@ -42,13 +42,19 @@ pub const MSG_EXIT: u32 = WM_APP + 4;
 /// - when the hold is not renewed or is ended,
 /// - when the engine gives the fans back (pause, Fan Control, sleep, exit) or the header
 ///   loses its profile,
-/// - when the header's curve is at its failsafe: its temperature input is missing,
-/// - for every hold, when the CPU reading is missing (or the GPU reading, if there was one
-///   when a hold began) or either reads 100 °C, where every curve is at full duty.
+/// - when the header's curve is at its failsafe: its temperature input is missing or at 100 °C,
+/// - for every hold, when the CPU reading is missing (or the GPU reading, if the engine ever
+///   had one) or either reads 100 °C.
 ///
-/// A header a hold slowed that reads 0 RPM at the end, or has no speed reading, runs at full
-/// duty for two seconds first, unless its curve wants it stopped. The status block marks a
-/// held or restarting header with [`HELD`](crate::status::HELD).
+/// After 100 °C the headers that were held run at full duty, and no hold is taken, until the
+/// CPU and the GPU are below 90 °C: a curve on an average or with a slow response may still ask
+/// for little then. A header a hold slowed that reads 0 RPM at the end, or has no speed
+/// reading, runs at full duty for two seconds first, unless its curve wants it stopped. The
+/// status block marks a held header with [`HELD`](crate::status::HELD) and one at full duty
+/// after a hold with [`AFTER_HOLD`](crate::status::AFTER_HOLD).
+///
+/// The engine does not tell senders apart, so the last message counts. Programs of mdfan take
+/// turns through [`Exclusive`](crate::hold::Exclusive).
 pub const MSG_HOLD: u32 = WM_APP + 5;
 
 /// How long an Identify run lasts.

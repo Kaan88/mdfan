@@ -11,6 +11,8 @@ use crate::config::Config;
 
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub const MAX_SELECTOR_BYTES: u64 = 256;
+/// The most configurations a store keeps.
+pub const MAX_NAMED: usize = 512;
 
 pub fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -156,7 +158,7 @@ impl Configurations {
                 && let Ok(name) = Name::parse(stem)
                 && name.as_str() == stem
             {
-                if names.len() == 512 { return Err(io::Error::other("more than 512 named configurations")); }
+                if names.len() == MAX_NAMED { return Err(io::Error::other("more than 512 named configurations")); }
                 names.push(name);
             }
         }
@@ -188,6 +190,10 @@ impl Configurations {
     pub fn create(&self, name: &Name, config: &Config) -> io::Result<()> {
         let _lock = self.lock()?;
         self.require_available(name)?;
+        // One more than `list` reads would make every configuration unreachable.
+        if self.list()?.len() >= MAX_NAMED {
+            return Err(io::Error::other(format!("There are {MAX_NAMED} configurations already, the most mdfan keeps. Delete one first.")));
+        }
         write_atomic(&self.path(name), config.to_toml().as_bytes())
     }
 
@@ -313,6 +319,21 @@ impl Configurations {
             .map_err(|e| io::Error::other(format!("Configurations are busy: {e}")))?;
         Ok(file)
     }
+}
+
+/// The lock that a program holds while it reads, changes and writes a file of measurements in
+/// `root`: more than one may have a result to add. Each does so within milliseconds.
+pub(crate) fn lock_measurements(root: &Path) -> io::Result<File> {
+    fs::create_dir_all(root)?;
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(root.join("measurements.lock"))?;
+    for _ in 0..100 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::other("another mdfan program keeps the measurements locked"))
 }
 
 /// Parse and validate an open file. The engine uses the same handle to check for changes.

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use fanctl_core::board::BoardDescription;
 use fanctl_core::config::CHANNEL_COUNT;
 use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, HOLD_SECONDS, MSG_HOLD};
-use fanctl_core::hold::{Renewal, ended, refusal};
+use fanctl_core::hold::{Exclusive, Renewal, applied, ended, refusal};
 use fanctl_core::section_security::latest_status;
 use fanctl_core::status::StatusBlock;
 use serde_json::{Value, json};
@@ -39,8 +39,10 @@ const STATUS_WITHIN: Duration = Duration::from_secs(8);
 const TICK_WITHIN: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
-/// The holds a command keeps with the running engine, and the engine's ticks.
+/// The holds a command keeps with the running engine, and the engine's ticks. No other mdfan
+/// program holds fans while it lives.
 pub struct Session {
+    _turn: Exclusive,
     window: HWND,
     want: [Option<u8>; CHANNEL_COUNT],
     renewals: [Renewal; CHANNEL_COUNT],
@@ -58,8 +60,9 @@ impl Session {
         if window.is_null() {
             return Err("the mdfan engine is not running. Start it, then run this again.".into());
         }
+        let turn = Exclusive::take()?;
         let now = Instant::now();
-        Ok(Self { window, want: [None; CHANNEL_COUNT], renewals: [Renewal::default(); CHANNEL_COUNT], tick: None, status_at: now, tick_at: now })
+        Ok(Self { _turn: turn, window, want: [None; CHANNEL_COUNT], renewals: [Renewal::default(); CHANNEL_COUNT], tick: None, status_at: now, tick_at: now })
     }
 
     fn post(&self, index: usize, lparam: isize) -> Result<(), String> {
@@ -145,7 +148,7 @@ impl Session {
         let until = Instant::now() + FOLLOW_END;
         while let Ok(Some(block)) = self.next_tick(Some(until)) {
             each(&block);
-            if indices.iter().all(|&index| !block.channels[index].held()) {
+            if indices.iter().all(|&index| !block.channels[index].held() && !block.channels[index].after_hold()) {
                 return true;
             }
         }
@@ -206,7 +209,8 @@ pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> St
     let state = match (channel.held(), channel.identify_seconds()) {
         (_, seconds) if seconds > 0 => "identify",
         (true, _) => "held",
-        (false, _) => "curve",
+        _ if channel.after_hold() => "restart",
+        _ => "curve",
     };
     let rpm = if channel.rpm_valid == 1 { channel.rpm.to_string() } else { "-".into() };
     format!(
@@ -230,6 +234,11 @@ fn reading(block: &StatusBlock, index: usize) -> Value {
     })
 }
 
+/// What to say when the engine was asked to end a hold and does not show that it did.
+pub fn unconfirmed(header: &str) -> String {
+    format!("the engine does not confirm that {header} is back on its curve. A hold that is not renewed ends within {HOLD_SECONDS} s by itself.")
+}
+
 /// `hold`: post, renew, report, end.
 pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Result<Answer, String> {
     let HoldRequest { index, percent, seconds } = request;
@@ -241,27 +250,26 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     }
     session.set(index, Some(percent))?;
     let started = Instant::now();
-    let until = started + Duration::from_secs(seconds);
+    // The time asked for counts from the first tick that shows the fan at this duty.
+    let mut until = started + TAKEN_WITHIN;
     let mut taken = false;
     let mut last = None;
     let mut last_held = None;
-    let outcome: Result<(), String> = loop {
+    let mut outcome: Result<(), String> = loop {
         let Some(block) = session.next_tick(Some(until))? else {
-            break if taken { Ok(()) } else { Err(last.as_ref().map_or_else(
-                || "the engine published no status in time.".to_string(),
-                |block| refusal(block, index, header.name))) };
+            break if taken { Ok(()) } else if CTRL_C_PRESSED.load(Ordering::Relaxed) { Err("stopped before the engine took the hold.".into()) } else {
+                Err(last.as_ref().map_or_else(|| "the engine published no status in time.".to_string(), |block| refusal(block, index, header.name)))
+            };
         };
         out.line(line(started.elapsed().as_secs(), header.name, &block, index));
-        let held = block.channels[index].held();
-        if held {
+        if applied(&block, index, percent) {
             last_held = Some(reading(&block, index));
-        }
-        if taken && !held {
+            if !taken {
+                taken = true;
+                until = Instant::now() + Duration::from_secs(seconds);
+            }
+        } else if taken && !block.channels[index].held() {
             break Err(ended(&block));
-        }
-        taken |= held;
-        if !taken && started.elapsed() >= TAKEN_WITHIN {
-            break Err(refusal(&block, index, header.name));
         }
         last = Some(block);
     };
@@ -269,14 +277,14 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     let asked = session.set(index, None);
     let interrupted = CTRL_C_PRESSED.load(Ordering::Relaxed);
     let mut released = None;
-    if taken && outcome.is_ok() && asked.is_ok() {
+    if taken && outcome.is_ok() {
         // Ctrl+C ended the hold, not the wish to see it end.
         CTRL_C_PRESSED.store(false, Ordering::Relaxed);
-        let over = session.released(&[index], |block| out.line(line(started.elapsed().as_secs(), header.name, block, index)));
+        let over = asked.is_ok() && session.released(&[index], |block| out.line(line(started.elapsed().as_secs(), header.name, block, index)));
         if over {
             out.line(format!("{} is back on its curve.", header.name));
         } else {
-            out.line(format!("{} still reports the hold. The engine ends it within {HOLD_SECONDS} s by itself.", header.name));
+            outcome = Err(unconfirmed(header.name));
         }
         released = Some(over);
     }
@@ -302,7 +310,7 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
 mod tests {
     use super::*;
     use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as TEST_BOARD;
-    use fanctl_core::status::HELD;
+    use fanctl_core::status::{AFTER_HOLD, HELD};
 
     fn parse(args: &[&str]) -> Result<HoldRequest, String> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -334,6 +342,8 @@ mod tests {
         assert_eq!(line(3, "SYS_FAN1", &block, 2), "t+  3s  SYS_FAN1  curve     applied  40%  curve  30%    812 rpm  CPU 52°C  GPU -");
         block.channels[2].identify = HELD;
         assert!(line(3, "SYS_FAN1", &block, 2).contains("  held  "));
+        block.channels[2].identify = AFTER_HOLD;
+        assert!(line(3, "SYS_FAN1", &block, 2).contains("  restart  "));
         block.channels[2].identify = HELD | 4;
         assert!(line(3, "SYS_FAN1", &block, 2).contains("  identify  "));
         block.channels[2].rpm_valid = 0;

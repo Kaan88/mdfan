@@ -2,7 +2,8 @@
 //! again, and what the status block says when the engine does not hold.
 //!
 //! The engine keeps every limit of a hold. A sender only asks, renews, and gives up when the
-//! status shows the engine ended it.
+//! status shows the engine ended it. The engine does not tell senders apart, so the ones of
+//! mdfan take turns ([`Exclusive`]).
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,101 @@ impl Renewal {
     }
 }
 
+/// The most time one tick counts for. The status carries the wall clock, which can be set.
+const TICK_MAX_MS: u64 = 15_000;
+
+/// What a measuring run follows of the status: every engine tick once, on a clock that never
+/// jumps, and one engine with one configuration from start to end.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Feed {
+    tick: Option<u64>,
+    unix_ms: u64,
+    ms: u64,
+    engine: Option<(u32, u32)>,
+}
+
+impl Feed {
+    /// Takes one block. False for a tick already seen.
+    pub fn take(&mut self, block: &StatusBlock) -> bool {
+        if self.tick == Some(block.tick) {
+            return false;
+        }
+        if self.tick.is_some() {
+            self.ms += block.unix_ms.saturating_sub(self.unix_ms).min(TICK_MAX_MS);
+        }
+        self.tick = Some(block.tick);
+        self.unix_ms = block.unix_ms;
+        true
+    }
+
+    /// The run's own time in milliseconds, from 0.
+    pub fn ms(&self) -> u64 {
+        self.ms
+    }
+
+    /// The date of the last tick, in seconds since the Unix epoch.
+    pub fn unix_s(&self) -> u64 {
+        self.unix_ms / 1000
+    }
+
+    /// Why what was read so far no longer belongs to what is read now.
+    pub fn changed(&mut self, block: &StatusBlock) -> Option<&'static str> {
+        let now = (block.pid, block.config_revision);
+        let began = *self.engine.get_or_insert(now);
+        if began.0 != now.0 {
+            Some("the engine was restarted.")
+        } else if began.1 != now.1 {
+            Some("the engine took a changed configuration.")
+        } else {
+            None
+        }
+    }
+}
+
+/// The turn to hold fans. While one mdfan program measures or holds, no other may start: the
+/// engine would take both, and each would change and end the holds of the other. Dropping it
+/// gives the turn back, and so does the end of its process.
+#[derive(Debug)]
+pub struct Exclusive {
+    #[cfg(windows)]
+    _mutex: std::os::windows::io::OwnedHandle,
+}
+
+impl Exclusive {
+    /// Refused, with a sentence for the user, while another program has the turn.
+    pub fn take() -> Result<Self, String> {
+        Self::named("Local\\mdfan-holds")
+    }
+
+    #[cfg(windows)]
+    fn named(name: &str) -> Result<Self, String> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
+
+        const BUSY: &str = "Another mdfan program is measuring or holding fans. Wait until it is done, or stop it.";
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name and default attributes. The error is read right after.
+        let (raw, error) = unsafe {
+            let raw = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            (raw, GetLastError())
+        };
+        if raw.is_null() {
+            // An elevated program's mutex does not open for one without elevation.
+            return Err(if error == ERROR_ACCESS_DENIED { BUSY.into() } else {
+                format!("Whether another mdfan program holds fans could not be checked: {}", std::io::Error::from_raw_os_error(error as i32))
+            });
+        }
+        // SAFETY: a handle this call opened and nothing else owns. Its existence is the turn.
+        let mutex = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        if error == ERROR_ALREADY_EXISTS { Err(BUSY.into()) } else { Ok(Self { _mutex: mutex }) }
+    }
+
+    #[cfg(not(windows))]
+    fn named(_name: &str) -> Result<Self, String> {
+        Ok(Self {})
+    }
+}
+
 /// Whether the status shows the engine holding `index` at `duty` percent. A pump header is
 /// applied at its minimum when less was asked.
 pub fn applied(block: &StatusBlock, index: usize, duty: u8) -> bool {
@@ -46,6 +142,8 @@ pub fn refusal(block: &StatusBlock, index: usize, header: &str) -> String {
         format!("{header} has no profile in the active configuration. The engine holds only headers it controls.")
     } else if block.channels[index].identify_seconds() > 0 {
         format!("Identify is running on {header}. Try again when it is over.")
+    } else if message.is_empty() && block.channels[index].after_hold() {
+        format!("{header} runs at full speed after an earlier hold. Try again in a few seconds.")
     } else if message.is_empty() {
         "the engine did not take the hold. An engine older than this program does not know holds.".into()
     } else {
@@ -76,6 +174,37 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_takes_each_tick_once_on_a_clock_that_never_jumps() {
+        let mut feed = Feed::default();
+        let at = |tick, unix_ms| StatusBlock { tick, unix_ms, pid: 7, config_revision: 3, ..StatusBlock::default() };
+        assert!(feed.take(&at(1, 5_000_000)));
+        assert!(!feed.take(&at(1, 5_000_000)));
+        assert!(feed.take(&at(2, 5_001_000)));
+        assert_eq!((feed.ms(), feed.unix_s()), (1_000, 5_001));
+        // Set back an hour, then forward two: neither is time that passed.
+        assert!(feed.take(&at(3, 1_402_000)) && feed.take(&at(4, 1_403_000)));
+        assert_eq!(feed.ms(), 2_000);
+        assert!(feed.take(&at(5, 8_604_000)));
+        assert_eq!(feed.ms(), 2_000 + TICK_MAX_MS);
+
+        assert_eq!(feed.changed(&at(5, 0)), None);
+        assert_eq!(feed.changed(&StatusBlock { config_revision: 4, ..at(6, 0) }), Some("the engine took a changed configuration."));
+        assert_eq!(feed.changed(&StatusBlock { pid: 8, ..at(6, 0) }), Some("the engine was restarted."));
+        assert_eq!(feed.changed(&at(7, 0)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_one_program_has_the_turn_to_hold() {
+        let name = format!("Local\\mdfan-holds-test-{}", std::process::id());
+        let turn = Exclusive::named(&name).unwrap();
+        assert!(Exclusive::named(&name).unwrap_err().starts_with("Another mdfan program"));
+        assert!(Exclusive::named(&name).is_err(), "a refusal leaves nothing behind that takes the turn");
+        drop(turn);
+        assert!(Exclusive::named(&name).is_ok());
+    }
+
+    #[test]
     fn applied_needs_the_flag_the_duty_and_no_identify() {
         let mut block = StatusBlock::default();
         block.channels[2].applied_duty = 40.0;
@@ -103,6 +232,9 @@ mod tests {
         assert!(refusal(&block, 2, "SYS_FAN1").contains("older than this program"));
         block.channels[2].identify = 4;
         assert!(refusal(&block, 2, "SYS_FAN1").starts_with("Identify is running"));
+        block.channels[2].identify = crate::status::AFTER_HOLD;
+        assert!(refusal(&block, 2, "SYS_FAN1").contains("full speed after an earlier hold"));
+        assert!(!applied(&block, 2, 100), "that is no hold");
         block.channels[2].identify = 0;
         block.set_message("Holds ended: a temperature reached 100 °C.");
         assert_eq!(refusal(&block, 2, "SYS_FAN1"), "the engine did not take the hold. The engine says: Holds ended: a temperature reached 100 °C.");

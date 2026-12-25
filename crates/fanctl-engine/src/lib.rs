@@ -59,9 +59,9 @@ pub struct ChannelCommand {
     /// held graph can still change its output after edits to the minimum.
     /// The daemon compares applied duty against the last hardware command.
     pub write: bool,
-    /// The duty is the failsafe's full duty, not the curve's: the profile's temperature input
-    /// is missing or, for a curve other than a graph, at the critical temperature. The daemon
-    /// lets no hold stand in for it.
+    /// The profile's temperature input is missing or at the critical temperature. The duty is
+    /// full duty then, except for a graph at the critical temperature: its response settings
+    /// still apply. The daemon lets no hold stand in for it.
     pub failsafe: bool,
 }
 
@@ -729,6 +729,14 @@ impl Engine {
                 .map(|standard| interpolate_profile(&profile.curve, standard.last_applied_temp)),
         };
         threshold_post_process(&mut channel.threshold, &mut data);
+        // From rest the steps would climb through duties below the stop duty, which all mean 0%:
+        // the fan would rest for as long as that takes. It goes to the stop duty at once.
+        if let (Some(next), Some(target)) = (data.duty, target_duty)
+            && next < channel.stop_duty && target >= channel.stop_duty
+        {
+            data.duty = Some(channel.stop_duty);
+            if let Some(last) = channel.threshold.last_manual_speeds_set.back_mut() { *last = channel.stop_duty; }
+        }
         if let Some(standard) = channel.standard.as_mut() {
             standard_post_process(standard, data.duty);
         }
@@ -748,7 +756,7 @@ impl Engine {
             target_duty: target_duty.map(f32::from),
             applied_duty: applied,
             write: data.duty.is_some(),
-            failsafe: false,
+            failsafe: source_value.is_some_and(|temp| temp >= CRITICAL_TEMP),
         }
     }
 }
@@ -1869,6 +1877,37 @@ mod tests {
             [0, 40, 20, 0, 0]);
         // A lost sensor overrides stop after the normal three-second grace period.
         assert_eq!(e.tick(8.0, &Inputs { cpu_package: None, gpu_core: None }).channels[0].applied_duty, Some(100));
+    }
+
+    #[test]
+    fn a_graph_starts_a_resting_fan_at_its_stop_duty_and_not_after_the_steps_below_it() {
+        // 2% a tick from 0 would take 18 ticks to a stop duty of 35%.
+        for (min, max) in [(1, 2), (1, 1), (4, 6)] {
+            let mut cfg = typed(Curve::Graph, &[(20., 0), (45., 0), (50., 35), (90., 100)]);
+            cfg.profiles[0].function = Function { step_size_min: min, step_size_max: max, ..Function::default() };
+            (cfg.channels[0].stop_duty, cfg.channels[0].start_duty) = (35, 40);
+            let out = series(&cfg, &[30., 30., 85., 85., 85., 30., 30.]);
+            assert_eq!(&out[..3], [0, 0, 40], "steps of {min} to {max}: {out:?}");
+            assert_eq!((out[3], out[4]), (35 + max, 35 + 2 * max), "then by its steps: {out:?}");
+            assert!(out[5] >= 35 && out[6] < out[4], "down by its steps too: {out:?}");
+            // Below the stop duty it is still off, and without one nothing changes.
+            assert_eq!(series(&cfg, &[30., 49., 49.]), [0, 0, 0]);
+            cfg.channels[0].stop_duty = 0;
+            cfg.channels[0].start_duty = 0;
+            assert_eq!(series(&cfg, &[30., 85., 85.]), [0, max, 2 * max]);
+        }
+    }
+
+    #[test]
+    fn a_graph_at_the_critical_temperature_says_so_and_keeps_its_response() {
+        let mut cfg = typed(Curve::Graph, &[(20., 30), (90., 100)]);
+        cfg.profiles[0].function = standard_function(5, 3., false);
+        let mut engine = Engine::new(&cfg);
+        let mut at = |second: f64, cpu: f32| engine.tick(second, &Inputs { cpu_package: Some(cpu), gpu_core: None }).channels[0];
+        assert!(!at(0., 40.).failsafe && !at(1., 99.9).failsafe);
+        let critical = at(2., 100.);
+        assert!(critical.failsafe && critical.applied_duty.unwrap() < 100, "{critical:?}");
+        assert!(!at(3., 99.).failsafe);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use fanctl_core::cooling_map::{DEFAULT_LIMIT_C, GroupMap, LoadMap, Maps, Next, P
 use serde_json::{Value, json};
 
 use crate::calibrate::FIRST_STATUS;
-use crate::engine::{active, runs};
+use crate::engine::running;
 use crate::hold::Session;
 use crate::report::{Answer, Out, degrees, tenth};
 use crate::{CTRL_C_PRESSED, RESTORE_DONE};
@@ -121,37 +121,35 @@ fn drive(session: &mut Session, run: &mut Run, held: &mut [bool; CHANNEL_COUNT],
     }
 }
 
-/// Whether storing the partial map `new` in place of `earlier` would lose a group.
-pub fn loses_a_group(earlier: &LoadMap, new: &LoadMap) -> bool {
-    earlier.groups.iter().any(|group| !new.groups.iter().any(|other| other.headers == group.headers))
+/// Whether storing the partial map `new` in place of `earlier` would lose a group, or duties
+/// read for one.
+pub fn loses_readings(earlier: &LoadMap, new: &LoadMap) -> bool {
+    earlier.groups.iter().any(|group| !new.groups.iter().any(|other| other.headers == group.headers && other.readings.len() >= group.readings.len()))
 }
 
 /// Stores `map` among the maps as they are now: another program may have stored one during the
-/// run. False when a partial map gives way to an earlier one of its load with more groups.
+/// run. False when a partial map gives way to an earlier one of its load that says more.
 pub fn store(root: &Path, board: &BoardDescription, map: &LoadMap, partial: bool) -> Result<bool, String> {
-    let failed = |error: std::io::Error| format!("the map could not be stored: {error}");
-    let mut maps = Maps::load(root, board).map_err(failed)?;
-    if partial && maps.get(&map.load).is_some_and(|earlier| loses_a_group(earlier, map)) {
-        return Ok(false);
-    }
-    maps.set(map.clone());
-    maps.save(root).map_err(failed)?;
-    Ok(true)
+    let mut stored = false;
+    Maps::update(root, board, |maps| {
+        stored = !partial || !maps.get(&map.load).is_some_and(|earlier| loses_readings(earlier, map));
+        if stored {
+            maps.set(map.clone());
+        }
+    }).map_err(|error| format!("the map could not be stored: {error}"))?;
+    Ok(stored)
 }
 
 /// `map`: one run over every group of fans the engine controls.
 pub fn run_map(board: &BoardDescription, request: &MapRequest, out: Out) -> Result<Answer, String> {
     let mut session = Session::open()?;
     let root = Configurations::for_user().map_err(|error| error.to_string())?.root().to_path_buf();
-    let (name, config) = active(board)?;
     let calibrations = Calibrations::load(&root, board).map_err(|error| format!("the stored calibrations could not be read: {error}"))?;
     // Maps that cannot be read are found out before the run, not after it.
     Maps::load(&root, board).map_err(|error| format!("the stored cooling maps could not be read: {error}"))?;
     let block = session.next_tick(Some(Instant::now() + FIRST_STATUS))?
         .ok_or("the engine published no status in time.")?;
-    if !runs(&block, &name, &config) {
-        return Err(format!("the engine does not run the configuration {name} as it is stored. If it was just changed, wait a few seconds and run this again."));
-    }
+    let (_, config) = running(board, &block)?;
     let load = &request.load;
     let plan = Plan::for_config(load, board, &config, &calibrations, &block, request.limit_c)?;
     let planned = plan.groups.len();
@@ -184,7 +182,7 @@ pub fn run_map(board: &BoardDescription, request: &MapRequest, out: Out) -> Resu
                 stored = true;
                 format!("Stored the map of {load}.")
             }
-            Ok(false) => format!("Not stored: only {} of {planned} groups are mapped, and the earlier map of {load} has a group this one lacks. It is kept.",
+            Ok(false) => format!("Not stored: only {} of {planned} groups are mapped, and the earlier map of {load} has readings this one lacks. It is kept.",
                 map.groups.len()),
             Err(why) => {
                 error = Some(error.map_or_else(|| why.clone(), |error| format!("{error} {why}")));
@@ -199,7 +197,8 @@ pub fn run_map(board: &BoardDescription, request: &MapRequest, out: Out) -> Resu
     let indices: Vec<usize> = (0..CHANNEL_COUNT).filter(|&index| held[index]).collect();
     let released = asked && session.released(&indices, |_| {});
     if !released {
-        out.line("The engine does not confirm the end of every hold. It ends them by itself within seconds.");
+        let why = "the engine does not confirm the end of every hold. It ends them by itself within seconds.";
+        error = Some(error.map_or_else(|| why.to_string(), |error| format!("{error} {why}")));
     }
     for group in map.iter().flat_map(|map| &map.groups) {
         out.line(group_line(group));
@@ -333,6 +332,9 @@ mod tests {
         assert_eq!(store(&dir, BOARD, &map("CPU load", 1, &[0]), true), Ok(true), "better than none");
         assert_eq!(store(&dir, BOARD, &map("CPU load", 2, &[0, 2]), true), Ok(true));
         assert_eq!(store(&dir, BOARD, &map("CPU load", 3, &[0]), true), Ok(false));
+        let mut shallow = map("CPU load", 3, &[0, 2]);
+        shallow.groups[1].readings.truncate(1);
+        assert_eq!(store(&dir, BOARD, &shallow, true), Ok(false), "as many groups, but one without its lower duties");
         assert_eq!(store(&dir, BOARD, &map("Rust build", 4, &[0]), true), Ok(true));
         assert_eq!((at("CPU load"), at("Rust build")), (Some(2), Some(4)));
         // A finished run counts whatever it covers: the fans may have changed.

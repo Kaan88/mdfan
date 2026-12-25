@@ -30,6 +30,10 @@ Left out so far:
 | Q12 | Run the loads of a saved result again and show expected and measured temperatures side by side. | M |
 | Q13 | Add **Retry this load** to Tune fans after a failure. | S |
 | Q15 | Give the Curves graph more height at minimum window size by collapsing Response. | M |
+| Q16 | Show a measured fan's age and what **Use measured** will change before it changes it, and let the user discard a measurement, for example after swapping a fan. | M |
+| Q17 | Show **Stop** for a running measurement on every page, and ask before **Apply** ends one, as Tune fans does. | S |
+| Q18 | Show the reason of each failed fan in its row after **Measure all**, not only the last one. | S |
+| Q19 | Ask before a load that was too hot for any slower speed replaces an earlier full result of the same load. | S |
 
 ## Later: features
 

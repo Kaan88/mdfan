@@ -467,7 +467,7 @@ fn units(board: &BoardDescription, config: &Config, calibrations: &Calibrations,
 
 fn mean(values: impl Iterator<Item = f32>) -> Option<f32> {
     let (sum, count) = values.fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 /// The loads, in the order of the maps. `None` for one without a usable reading.

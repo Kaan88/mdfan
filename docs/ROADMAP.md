@@ -35,6 +35,7 @@ Left out so far:
 | Q18 | Show the reason of each failed fan in its row after **Measure all**, not only the last one. | S |
 | Q19 | Ask before a load that was too hot for any slower speed replaces an earlier full result of the same load. | S |
 | Q20 | Give a fan its **Start** when a Graph curve with a minimum step above 1 and threshold hopping off keeps it just above **Stop** while the curve asks for less. It can stand still at that duty after a pause. | S |
+| Q21 | Keep 30 seconds between two Starts given again also when a stalled fan turns for a moment while the first one waits for its curve. | S |
 
 ## Later: features
 

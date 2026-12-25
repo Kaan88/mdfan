@@ -13,14 +13,12 @@ use super::{FanApp, Layout, Page, T, icon, ui};
 
 mod tune_fans;
 pub use tune_fans::FansAction;
-mod tuning;
-pub use tuning::TuneAction;
-pub(super) use tuning::{DELAY, EVERY, HOLD_TIMER, SAVE_AFTER, SAVE_TIMER};
+#[cfg(test)]
+pub(crate) use tune_fans::tune_fans_shots;
+
 
 pub(super) const RAIL_ID: u32 = Page::ALL.len() as u32;
 
-/// Whether Configurations offers AI tuning. Hidden for now: this button is its only way in.
-const SHOW_AI_TUNING: bool = false;
 
 #[derive(Clone)]
 enum Form {
@@ -65,7 +63,6 @@ pub(super) struct Manager {
     error: Option<String>,
     selector_error: Option<String>,
     external: Option<Name>,
-    tuning: tuning::Session,
     fans: tune_fans::TuneFans,
 }
 
@@ -90,10 +87,7 @@ impl ConfigLayout {
         let y = body.y;
         let row = y + 284.0;
         let w = (body.w - 40.0).min(420.0);
-        if manager.tuning.open {
-            tuning::layout(&mut view, app);
-            return view;
-        }
+
         if manager.fans.open {
             tune_fans::layout(&mut view, p, layout, app);
             return view;
@@ -118,9 +112,7 @@ impl ConfigLayout {
                 view.set(target, Rect::new(x + offset, y + 130.0, width, 32.0));
             }
             view.set(T::ConfigCancel, Rect::new(x, row, 88.0, 32.0));
-            if SHOW_AI_TUNING {
-                view.set(T::Tune(TuneAction::Open), Rect::new(x + 100.0, row, 100.0, 32.0));
-            }
+
             view.set(T::TuneFans(FansAction::Open), Rect::new(body.right() - 122.0, row, 102.0, 32.0));
         }
         view
@@ -159,7 +151,6 @@ impl FanApp {
             error: None,
             selector_error: None,
             external: None,
-            tuning: tuning::Session::default(),
             fans: tune_fans::TuneFans::default(),
         });
         self.sync_rail();
@@ -186,18 +177,14 @@ impl FanApp {
             self.configurations.as_mut().unwrap().open = true;
             self.refresh_configuration_names(None);
             self.rail.set_selected(RAIL_ID);
-        } else if let Some(&page) = Page::ALL.get(id as usize)
-            && !self.ask_to_leave(Leave::Page(page))
-        {
-            self.go_to_page(page);
+        } else if let Some(&page) = Page::ALL.get(id as usize) {
+            self.go_to_page(page); // Tune fans goes on under the other pages
         }
     }
 
     pub(super) fn close_configurations(&mut self) {
-        self.save_tuning();
         if let Some(manager) = self.configurations.as_mut().filter(|manager| manager.open) {
             manager.open = false;
-            manager.tuning.close();
             manager.fans.close();
             manager.form = None;
             manager.error = None;
@@ -279,13 +266,6 @@ impl FanApp {
         })
     }
 
-    /// Back from AI tuning, or from one of its views.
-    pub(super) fn leave_tuning(&mut self) {
-        self.save_tuning();
-        if let Some(manager) = &mut self.configurations {
-            manager.tuning.back();
-        }
-    }
 
     pub(super) fn configuration_action(&mut self, target: T) {
         let selected = self.picked_configuration().cloned();
@@ -293,10 +273,7 @@ impl FanApp {
             return;
         };
         manager.error = None;
-        if let T::Tune(action) = target {
-            self.tune_action(action);
-            return;
-        }
+
         if let T::TuneFans(action) = target {
             self.tune_fans_action(action);
             return;
@@ -308,12 +285,7 @@ impl FanApp {
                 }
                 return;
             }
-            if manager.tuning.open {
-                if !self.ask_to_leave(Leave::Back) {
-                    self.leave_tuning();
-                }
-                return;
-            }
+
             if manager.form.take().is_none() {
                 self.close_configurations();
             } else {
@@ -542,10 +514,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
     let pal = app.pal;
     let c = &layout.configurations;
     let manager = app.configurations.as_ref().unwrap();
-    if manager.tuning.open {
-        tuning::draw(app, p, layout, focused);
-        return;
-    }
+
     if manager.fans.open {
         tune_fans::draw(app, p, layout, focused);
         return;
@@ -624,7 +593,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
         );
     }
     let tune = c.rect_of(T::TuneFans(FansAction::Open));
-    if tune.w > 0.0 && !SHOW_AI_TUNING {
+    if tune.w > 0.0 {
         let text = "Measure the fans under load for new configurations:";
         let left = x + 100.0;
         let width = p.measure(Face::Ui, 12.5, text).min(tune.x - 12.0 - left);
@@ -640,7 +609,6 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, layout: &Layout, caret: bo
         (T::ConfigNew, "New", Kind::Secondary),
         (T::ConfigRename, "Rename", Kind::Secondary),
         (T::ConfigDelete, "Delete", Kind::Secondary),
-        (T::Tune(TuneAction::Open), "AI tuning", Kind::Secondary),
         (T::TuneFans(FansAction::Open), "Tune fans", Kind::Secondary),
         (T::ConfigCancel, cancel, Kind::Subtle),
         (T::ConfigDiscard, "Discard and switch", Kind::Secondary),
@@ -699,15 +667,15 @@ mod tests {
     }
 
     #[test]
-    fn ai_tuning_is_offered_only_when_shown() {
-        let f = Fixture::new("hidden-tuning");
+    fn the_page_offers_tune_fans_in_the_smallest_window() {
+        let f = Fixture::new("tune-fans");
         let mut bmp = mdshared_text::Bitmap::new(860, 600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let layout = Layout::compute(&mut p, &f.app, 860.0, 600.0);
         let targets: Vec<T> = layout.configurations.targets().collect();
         assert!(targets.contains(&T::ConfigNew));
-        assert_eq!(targets.iter().any(|t| matches!(t, T::Tune(_))), SHOW_AI_TUNING);
+        assert!(targets.contains(&T::TuneFans(FansAction::Open)));
     }
 
     #[test]

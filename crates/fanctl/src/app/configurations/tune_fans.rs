@@ -9,7 +9,9 @@
 //!
 //! Every way out of a run goes through [`Active::end`], which ends its holds and its load.
 
+mod awake;
 mod view;
+mod workload;
 
 use std::time::{Duration, Instant};
 
@@ -20,14 +22,16 @@ use fanctl_core::cooling_map::{LoadMap, Maps, Next, Plan, Run};
 use fanctl_core::generator::{self, Preset};
 use fanctl_core::hold::{Exclusive, Renewal};
 
-use super::tuning::awake::Awake;
-use super::tuning::workload::{self, Task, Tools, Worker};
-use super::tuning::{LOADS, TuneAction};
 use super::{FanApp, Manager, Name, Page};
 use crate::engine::Command;
 use crate::shm::StatusSource;
 use crate::window_settings::{STEP_LIMITS, Tuning};
+use awake::Awake;
 pub(super) use view::{draw, layout};
+use workload::{Task, Tools, Worker};
+
+/// The loads, in the order they run.
+const LOADS: [&str; 4] = ["Rust build", "CPU render", "GPU render", "Combined"];
 
 /// No status from the engine for this long ends a run.
 const SILENT: Duration = Duration::from_secs(8);
@@ -333,16 +337,16 @@ impl FanApp {
     fn load_unavailable(&self, i: usize) -> Option<&'static str> {
         let tools = &self.fans()?.tools;
         match i {
-            1 if tools.rustc.is_none() => Some("Needs the stable Rust toolchain"),
-            3 | 4 if tools.blender.is_none() => Some("Needs Blender 4.2 or newer"),
-            3 | 4 if !self.has_gpu() => Some("Needs a GPU temperature reading"),
+            0 if tools.rustc.is_none() => Some("Needs the stable Rust toolchain"),
+            2 | 3 if tools.blender.is_none() => Some("Needs Blender 4.2 or newer"),
+            2 | 3 if !self.has_gpu() => Some("Needs a GPU temperature reading"),
             _ => None,
         }
     }
 
-    /// The loads that are chosen and can run. Idle heats nothing, so it is not one of them.
+    /// The loads that are chosen and can run.
     fn chosen_loads(&self) -> impl Iterator<Item = usize> + '_ {
-        (1..LOADS.len()).filter(|&i| self.settings.prefs.tuning.load(i) && self.load_unavailable(i).is_none())
+        (0..LOADS.len()).filter(|&i| self.settings.prefs.tuning.loads()[i] && self.load_unavailable(i).is_none())
     }
 
     /// What one load would measure now.
@@ -366,7 +370,7 @@ impl FanApp {
         if !self.settings.demo && !self.saved_accepted() {
             return Err("Waiting for the engine to confirm the active configuration.".into());
         }
-        if self.measuring() || self.tuning_recording() {
+        if self.measuring() {
             return Err("Another measurement is running.".into());
         }
         if self.identify_busy() {
@@ -515,7 +519,7 @@ impl FanApp {
                 self.load_measured();
                 self.load_maps();
             }
-            FansAction::Load(i) => match self.settings.prefs.tuning.after(TuneAction::Load(i)) {
+            FansAction::Load(i) => match self.settings.prefs.tuning.toggled(i) {
                 Some(next) => self.set_loads(next),
                 None => {
                     if let Some(fans) = self.fans_mut() {
@@ -603,8 +607,9 @@ impl FanApp {
         if let Some(fans) = self.fans_mut() {
             fans.tools = tools;
         }
-        let items: Vec<Item> = (1..LOADS.len())
-            .zip(tasks.into_iter().skip(1))
+        let items: Vec<Item> = tasks
+            .into_iter()
+            .enumerate()
             .filter_map(|(load, task)| Some(Item { load, task: task?, state: State::Waiting }))
             .collect();
         if items.is_empty() {
@@ -819,3 +824,5 @@ impl FanApp {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::tune_fans_shots;

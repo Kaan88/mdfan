@@ -1,5 +1,5 @@
-//! The question before something in this window ends a running AI tuning suite or Tune fans. It
-//! keeps running while the question is shown, and every way out except the Stop button keeps it.
+//! The question before something in this window ends a run of Tune fans. The run goes on while the
+//! question is shown, and every way out except the Stop button keeps it.
 
 use fanctl_core::fancontrol_import::Import;
 use mdshared_ui::controls::button::{self, Kind, Look};
@@ -11,42 +11,27 @@ use mdshared_ui::overlay::{self, Sheet, SheetOutcome};
 use mdshared_ui::press::{self, Armed};
 
 use super::{FanApp, Message, T, configurations};
-use crate::logic::Page;
 
 /// What the user was about to do.
 pub(super) enum Leave {
     Back,
-    Page(Page),
     Close,
     Import(Box<Import>),
-    /// Apply the pending edits. Only Tune fans asks: its run goes on under the other pages.
+    /// Apply the pending edits, which a run under the other pages does not survive.
     Apply,
 }
 
 impl Leave {
     fn text(&self) -> &'static str {
         match self {
-            Self::Back | Self::Page(_) => {
-                "Leaving AI tuning stops the suite, and you would have to run it again. It keeps recording while you decide."
-            }
-            Self::Close => {
-                "Closing the window stops the suite, and you would have to run it again. You can minimize the window instead."
-            }
-            Self::Import(_) => {
-                "Using the import opens Curves and stops the suite, and you would have to run it again. It keeps recording while you decide."
-            }
-            Self::Apply => "Applying the edits stops the suite, and you would have to run it again.",
-        }
-    }
-
-    /// The same for Tune fans.
-    fn fans_text(&self) -> &'static str {
-        match self {
-            Self::Back | Self::Page(_) | Self::Import(_) => {
+            Self::Back => {
                 "The load that runs now has to be measured again. Finished loads are kept. You can use other pages without stopping it."
             }
             Self::Close => {
                 "Closing the window stops it. The load that runs now has to be measured again, and finished loads are kept. You can minimize the window instead."
+            }
+            Self::Import(_) => {
+                "The import becomes the active configuration, so it stops. Finished loads are kept. You can import again when it is done."
             }
             Self::Apply => {
                 "Applying the edits changes the configuration that is being measured, so it stops. Finished loads are kept. You can apply the edits when it is done."
@@ -57,8 +42,6 @@ impl Leave {
 
 pub(super) struct Question {
     leave: Leave,
-    /// It is about Tune fans, not the AI tuning suite.
-    fans: bool,
     sheet: Sheet<T>,
     pressed: Armed<T>,
     hover: Option<T>,
@@ -86,13 +69,9 @@ impl Question {
         let card = self.sheet.card();
         overlay::draw_dialog_card(p, pal, card);
         let inner = card.inset(24.0);
-        let (title, text, stop_label) = if self.fans {
-            ("Stop Tune fans?", self.leave.fans_text(), "Stop")
-        } else {
-            ("Stop the running suite?", self.leave.text(), "Stop suite")
-        };
-        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, title, pal.text, inner.w);
-        p.paragraph(Face::Ui, 13.0, inner.x, inner.y + 30.0, inner.w, text, pal.text);
+        let stop_label = "Stop";
+        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, "Stop Tune fans?", pal.text, inner.w);
+        p.paragraph(Face::Ui, 13.0, inner.x, inner.y + 30.0, inner.w, self.leave.text(), pal.text);
         let y = inner.bottom() - 30.0;
         let keep_w = button::width(p, "Keep running", Kind::Primary);
         let stop_w = button::width(p, stop_label, Kind::Secondary);
@@ -116,10 +95,9 @@ impl Question {
 }
 
 impl FanApp {
-    /// Asks before `leave` ends a running suite or Tune fans. False when nothing runs: go ahead.
+    /// Asks before `leave` ends a run of Tune fans. False when nothing runs: go ahead.
     pub(super) fn ask_to_leave(&mut self, leave: Leave) -> bool {
-        let fans = self.tuning_fans();
-        if !self.tuning_recording() && !fans {
+        if !self.tuning_fans() {
             return false;
         }
         // The rail may already show the page that was chosen.
@@ -132,7 +110,6 @@ impl FanApp {
         self.let_go();
         self.question = Some(Question {
             leave,
-            fans,
             sheet: Sheet::open(&mut self.focus, T::LeaveScope, Some(T::LeaveKeep)),
             pressed: Armed::default(),
             hover: None,
@@ -141,7 +118,7 @@ impl FanApp {
         true
     }
 
-    /// Closes the question. `stop` does what the user was about to do, which ends the suite.
+    /// Closes the question. `stop` does what the user was about to do, which ends the run.
     /// True when that is closing the window.
     pub(super) fn answer_leave(&mut self, stop: bool) -> bool {
         let Some(mut question) = self.question.take() else {
@@ -150,10 +127,11 @@ impl FanApp {
         question.sheet.close(&mut self.focus);
         if stop {
             match question.leave {
-                Leave::Back if question.fans => self.leave_tune_fans(),
-                Leave::Back => self.leave_tuning(),
-                Leave::Page(page) => self.go_to_page(page),
-                Leave::Import(import) => self.accept_import(import.config),
+                Leave::Back => self.leave_tune_fans(),
+                Leave::Import(import) => {
+                    self.stop_tune_fans();
+                    self.accept_import(import.config);
+                }
                 Leave::Apply => {
                     self.stop_tune_fans();
                     self.do_apply();
@@ -164,7 +142,7 @@ impl FanApp {
         false
     }
 
-    /// The suite ended by itself, so there is nothing left to ask about. An import the user
+    /// The run ended by itself, so there is nothing left to ask about. An import the user
     /// already accepted returns to its review instead of being lost.
     pub(super) fn drop_question(&mut self) {
         let Some(mut question) = self.question.take() else {

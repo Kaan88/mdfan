@@ -30,7 +30,7 @@ class DeviceChecks(unittest.TestCase):
         frame = frame or Mock(side_effect=RenderStarted)
         bpy = NS(context=context, data=MagicMock(), ops=NS(render=NS(render=frame), mesh=Mock()))
         self.scene = scene
-        script = Path(__file__).resolve().parents[1] / "crates/fanctl/src/app/configurations/tuning/blender.py"
+        script = Path(__file__).resolve().parents[1] / "crates/fanctl/src/app/configurations/tune_fans/blender.py"
         with (patch.dict(sys.modules, bpy=bpy), patch.object(sys, "argv", ["bench.py", mode, "270"]),
               patch.object(ctypes, "WinDLL", return_value=nvml) as load):
             try:

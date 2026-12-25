@@ -157,7 +157,7 @@ mod tests {
         std::fs::write(dir.path().join("wait-for-job"), []).unwrap();
         let child = Process::launch(
             &std::env::current_exe().unwrap(),
-            "--exact app::configurations::tuning::workload::job::tests::job_fixture",
+            "--exact app::configurations::tune_fans::workload::job::tests::job_fixture",
             dir.path(),
         )
         .unwrap();

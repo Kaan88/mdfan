@@ -96,6 +96,11 @@ impl Drop for Bench {
 impl Bench {
     /// On Tune fans' first screen, with the demo's loads and measurements kept in a folder.
     fn new(tag: &str) -> Self {
+        Self::at(tag, 1_766_600_000_000)
+    }
+
+    /// The same, with the engine's clock at `ms`.
+    fn at(tag: &str, ms: u64) -> Self {
         let root = std::env::temp_dir().join(format!("mdfan-tune-fans-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -103,7 +108,6 @@ impl Bench {
         let config = Config::example();
         store.initialize(&config).unwrap();
         let wires = Rc::new(Wires::default());
-        let ms = 1_766_600_000_000;
         let sim = Sim { demo: DemoStatus::new(config.clone()), ms, wires: wires.clone() };
         let mut app = FanApp::new(config, false, None, Box::new(sim), None)
             .with_window_settings(None, true)
@@ -166,15 +170,36 @@ impl Bench {
     }
 }
 
+/// Hands every screen to `render` with its name, for the headless screenshots.
+pub(crate) fn tune_fans_shots(mut render: impl FnMut(&mut FanApp, &str)) {
+    let mut bench = Bench::at("shots", crate::logic::unix_now_ms());
+    render(&mut bench.app, "tune-fans");
+    bench.go(FansAction::Load(0));
+    bench.go(FansAction::Load(3));
+    bench.go(FansAction::Start);
+    bench.ticks(400);
+    render(&mut bench.app, "tune-fans-running");
+    bench.app.configuration_action(T::ConfigCancel);
+    assert!(bench.app.question.is_some());
+    render(&mut bench.app, "tune-fans-leave");
+    bench.app.answer_leave(false);
+    while bench.app.tuning_fans() {
+        bench.tick();
+        assert!(bench.ticks < 40_000, "the run never ended");
+    }
+    bench.go(FansAction::Save(0));
+    render(&mut bench.app, "tune-fans-results");
+}
+
 #[test]
 fn a_whole_run_maps_every_load_and_offers_three_configurations_to_save() {
     let mut bench = Bench::new("whole");
     bench.draw();
     // Two loads are enough.
-    bench.go(FansAction::Load(1));
-    bench.go(FansAction::Load(4));
+    bench.go(FansAction::Load(0));
+    bench.go(FansAction::Load(3));
     let loads: Vec<usize> = bench.app.chosen_loads().collect();
-    assert_eq!(loads, [2, 3]);
+    assert_eq!(loads, [1, 2]);
     let pump = bench.app.load_plan("x").unwrap().groups.iter().position(|group| group.headers == [1]).expect("the pump is stepped too");
     assert!(bench.app.load_plan("x").unwrap().groups[pump].steps.iter().all(|duty| *duty >= 50));
 
@@ -187,13 +212,15 @@ fn a_whole_run_maps_every_load_and_offers_three_configurations_to_save() {
         if bench.ticks == 400 {
             assert!(bench.held() > 3);
             bench.draw();
-            // It goes on when another page is shown.
-            bench.app.go_to_page(Page::Overview);
+            assert_eq!(super::awake::HELD.get(), 1, "Windows is kept from sleeping");
+            // It goes on when another page is shown, and asks nothing.
+            bench.app.choose_rail(Page::Overview.index() as u32);
+            assert!(bench.app.question.is_none() && !bench.app.configurations_open());
             pages += 1;
         }
         assert!(bench.ticks < 40_000, "the run never ended");
     }
-    assert_eq!(pages, 1);
+    assert_eq!((pages, super::awake::HELD.get()), (1, 0));
     bench.assert_all_ended("a finished run");
     assert!(bench.app.take_tune_fans_end() && !bench.app.take_tune_fans_end(), "told once");
     assert!(bench.wires.asked.borrow().iter().all(|(index, duty)| *index != 1 || duty.is_none_or(|duty| duty >= 50)), "the pump keeps its minimum");
@@ -244,7 +271,7 @@ fn running(tag: &str) -> Bench {
 #[test]
 fn every_way_out_of_a_run_ends_its_holds() {
     type Out = fn(&mut Bench);
-    let ways: [(&str, Out, &str); 8] = [
+    let ways: [(&str, Out, &str); 9] = [
         ("Stop", |bench| bench.go(FansAction::Stop), "Stopped."),
         ("Back", |bench| {
             // It asks first, and the run goes on until the answer.
@@ -282,6 +309,15 @@ fn every_way_out_of_a_run_ends_its_holds() {
             bench.app.answer_leave(true);
             assert!(bench.app.pending.is_empty());
         }, "Stopped."),
+        ("an import", |bench| {
+            let json = br#"{"FanControl":{"FanCurves":[],"Controls":[]}}"#;
+            bench.app.show_import(fanctl_core::fancontrol_import::from_json(json, Some(BOARD)));
+            bench.app.finish_import(true);
+            assert!(bench.app.question.is_some() && bench.app.tuning_fans(), "it asks first");
+            bench.draw();
+            bench.app.answer_leave(true);
+            assert_eq!(bench.app.page, Page::Curves, "the import is there to review, and Tune fans is closed");
+        }, ""),
         ("a silent engine", |bench| {
             bench.wires.silent.set(true);
             bench.ticks(7);
@@ -298,6 +334,7 @@ fn every_way_out_of_a_run_ends_its_holds() {
         let mut bench = running(&format!("out{at}"));
         out(&mut bench);
         assert!(!bench.app.tuning_fans(), "{why}: no other load starts");
+        assert_eq!(super::awake::HELD.get(), 0, "{why}");
         assert!(bench.app.question.is_none(), "{why}");
         assert!(bench.note().contains(note), "{why}: {}", bench.note());
         bench.assert_all_ended(why);
@@ -354,6 +391,64 @@ fn a_map_that_cannot_be_stored_is_news_and_leaves_the_file() {
     assert!(bench.app.store_map(map.clone()).unwrap().contains("lasts until mdfan closes"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     assert_eq!(bench.app.fans().unwrap().maps.get("CPU load"), Some(&map));
+}
+
+#[test]
+fn a_missing_tool_leaves_the_other_loads_as_they_were_chosen() {
+    let tool = || Some(std::path::PathBuf::from("tool"));
+    let planned = |tools: Tools, gpu: bool, [rust_build, cpu_render, gpu_render, combined]: [bool; 4]| {
+        tools.plan(gpu, &Tuning { rust_build, cpu_render, gpu_render, combined, ..Tuning::default() }).map(|task| task.is_some())
+    };
+    for choice in 0..16_u8 {
+        let chosen = [0, 1, 2, 3].map(|i| choice >> i & 1 == 1);
+        for (rustc, blender, gpu) in [(true, true, true), (false, true, true), (true, false, true), (false, false, true), (true, true, false)] {
+            let tools = Tools { rustc: tool().filter(|_| rustc), blender: tool().filter(|_| blender) };
+            let can = [rustc, true, blender && gpu, blender && gpu];
+            assert_eq!(planned(tools, gpu, chosen), [0, 1, 2, 3].map(|i| chosen[i] && can[i]), "{chosen:?} rustc {rustc} blender {blender} gpu {gpu}");
+        }
+    }
+}
+
+#[test]
+fn the_question_goes_away_with_the_run_and_an_accepted_import_is_kept() {
+    let mut bench = running("question");
+    assert!(bench.app.ask_to_leave(Leave::Close));
+    bench.wires.hot.set(true);
+    bench.tick();
+    bench.wires.hot.set(false);
+    assert!(!bench.app.tuning_fans() && bench.app.question.is_none());
+    assert!(bench.app.take_tune_fans_end(), "a run that ended by itself is announced");
+
+    let mut bench = running("question-import");
+    let json = br#"{"FanControl":{"FanCurves":[{"Name":"Flat","Percent":42}],"Controls":[]}}"#;
+    bench.app.show_import(fanctl_core::fancontrol_import::from_json(json, Some(BOARD)));
+    bench.app.finish_import(true);
+    assert!(bench.app.question.is_some() && bench.app.pending.is_empty(), "nothing is staged yet");
+    bench.wires.hot.set(true);
+    bench.tick();
+    assert!(bench.app.question.is_none() && bench.app.import_dialog.is_some(), "the import is back for review");
+    bench.app.finish_import(true);
+    assert_eq!((bench.app.page, bench.app.edit.profiles[0].name.as_str()), (Page::Curves, "Flat"));
+
+    // One the user stops is not announced.
+    let mut bench = running("question-stop");
+    bench.go(FansAction::Stop);
+    assert!(!bench.app.take_tune_fans_end());
+}
+
+#[test]
+fn the_question_draws_two_reachable_buttons_in_the_smallest_window() {
+    let mut bench = running("question-buttons");
+    bench.app.configuration_action(T::ConfigCancel);
+    bench.draw();
+    let [keep, stop] = bench.app.question.as_ref().unwrap().buttons();
+    assert!(keep.w > 0.0 && stop.w > 0.0 && !crate::logic::overlaps(keep, stop));
+    assert!(keep.right() <= MIN_W && keep.bottom() <= MIN_H);
+    // The keyboard stays inside.
+    for expected in [T::LeaveKeep, T::LeaveStop, T::LeaveKeep] {
+        assert_eq!(bench.app.focus.focused(), Some(expected));
+        bench.app.focus.tab(false);
+    }
 }
 
 #[test]

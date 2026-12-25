@@ -1,7 +1,7 @@
 //! Only fixed, unelevated workloads. No project build scripts, shell, AI input or user files.
 mod job;
 
-use super::options::Options;
+use crate::window_settings::Tuning;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -19,29 +19,13 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Clone, Debug)]
-pub(in crate::app::configurations) enum Task {
-    Idle,
+pub(super) enum Task {
     Rust(PathBuf),
     Render(PathBuf, &'static str),
     Native,
 }
 
-impl Task {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Idle => "No generated workload",
-            Self::Rust(_) => {
-                "rustc -O, repeated clean object compilation of a fixed generated library"
-            }
-            Self::Render(_, "CPU") => "Blender Cycles CPU",
-            Self::Render(_, "GPU") => "Blender Cycles CUDA",
-            Self::Render(_, _) => "Blender Cycles CUDA + CPU",
-            Self::Native => "Built-in parallel Mandelbrot CPU render",
-        }
-    }
-}
-
-pub(in crate::app::configurations) fn unelevated() -> bool {
+pub(super) fn unelevated() -> bool {
     // SAFETY: query our own process token; only take ownership after a successful open.
     unsafe {
         let mut raw = std::ptr::null_mut();
@@ -62,62 +46,31 @@ pub(in crate::app::configurations) fn unelevated() -> bool {
     }
 }
 
-/// The programs a suite can use, as found on disk. Finding them scans folders, so the window
+/// The programs the loads can use, as found on disk. Finding them scans folders, so the window
 /// keeps the result and looks again only when it opens, its loads change or a run starts.
 #[derive(Clone, Default)]
-pub(in crate::app::configurations) struct Tools {
+pub(super) struct Tools {
     pub rustc: Option<PathBuf>,
     pub blender: Option<PathBuf>,
 }
 
 impl Tools {
-    pub fn plan(&self, gpu: bool, options: &Options) -> [Option<Task>; 5] {
+    /// The chosen loads that can run here, by their place in [`LOADS`](super::LOADS).
+    pub fn plan(&self, gpu: bool, options: &Tuning) -> [Option<Task>; 4] {
         let render = |mode| self.blender.clone().map(|path| Task::Render(path, mode));
-        let mut tasks = [
-            Some(Task::Idle),
+        let tasks = [
             self.rustc.clone().map(Task::Rust),
             render("CPU").or(Some(Task::Native)),
             render("GPU").filter(|_| gpu),
             render("MIXED").filter(|_| gpu),
         ];
-        for (i, task) in tasks.iter_mut().enumerate() {
-            if !options.load(i) {
-                *task = None;
-            }
-        }
-        tasks
-    }
-
-    /// Which chosen loads [`plan`](Self::plan) leaves out, and why. Whether Blender finds one
-    /// usable NVIDIA device is known only once it runs, so it is not said here.
-    pub fn missing(&self, gpu: bool, options: &Options) -> Option<String> {
-        let tasks = self.plan(gpu, options);
-        let left_out = |i: usize| options.load(i) && tasks[i].is_none();
-        let mut parts = Vec::new();
-        if left_out(1) {
-            parts.push("Stable Rust not found: Rust build will be skipped.".to_owned());
-        }
-        let renders: Vec<_> = [3, 4]
-            .into_iter()
-            .filter(|&i| left_out(i))
-            .map(|i| super::LOADS[i])
-            .collect();
-        if !renders.is_empty() {
-            let why = if self.blender.is_none() {
-                "Blender 4.2 or newer not found"
-            } else {
-                "No GPU reading"
-            };
-            parts.push(format!(
-                "{why}: {} will be skipped.",
-                crate::logic::join_names(&renders)
-            ));
-        }
-        (!parts.is_empty()).then(|| parts.join(" "))
+        let mut chosen = options.loads().into_iter();
+        // Taken for every load, also for one whose tool is missing.
+        tasks.map(|task| if chosen.next() == Some(true) { task } else { None })
     }
 }
 
-pub(in crate::app::configurations) fn find_tools() -> Tools {
+pub(super) fn find_tools() -> Tools {
     let rustc = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".rustup")))
@@ -147,7 +100,7 @@ const STALLED: Duration = Duration::from_secs(45);
 
 // The UI owns the only sender. Closing the window, cancellation or a stalled UI
 // stops the runner, independently of the next render or compiler invocation.
-pub(in crate::app::configurations) struct Worker {
+pub(super) struct Worker {
     cancel: Arc<AtomicBool>,
     heartbeat: Sender<Instant>,
     progress: Receiver<u64>,
@@ -180,10 +133,6 @@ impl Worker {
             last: Instant::now(),
             count: 0,
         })
-    }
-
-    pub fn poll(&mut self) -> Option<u64> {
-        self.check().ok()
     }
 
     /// The work finished so far, or why there will be no more. Each call also tells the worker
@@ -238,7 +187,7 @@ fn library() -> String {
 // thread, so every intentional wait between its frames would reduce CPU load.
 fn poll_wait(task: &Task) -> Duration {
     match task {
-        Task::Native | Task::Idle => Duration::ZERO,
+        Task::Native => Duration::ZERO,
         Task::Render(..) | Task::Rust(_) => Duration::from_millis(100),
     }
 }
@@ -280,7 +229,6 @@ fn run(
     let dir = tempfile::tempdir()?;
     let path = dir.path();
     let mut child = match task {
-        Task::Idle => return Ok(()),
         Task::Native => None,
         Task::Rust(_) => {
             std::fs::write(path.join("bench.rs"), library())?;
@@ -388,16 +336,15 @@ mod tests {
         assert!(unelevated());
         let mut failed = Vec::new();
         let mut tasks = find_tools()
-            .plan(true, &Options::default())
+            .plan(true, &Tuning::default())
             .into_iter()
-            .skip(1)
             .flatten()
             .collect::<Vec<_>>();
         if !tasks.iter().any(|t| matches!(t, Task::Native)) {
             tasks.push(Task::Native);
         }
         for task in tasks {
-            let label = task.label();
+            let label = format!("{task:?}");
             let (tx, rx) = mpsc::channel();
             let (out, counts) = mpsc::channel();
             let start = Instant::now();

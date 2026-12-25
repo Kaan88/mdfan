@@ -17,7 +17,9 @@
 
 mod color_edit;
 mod configurations;
-pub use configurations::{FansAction, TuneAction};
+pub use configurations::FansAction;
+#[cfg(test)]
+pub(crate) use configurations::tune_fans_shots;
 mod curves;
 mod curve_types;
 mod fans;
@@ -192,7 +194,6 @@ pub enum T {
     SetupTach,
     SetupCaseFan,
     ConfigList,
-    Tune(TuneAction),
     TuneFans(FansAction),
     ConfigName,
     ConfigNew,
@@ -460,7 +461,7 @@ impl T {
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
-            | T::Tune(_) | T::TuneFans(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            | T::TuneFans(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
             | T::ImportScope | T::ImportCancel | T::ImportUse
             | T::LeaveScope | T::LeaveKeep | T::LeaveStop => return None,
@@ -560,7 +561,7 @@ impl T {
                 | T::SetupNo
                 | T::SetupCancel
                 | T::SetupTach | T::SetupCaseFan
-                | T::Tune(_) | T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+                | T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
                 | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
                 | T::Revert
@@ -1919,7 +1920,6 @@ impl FanApp {
 
     /// Lets go of every press the window holds, without acting (rule 2).
     fn let_go(&mut self) {
-        self.hold_end();
         self.fan_drag = None;
         self.fan_motion = None;
         self.drag = None;
@@ -1984,7 +1984,6 @@ impl FanApp {
             T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
-            T::Tune(action) => self.tune_enabled(action),
             T::TuneFans(action) => self.tune_fans_enabled(action),
             T::Apply | T::Revert => !self.pending.is_empty(),
             t if t.page() == Some(Page::Settings) && self.page == Page::Settings => {
@@ -2640,7 +2639,7 @@ impl FanApp {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
-            T::Tune(_) | T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+            T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
             | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => {
                 self.configuration_action(t);
                 cx.request_redraw_all();
@@ -2713,9 +2712,7 @@ impl FanApp {
         if self.page == Page::Sensors { self.history.capture_edge(); }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
-        if self.tick_tuning() {
-            cx.request_redraw_all();
-        }
+
         if headers_changed {
             self.stop_measuring();
             self.load_measured();
@@ -2726,7 +2723,7 @@ impl FanApp {
         if self.tick_tune_fans(now) {
             cx.request_redraw_all();
         }
-        if (self.take_suite_end() | self.take_tune_fans_end()) && !cx.focused() {
+        if self.take_tune_fans_end() && !cx.focused() {
             icon::flash();
         }
         let continuous = continuous && self.view.alive();
@@ -3006,8 +3003,9 @@ impl FanApp {
         let mut stops: Vec<T> = Vec::new();
         if self.configurations_open() {
             for t in layout.configurations.targets() {
-                // A held − or + that reaches its end keeps the keyboard.
-                if self.enabled(t, layout) || (self.hold_repeats(t) && self.focus.is_focused(t)) {
+                // A − or + that reached its end keeps the keyboard.
+                let step = matches!(t, T::TuneFans(FansAction::Less | FansAction::More));
+                if self.enabled(t, layout) || (step && self.focus.is_focused(t)) {
                     self.focus.add(t);
                 }
             }
@@ -3227,7 +3225,7 @@ impl FanApp {
         !session_ending && self.ask_to_leave(question::Leave::Close)
     }
 
-    /// The window was asked to close: a running suite or Tune fans asks first.
+    /// The window was asked to close: a run of Tune fans asks first.
     fn request_close(&mut self, cx: &mut Cx<'_, Message>) {
         if self.ask_before_close(icon::session_ending()) {
             if cx.window().is_minimized() == Some(true) {
@@ -3242,7 +3240,6 @@ impl FanApp {
     fn close_window(&mut self, cx: &mut Cx<'_, Message>) {
         self.stop_measuring();
         self.stop_tune_fans();
-        self.save_tuning();
         if let Some(value) = self.saver.capture_now(cx.window()) {
             self.save_place(value);
         }
@@ -3330,15 +3327,15 @@ impl App for FanApp {
                 let minimized = cx.window().is_minimized() == Some(true);
                 let (w, h) = cx.size();
                 if (cx.hidden() || minimized || w <= 0.0 || h <= 0.0)
-                    && !self.tuning_recording() && !self.tuning_fans() && !self.measuring()
+                    && !self.tuning_fans() && !self.measuring()
                 {
                     // These still need status samples, and their holds renewals, out of sight.
                 } else {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());
                     self.mark_pending_configuration();
-                    // Asked for from the tray. It waits for Find my fans and a tuning suite to end.
-                    if self.wizard.is_none() && !self.tuning_recording() && icon::take_show_update() {
+                    // Asked for from the tray. It waits for Find my fans to end.
+                    if self.wizard.is_none() && icon::take_show_update() {
                         self.show_update(cx);
                     }
                     self.arm_tick(cx);
@@ -3363,20 +3360,11 @@ impl App for FanApp {
             }
             "fan-motion" => self.animate_fan(cx),
             "close" => {
+                self.stop_measuring();
                 self.stop_tune_fans();
-                self.save_tuning();
                 cx.exit();
             }
-            configurations::HOLD_TIMER => {
-                if self.hold_tick() {
-                    cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::EVERY);
-                }
-                cx.request_redraw_all();
-            }
-            configurations::SAVE_TIMER => {
-                self.save_tuning();
-                cx.request_redraw_all();
-            }
+
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
                 cx.timer_at(settings::CHECK_TIMER, cx.now() + settings::CHECK_POLL);
@@ -3507,7 +3495,6 @@ impl FanApp {
                     if let Some(t) = target {
                         self.redraw_hover(cx, layout, t);
                     }
-                    self.hold_moved();
                 }
                 let hit = self.hover_number(layout, x, y);
                 if hit != self.hover_num {
@@ -3532,7 +3519,6 @@ impl FanApp {
             Event::PointerLeave => {
                 self.pointer = None;
                 self.hover = None;
-                self.hold_moved();
                 self.hover_num = None;
                 self.hover_point = None;
                 self.history.hover = None;
@@ -3566,9 +3552,7 @@ impl FanApp {
                         return;
                     }
                     self.pressed.press(t);
-                    if self.hold_press(t) {
-                        cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::DELAY);
-                    }
+
                     self.redraw_hover(cx, layout, t);
                     if !matches!(t, T::Caption(_)) {
                         self.set_focus(cx, Some(t));
@@ -3590,11 +3574,7 @@ impl FanApp {
                 if self.page == Page::Curves && self.graph_event(cx, layout, &e) {
                     return;
                 }
-                if button == MouseButton::Left && self.hold_end() {
-                    self.pressed.cancel();
-                    cx.request_redraw_all();
-                    return;
-                }
+
                 if button == MouseButton::Left {
                     match self.rail.release(layout.rail, &ui::rail_look(&self.pal, self.high_contrast), x, y) {
                         rail::Outcome::Chose(id) => {
@@ -3771,13 +3751,7 @@ impl FanApp {
                             cx.request_redraw_all();
                         }
                     }
-                    t if self.hold_repeats(t) && button::key(name, k.mods) => {
-                        self.focus.key_used();
-                        if self.key_may_activate(t, layout.as_ref()) && self.hold_key(t, k.repeat, cx.now()) {
-                            cx.timer_at(configurations::SAVE_TIMER, cx.now() + configurations::SAVE_AFTER);
-                        }
-                        cx.request_redraw_all();
-                    }
+
                     t if t.is_button() && !k.repeat && button::key(name, k.mods)
                         && self.key_may_activate(t, layout.as_ref()) =>
                     {

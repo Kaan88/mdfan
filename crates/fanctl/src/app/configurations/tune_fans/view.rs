@@ -66,9 +66,9 @@ pub(in crate::app::configurations) fn layout(view: &mut ConfigLayout, p: &mut Pa
         view.scroll_max = (height - view.scroll_view.h).max(0.0);
         return;
     }
-    for (row, i) in (1..LOADS.len()).enumerate() {
-        let line = Rect::new(x, y + LOADS_TOP + LOAD_ROW * row as f32 + 1.0, TEXT_X - 8.0, 28.0);
-        view.set(T::TuneFans(FansAction::Load(i)), checkbox::rect(p, line, LOADS[i]));
+    for (i, load) in LOADS.into_iter().enumerate() {
+        let line = Rect::new(x, y + LOADS_TOP + LOAD_ROW * i as f32 + 1.0, TEXT_X - 8.0, 28.0);
+        view.set(T::TuneFans(FansAction::Load(i)), checkbox::rect(p, line, load));
     }
     view.set(T::TuneFans(FansAction::Less), Rect::new(r - 150.0, y + LIMIT_CY - 15.0, 30.0, 30.0));
     view.set(T::TuneFans(FansAction::More), Rect::new(r - 30.0, y + LIMIT_CY - 15.0, 30.0, 30.0));
@@ -142,21 +142,21 @@ fn draw_setup(app: &FanApp, p: &mut Painter, l: &Layout, focused: bool) {
         pal.muted);
 
     ui::caption(p, x, y + LOADS_TOP - 10.0, "LOADS", pal.muted);
-    for (row, i) in (1..LOADS.len()).enumerate() {
+    for (i, load) in LOADS.into_iter().enumerate() {
         let target = T::TuneFans(FansAction::Load(i));
         let missing = app.load_unavailable(i);
-        let state = if options.load(i) && missing.is_none() { Check::Checked } else { Check::Unchecked };
-        checkbox::draw(p, pal, l.configurations.rect_of(target), LOADS[i], state, app.checkbox_look(target, l, focused));
-        let cy = y + LOADS_TOP + LOAD_ROW * (row as f32 + 0.5);
+        let state = if options.loads()[i] && missing.is_none() { Check::Checked } else { Check::Unchecked };
+        checkbox::draw(p, pal, l.configurations.rect_of(target), load, state, app.checkbox_look(target, l, focused));
+        let cy = y + LOADS_TOP + LOAD_ROW * (i as f32 + 0.5);
         let what = missing.unwrap_or(match i {
-            1 => "Compiles the same code over and over",
-            2 if fans.tools.blender.is_none() => "Built-in renderer, all CPU cores",
-            2 => "Blender, all CPU cores",
-            3 => "Blender on the GPU",
+            0 => "Compiles the same code over and over",
+            1 if fans.tools.blender.is_none() => "Built-in renderer, all CPU cores",
+            1 => "Blender, all CPU cores",
+            2 => "Blender on the GPU",
             _ => "Blender on the GPU and the CPU",
         });
         p.text(Face::Ui, 12.5, x + TEXT_X, cy, what, pal.muted, w - TEXT_X - STATUS_W - 8.0);
-        if fans.maps.get(LOADS[i]).is_some() {
+        if fans.maps.get(load).is_some() {
             p.text_right(Face::Ui, 12.5, r, cy, "Measured", ui::ok_ink(pal));
         }
     }

@@ -141,7 +141,9 @@ impl FanApp {
     /// Why header `i` cannot be measured at all; `None` when it can, once the engine controls
     /// the fans. The engine's own configuration counts, not the pending edits.
     fn unmeasurable(&self, i: usize) -> Option<&'static str> {
-        let header = self.headers().get(i)?;
+        let Some(header) = self.headers().get(i) else {
+            return Some("This board has no such header");
+        };
         let channel = logic::channel_of(&self.saved, i);
         if !header.has_tach {
             Some("This header reads no speed")
@@ -727,6 +729,8 @@ mod tests {
         let mut bench = Bench::new();
         let able = bench.app.measurable();
         assert!(able.len() >= 3 && !able.contains(&bios_header()), "{able:?}");
+        assert!(able.iter().all(|&i| i < bench.app.headers().len()), "only headers the board has: {able:?}");
+        assert_eq!(bench.app.unmeasured(), able.len());
         bench.app.measure_action(T::MeasureAll, bench.now());
         assert!(matches!(bench.app.measure_row(able[0]), Row::Running { .. }));
         assert_eq!(bench.app.measure_row(able[1]), Row::Waiting);

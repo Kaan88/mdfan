@@ -37,8 +37,8 @@ pub struct Preferences {
     pub tuning: Tuning,
 }
 
-/// What the AI tuning suite and Tune fans run, and for how long. A temperature limit of 0 is off: the CPU
-/// and GPU already protect themselves, so mdfan only stops a run when the user asks it to.
+/// What Tune fans runs. A file from before it also has the options of AI tuning in this table,
+/// which are left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Tuning {
@@ -46,28 +46,12 @@ pub struct Tuning {
     pub cpu_render: bool,
     pub gpu_render: bool,
     pub combined: bool,
-    pub warmup_seconds: u16,
-    pub measure_seconds: u16,
-    pub cooldown_seconds: u16,
-    pub cpu_limit_c: u16,
-    pub gpu_limit_c: u16,
-    /// Tune fans: fans are not slowed further once the CPU or the GPU reaches this. The file
-    /// leaves it out at its default.
-    #[serde(skip_serializing_if = "is_default_step_limit")]
+    /// Fans are not slowed further once the CPU or the GPU reaches this.
     pub step_limit_c: u16,
 }
 
-/// (minimum, maximum, step) of warm-up, measurement, cooldown, CPU limit and GPU limit.
-pub const TUNING_RANGES: [(u16, u16, u16); 5] =
-    [(0, 600, 30), (60, 900, 30), (0, 300, 15), (70, 105, 5), (60, 95, 5)];
-
 /// The lowest and highest step limit of Tune fans. The engine ends every hold at 100 °C.
 pub const STEP_LIMITS: (u16, u16) = (70, 99);
-const DEFAULT_STEP_LIMIT: u16 = fanctl_core::cooling_map::DEFAULT_LIMIT_C as u16;
-
-fn is_default_step_limit(limit: &u16) -> bool {
-    *limit == DEFAULT_STEP_LIMIT
-}
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -76,33 +60,28 @@ impl Default for Tuning {
             cpu_render: true,
             gpu_render: true,
             combined: true,
-            warmup_seconds: 60,
-            measure_seconds: 180,
-            cooldown_seconds: 30,
-            cpu_limit_c: 0,
-            gpu_limit_c: 0,
-            step_limit_c: DEFAULT_STEP_LIMIT,
+            step_limit_c: fanctl_core::cooling_map::DEFAULT_LIMIT_C as u16,
         }
     }
 }
 
 impl Tuning {
-    /// A hand-edited file cannot produce an endless or empty suite.
+    /// Which loads are chosen, in the order they run.
+    pub fn loads(&self) -> [bool; 4] {
+        [self.rust_build, self.cpu_render, self.gpu_render, self.combined]
+    }
+
+    /// With load `i` chosen or not chosen any more; `None` when no load would be left.
+    pub fn toggled(mut self, i: usize) -> Option<Self> {
+        let load = [&mut self.rust_build, &mut self.cpu_render, &mut self.gpu_render, &mut self.combined].into_iter().nth(i)?;
+        *load = !*load;
+        self.loads().contains(&true).then_some(self)
+    }
+
+    /// A hand-edited file cannot produce an empty run or a limit the engine never reaches.
     fn clamped(mut self) -> Self {
-        let values = [
-            &mut self.warmup_seconds,
-            &mut self.measure_seconds,
-            &mut self.cooldown_seconds,
-            &mut self.cpu_limit_c,
-            &mut self.gpu_limit_c,
-        ];
-        for (i, (value, (min, max, _))) in values.into_iter().zip(TUNING_RANGES).enumerate() {
-            if i < 3 || *value != 0 {
-                *value = (*value).clamp(min, max);
-            }
-        }
         self.step_limit_c = self.step_limit_c.clamp(STEP_LIMITS.0, STEP_LIMITS.1);
-        if !(self.rust_build || self.cpu_render || self.gpu_render || self.combined) {
+        if !self.loads().contains(&true) {
             self.cpu_render = true;
         }
         self
@@ -323,7 +302,7 @@ mod tests {
             last_tray_check: 1_700_000_001,
             available_update: "1.2.3".into(),
             announced_update: "1.2.2".into(),
-            tuning: Tuning { combined: false, cpu_limit_c: 95, ..Tuning::default() },
+            tuning: Tuning { combined: false, step_limit_c: 85, ..Tuning::default() },
         };
         let text = toml::to_string(&prefs).unwrap();
         // Backslashes in the window place are written as a literal string.
@@ -334,33 +313,29 @@ mod tests {
              shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n\
              last_tray_check = 1700000001\navailable_update = \"1.2.3\"\nannounced_update = \"1.2.2\"\n\n\
              [tuning]\nrust_build = true\ncpu_render = true\ngpu_render = true\ncombined = false\n\
-             warmup_seconds = 60\nmeasure_seconds = 180\ncooldown_seconds = 30\ncpu_limit_c = 95\ngpu_limit_c = 0\n"
+             step_limit_c = 85\n"
         );
         let back: Preferences = toml::from_str(&text).unwrap();
         assert_eq!(toml::to_string(&back).unwrap(), text);
     }
 
     #[test]
-    fn tuning_options_default_without_limits_and_hand_edits_stay_in_range() {
+    fn tuning_options_have_defaults_and_hand_edits_stay_in_range() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window.toml");
         // A file from 0.4.0 has no table.
         fs::write(&path, "backdrop = \"mica\"\n").unwrap();
-        let prefs = Preferences::load(&path);
-        assert_eq!(prefs.tuning, Tuning::default());
-        assert_eq!((prefs.tuning.cpu_limit_c, prefs.tuning.gpu_limit_c), (0, 0));
-        fs::write(
-            &path,
-            "backdrop = \"mica\"\n[tuning]\nrust_build = false\ncpu_render = false\ngpu_render = false\ncombined = false\n\
-             warmup_seconds = 9999\nmeasure_seconds = 0\ncpu_limit_c = 20\n",
-        )
-        .unwrap();
-        let prefs = Preferences::load(&path);
-        assert_eq!(prefs.backdrop, Backdrop::Mica);
-        let t = prefs.tuning;
-        assert!(t.cpu_render && !t.rust_build);
-        assert_eq!((t.warmup_seconds, t.measure_seconds, t.cooldown_seconds), (600, 60, 30));
-        assert_eq!((t.cpu_limit_c, t.gpu_limit_c), (70, 0));
+        assert_eq!(Preferences::load(&path).tuning, Tuning::default());
+        // One from 0.5.0 has the times and stop limits of AI tuning, whatever they are.
+        let text = "backdrop = \"mica\"\n[tuning]\nrust_build = true\ncpu_render = false\ngpu_render = true\ncombined = false\n\
+             warmup_seconds = 70000\nmeasure_seconds = 180\ncooldown_seconds = 30\ncpu_limit_c = 95\ngpu_limit_c = 0\n";
+        fs::write(&path, text).unwrap();
+        assert_eq!(Preferences::load(&path).tuning.loads(), [true, false, true, false]);
+        fs::write(&path, "[tuning]\nrust_build = false\ncpu_render = false\ngpu_render = false\ncombined = false\nstep_limit_c = 20\n").unwrap();
+        let tuning = Preferences::load(&path).tuning;
+        assert_eq!((tuning.loads(), tuning.step_limit_c), ([false, true, false, false], STEP_LIMITS.0));
+        assert_eq!(tuning.toggled(1), None, "one load stays");
+        assert_eq!(tuning.toggled(3).unwrap().loads(), [false, true, false, true]);
     }
 
     #[test]
@@ -368,9 +343,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window.toml");
         for bad in [
-            "[tuning]\nwarmup_seconds = 70000\n",
-            "[tuning]\nwarmup_seconds = -1\n",
-            "[tuning]\nwarmup_seconds = 99999999999999999999\n",
+            "[tuning]\nstep_limit_c = 70000\n",
+            "[tuning]\nstep_limit_c = -1\n",
+            "[tuning]\nstep_limit_c = 99999999999999999999\n",
             "[tuning]\nrust_build = \"no\"\n",
             "tuning = 3\n",
         ] {

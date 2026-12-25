@@ -84,7 +84,7 @@ The diagnostic 50% pump boundary maps to PWM 128/255. Probe errors attempt to le
 | Recovery handshake after a failed PWM command write | Built and unit-tested, not run on hardware |
 | 250 ms snapshot deadline with a busy EC | Built and unit-tested, not run on hardware |
 | Suspend hand-back (1.5 s, CPU and pump first) and wake | Built and unit-tested, not run on hardware |
-| Fan Control recheck under the bus lock before taking a header | Built and unit-tested, not run on hardware |
+| Fan Control recheck under the bus lock before every manual write | Built and unit-tested, not run on hardware |
 | Setup and Uninstall (fresh, upgrade, cancelled and aborted uninstall, absent task), unelevated `stop`/`install`/`uninstall`, failed standalone update | Owner upgraded between test builds on 2026-12-17 with confirmed motherboard hand-back and automatic startup. Other paths still need a disposable Windows install. |
 | PawnIO DLL permission check | A unit test passes the policy on an installed PawnIO folder when one is present; not run inside an installed engine |
 | Task Scheduler restarting the engine after a nonzero exit | Not verified |

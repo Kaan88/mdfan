@@ -10,8 +10,9 @@
 //! a pump, which is never stopped), noting the settled speed at each. If a duty stops the
 //! fan, the duties between it and the last steady one are halved, each tried from a turning
 //! fan, until the lowest steady duty is known to one percent: nothing between a stop and a
-//! steady duty is left to guess. Then, from rest, the duty is raised in steps of
-//! [`START_STEP`] until the fan starts.
+//! steady duty is left to guess. For a fan whose speed does not settle in between, the highest
+//! duty that stops it is then found the same way. Then, from rest, the duty is raised in steps
+//! of [`START_STEP`] until the fan starts.
 
 use std::io;
 use std::path::Path;
@@ -181,9 +182,11 @@ pub struct Run {
     table: Vec<(u8, u16)>,
     max_rpm: u16,
     min: Option<(u8, u16)>,
-    /// The highest duty below that which is no steady one, and the highest that stopped the fan.
+    /// The highest duty below that which is no steady one, the highest that stopped the fan, and
+    /// the lowest at which it turned without settling.
     stop: Option<u8>,
     stopped: Option<u8>,
+    unsettled: Option<u8>,
 }
 
 impl Run {
@@ -217,6 +220,7 @@ impl Run {
             min: None,
             stop: None,
             stopped: None,
+            unsettled: None,
         })
     }
 
@@ -240,8 +244,8 @@ impl Run {
         match self.phase {
             Phase::Down => 0.6 * down,
             Phase::Kick | Phase::Narrow => {
-                let (stop, min) = self.gap();
-                0.62 + 0.012 * f32::from(STEP.saturating_sub(min - stop))
+                let known = |(low, high): (u8, u8)| f32::from(STEP.saturating_sub(high.saturating_sub(low)));
+                if self.steady_found() { 0.73 + 0.002 * known(self.stop_gap()) } else { 0.62 + 0.012 * known(self.gap()) }
             }
             Phase::Rest => self.from.map_or(0.75, |from| 0.8 + 0.2 * f32::from(from) / 100.0),
             Phase::Start => 0.8 + 0.2 * f32::from(self.duty) / 100.0,
@@ -300,12 +304,26 @@ impl Run {
         (self.stop.unwrap_or(0), self.min.map_or(100, |(duty, _)| duty))
     }
 
-    /// To the middle of [`gap`](Self::gap), or on to the start when nothing is left between.
-    /// `turning` is how the last duty left the fan.
-    fn narrow(&mut self, turning: bool) -> Next {
+    /// Whether nothing is left between those two.
+    fn steady_found(&self) -> bool {
         let (stop, min) = self.gap();
-        match (min - stop > 1, turning) {
-            (true, true) => self.go(Phase::Narrow, stop + (min - stop) / 2),
+        min - stop <= 1
+    }
+
+    /// The highest duty that stopped the fan, and the lowest one that did not: other than
+    /// [`gap`](Self::gap) for a fan whose speed does not settle in between.
+    fn stop_gap(&self) -> (u8, u8) {
+        let min = self.gap().1;
+        (self.stopped.unwrap_or(0), self.unsettled.map_or(min, |duty| duty.min(min)))
+    }
+
+    /// To the middle of [`gap`](Self::gap), then of [`stop_gap`](Self::stop_gap), or on to the
+    /// start when nothing is left between. `turning` is how the last duty left the fan.
+    fn narrow(&mut self, turning: bool) -> Next {
+        let (low, high) = if self.steady_found() { self.stop_gap() } else { self.gap() };
+        let left = high.saturating_sub(low);
+        match (left > 1, turning) {
+            (true, true) => self.go(Phase::Narrow, low + left / 2),
             (true, false) => self.go(Phase::Kick, 100),
             // Also after a stop: only a fan seen to rest at 0% can show what starts it.
             (false, _) => self.go(Phase::Rest, 0),
@@ -453,6 +471,12 @@ impl Run {
             (Phase::Kick, Seen::Stopped) => Next::Failed(format!("{} did not start again at full duty.", self.name)),
             // Slow polls can see it stand still and turn within three readings.
             (Phase::Kick, Seen::Unsteady) if elapsed < 2 * SETTLE_MAX_MS => Next::Hold(self.duty),
+            // Only the highest duty that stops it is still looked for: this one does not, however
+            // it turns there.
+            (Phase::Narrow, Seen::Steady(_) | Seen::Unsettled | Seen::Unsteady) if self.steady_found() => {
+                self.unsettled = Some(self.duty);
+                self.narrow(false)
+            }
             (Phase::Narrow, Seen::Steady(rpm)) => {
                 self.table.push((self.duty, rpm));
                 self.min = Some((self.duty, rpm));
@@ -460,6 +484,7 @@ impl Run {
             }
             // No duty to rely on, but it says nothing about lower ones.
             (Phase::Down, Seen::Unsettled) if self.duty < 100 && self.duty > self.floor => {
+                self.unsettled = Some(self.duty);
                 self.go(Phase::Down, self.duty.saturating_sub(STEP))
             }
             (Phase::Down, Seen::Unsettled) => Next::Failed(format!(
@@ -468,10 +493,11 @@ impl Run {
             // Just above where it stops, the fan hunts: not a duty it keeps.
             (Phase::Narrow, Seen::Unsettled) => {
                 self.stop = Some(self.duty);
+                self.unsettled = Some(self.unsettled.map_or(self.duty, |duty| duty.min(self.duty)));
                 self.narrow(true)
             }
             (Phase::Narrow, Seen::Stopped) => {
-                (self.stop, self.stopped) = (Some(self.duty), Some(self.duty));
+                (self.stop, self.stopped) = (self.stop.max(Some(self.duty)), Some(self.duty));
                 self.narrow(false)
             }
             (Phase::Down | Phase::Kick | Phase::Narrow, Seen::Unsteady) => Next::Failed(format!(
@@ -480,7 +506,7 @@ impl Run {
             (Phase::Rest, Seen::Stopped) => self.start(),
             (Phase::Rest, Seen::Steady(_) | Seen::Unsteady | Seen::Unsettled) => Next::Failed(format!(
                 "{} stopped at {}% but turns at 0%: its speed reading is not reliable enough to calibrate.",
-                self.name, self.stop.unwrap_or(0)
+                self.name, self.stopped.unwrap_or(0)
             )),
         }
     }
@@ -788,17 +814,28 @@ pub(crate) mod tests {
 
     #[test]
     fn a_speed_that_does_not_settle_is_no_steady_duty() {
-        let wander = |from: u8, to: u8| {
-            let mut reads = 0;
-            run_over(&mut Sim::new(18, 37), |run, sim, block| if sim.turning && (from..=to).contains(&run.duty()) {
-                reads += 1;
-                block.channels[2].rpm = if reads % 2 == 0 { 150 } else { 350 };
+        let wander_at = |poll_ms: u64, from: u8, to: u8| {
+            // One speed for each sample a run takes, however fast the polls are.
+            let (mut reads, mut progress, per_sample) = (0, 0.0, 1_000_u64.div_ceil(poll_ms));
+            run_over(&mut Sim { poll_ms, ..Sim::new(18, 37) }, |run, sim, block| {
+                assert!(run.progress() >= progress, "the bar went back at {}%", run.duty());
+                progress = run.progress();
+                if sim.turning && (from..=to).contains(&run.duty()) {
+                    reads += 1;
+                    block.channels[2].rpm = if reads / per_sample % 2 == 0 { 150 } else { 350 };
+                }
             })
         };
-        // It hunts just above where it stops: only what is above that counts.
-        let fan = wander(18, 23).unwrap();
-        assert_eq!((fan.min_duty, fan.stopped_at), (24, Some(10)), "hunting is no stop: {fan:?}");
-        assert!(fan.table.iter().all(|(duty, _)| *duty >= 24) && fan.valid(BOARD), "{fan:?}");
+        let wander = |from: u8, to: u8| wander_at(1_000, from, to);
+        // It hunts just above where it stops: only what is above that is steady, and only what is
+        // below that stops it.
+        for poll_ms in [500, 1_000, 2_500, 5_000] {
+            for to in 18..=45 {
+                let fan = wander_at(poll_ms, 18, to).unwrap_or_else(|why| panic!("{poll_ms} ms, up to {to}%: {why}"));
+                assert_eq!((fan.min_duty, fan.stopped_at), (to + 1, Some(17)), "hunting is no stop, {poll_ms} ms: {fan:?}");
+                assert!(fan.table.iter().all(|(duty, _)| *duty > to) && fan.valid(BOARD), "{fan:?}");
+            }
+        }
         // At a duty further up it says nothing about where the fan stops.
         let fan = wander(60, 60).unwrap();
         assert_eq!((fan.min_duty, fan.stopped_at), (18, Some(17)), "{fan:?}");

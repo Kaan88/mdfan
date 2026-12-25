@@ -127,12 +127,10 @@ impl Board for RealBoard {
 
     fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure> {
         let _guard = self.isa.lock(WRITE_MUTEX_MS).map_err(|error| format!("the bus is busy: {error}"))?;
-        if saved.is_none() || resave || self.chip.name() == "IT8689E" {
-            // Fan Control may have started while this waited for the bus.
-            let running = self.processes.is_running(FAN_CONTROL_EXE);
-            if running != Some(false) {
-                return Err(WriteFailure::FanControl(running));
-            }
+        // Fan Control may have started while this waited for the bus.
+        let running = self.processes.is_running(FAN_CONTROL_EXE);
+        if running != Some(false) {
+            return Err(WriteFailure::FanControl(running));
         }
         if saved.is_none() || resave {
             let original = self.chip.save(channel)?;

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{BoardDescription, Header, HeaderRole};
 use crate::config::{Channel, PUMP_MIN_DUTY};
-use crate::hold::{self, Feed};
+use crate::hold::{self, Feed, RunOrigin};
 use crate::status::StatusBlock;
 
 /// The step of the sweep down from full duty, in percent. Stop and start are found to half
@@ -164,9 +164,9 @@ pub struct Run {
 }
 
 impl Run {
-    /// A run for the header at `index`. `channel` is its entry in the active configuration.
-    /// Refused for a header without a speed signal.
-    pub fn new(index: usize, header: Header, channel: Option<&Channel>) -> Result<Self, String> {
+    /// A run for the header at `index`, planned from `origin` and the header's entry in
+    /// the active configuration. Refused for a header without a speed signal.
+    pub fn new(index: usize, header: Header, channel: Option<&Channel>, origin: RunOrigin) -> Result<Self, String> {
         if !header.has_speed_signal(channel) {
             return Err(format!("{} has no speed signal, so there is nothing to measure.", header.name));
         }
@@ -177,7 +177,7 @@ impl Run {
             phase: Phase::Down,
             duty: 100,
             from: None,
-            feed: Feed::default(),
+            feed: Feed::new(origin),
             asked_ms: None,
             applied_ms: None,
             recent: [0; SAMPLES],
@@ -283,11 +283,11 @@ impl Run {
 
     /// One engine tick. A block of a tick already seen changes nothing.
     pub fn tick(&mut self, block: &StatusBlock) -> Next {
-        if !self.feed.take(block) {
-            return Next::Hold(self.duty);
-        }
         if let Some(why) = self.feed.changed(block) {
             return Next::Stopped(format!("Calibrating {} stopped: {why}", self.name));
+        }
+        if !self.feed.take(block) {
+            return Next::Hold(self.duty);
         }
         let now = self.feed.ms();
         if now >= RUN_MAX_MS {
@@ -299,9 +299,11 @@ impl Run {
                 return Next::Stopped(format!("Calibrating {} stopped: {}", self.name, hold::ended(block)));
             }
             self.seen_held |= channel.held();
-            // Whatever ran over the hold (Identify) may have set the fan turning, and then any
-            // duty that keeps it turning looks like one that starts it: to rest once more.
-            if self.phase == Phase::Start && (self.applied_ms.is_some() || channel.identify_seconds() > 0) {
+            // Identify or a failed write may have let the fan turn before the starting duty
+            // took effect. Let the fan come to rest before trying that duty again.
+            if self.phase == Phase::Start && (self.applied_ms.is_some() || channel.identify_seconds() > 0
+                || (channel.held() && !channel.applied_duty.is_finite()))
+            {
                 self.from = Some(self.duty);
                 return self.go(Phase::Rest, 0);
             }
@@ -543,6 +545,10 @@ pub(crate) mod tests {
         panic!("the run never ended");
     }
 
+    fn planned_run(index: usize, header: Header, channel: Option<&Channel>) -> Result<Run, String> {
+        Run::new(index, header, channel, RunOrigin::from(&StatusBlock::default()))
+    }
+
     fn header(index: usize) -> Header {
         BOARD.headers[index]
     }
@@ -551,7 +557,7 @@ pub(crate) mod tests {
     fn a_fan_that_stops_gets_its_lowest_steady_duty_and_its_start_duty() {
         // Stops below 28%, starts from rest at 37%.
         let mut sim = Sim::new(28, 37);
-        let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+        let fan = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
         assert_eq!(fan.header, "SYS_FAN1");
         assert!((1485..=1500).contains(&fan.max_rpm), "{}", fan.max_rpm);
         assert!(fan.stops);
@@ -571,7 +577,7 @@ pub(crate) mod tests {
     fn the_half_step_can_be_the_lowest_steady_duty() {
         // Stops below 23%: 20% stops it, 25% holds. It starts where it runs.
         let mut sim = Sim::new(23, 23);
-        let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+        let fan = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
         assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (25, true, Some(25)));
         assert_eq!(fan.table.last().unwrap().0, 25);
         assert_eq!(sim.asked, [100, 90, 80, 70, 60, 50, 40, 30, 20, 100, 25, 0, 25]);
@@ -581,7 +587,7 @@ pub(crate) mod tests {
     #[test]
     fn a_fan_that_turns_at_zero_percent_has_no_stop_and_no_start() {
         let mut sim = Sim::new(0, 0);
-        let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+        let fan = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
         assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (0, false, None));
         assert_eq!(fan.table.len(), 11);
         assert_eq!(sim.asked.last(), Some(&0));
@@ -592,13 +598,13 @@ pub(crate) mod tests {
     #[test]
     fn a_pump_is_never_asked_below_its_minimum() {
         let mut sim = Sim { index: 1, floor: 50, ..Sim::new(0, 0) };
-        let fan = run(&mut sim, Run::new(1, header(1), None).unwrap()).unwrap();
+        let fan = run(&mut sim, planned_run(1, header(1), None).unwrap()).unwrap();
         assert_eq!(fan.header, "PUMP_FAN");
         assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (50, false, None));
         assert_eq!(sim.asked, [100, 90, 80, 70, 60, 50]);
         // A pump that reads no speed is a fault, not a stop to explore.
         let mut sim = Sim { index: 1, floor: 50, ..Sim::new(75, 100) };
-        let why = run(&mut sim, Run::new(1, header(1), None).unwrap()).unwrap_err();
+        let why = run(&mut sim, planned_run(1, header(1), None).unwrap()).unwrap_err();
         assert_eq!(why, "PUMP_FAN is a pump header and reads no speed at 70%. Check the pump.");
         assert!(sim.asked.iter().all(|duty| *duty >= 50));
     }
@@ -607,7 +613,7 @@ pub(crate) mod tests {
     fn slow_polls_measure_the_same_fan() {
         for poll_ms in [500, 2500, 5000] {
             let mut sim = Sim { poll_ms, ..Sim::new(28, 37) };
-            let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+            let fan = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
             assert_eq!((fan.min_duty, fan.start_duty), (30, Some(40)), "{poll_ms} ms");
             assert!((1485..=1500).contains(&fan.max_rpm), "{poll_ms} ms: {}", fan.max_rpm);
         }
@@ -617,17 +623,17 @@ pub(crate) mod tests {
     fn a_fan_that_starts_late_is_not_given_a_higher_duty() {
         for poll_ms in [500, 1000, 3000, 5000] {
             let mut sim = Sim { poll_ms, start_ms: 4_000, ..Sim::new(28, 37) };
-            let fan = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap();
+            let fan = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
             assert_eq!((fan.min_duty, fan.start_duty), (30, Some(40)), "{poll_ms} ms: {:?}", sim.asked);
             assert!((4_000..=4_000 + 3 * poll_ms.max(1_000) as u32).contains(&fan.start_ms), "a pulse this long starts it: {} at {poll_ms}", fan.start_ms);
         }
         let mut quick = Sim::new(28, 37);
-        assert!((900..=3_000).contains(&run(&mut quick, Run::new(2, header(2), None).unwrap()).unwrap().start_ms));
+        assert!((900..=3_000).contains(&run(&mut quick, planned_run(2, header(2), None).unwrap()).unwrap().start_ms));
     }
 
     /// Runs `sim` with `over` run over the hold: it may change what the engine applies and shows.
     fn run_over(sim: &mut Sim, mut over: impl FnMut(&Run, &mut Sim, &mut StatusBlock)) -> Result<Fan, String> {
-        let mut run = Run::new(2, header(2), None).unwrap();
+        let mut run = planned_run(2, header(2), None).unwrap();
         for _ in 0..2000 {
             let mut block = sim.step(run.duty());
             over(&run, sim, &mut block);
@@ -660,10 +666,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_first_start_write_must_let_the_fan_rest_again() {
+        let mut sim = Sim::new(33, 43);
+        let mut failed_write = false;
+        let fan = run_over(&mut sim, |run, sim, block| {
+            if run.phase == Phase::Start && !failed_write {
+                failed_write = true;
+                block.channels[2].applied_duty = f32::NAN;
+                // The failed write gave the fan back and the BIOS spun it up.
+                sim.turning = true;
+            }
+        }).unwrap();
+        assert!(failed_write);
+        assert_eq!(fan.start_duty, Some(45));
+    }
+
+    #[test]
     fn a_changed_wall_clock_neither_stretches_nor_ends_a_run() {
         let undisturbed = {
             let mut sim = Sim::new(28, 37);
-            (run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap().start_duty, sim.tick)
+            (run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap().start_duty, sim.tick)
         };
         for jump in [3_600_000_i64, -3_600_000] {
             for at in (5..undisturbed.1).step_by(7) {
@@ -696,15 +718,15 @@ pub(crate) mod tests {
         let mut config = crate::config::Config::example();
         let channel = config.channels.iter_mut().find(|channel| channel.index == 3).unwrap();
         assert!(!channel.tach);
-        assert_eq!(Run::new(3, header(3), Some(channel)).unwrap_err(), "SYS_FAN2 has no speed signal, so there is nothing to measure.");
+        assert_eq!(planned_run(3, header(3), Some(channel)).unwrap_err(), "SYS_FAN2 has no speed signal, so there is nothing to measure.");
 
         // Nothing connected: no speed at full duty.
         let mut sim = Sim { turning: false, rpm: 0.0, ..Sim::new(0, 101) };
-        let why = run(&mut sim, Run::new(2, header(2), None).unwrap()).unwrap_err();
+        let why = run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap_err();
         assert!(why.starts_with("SYS_FAN1 reads no speed at full duty"), "{why}");
 
         // The engine never takes the hold.
-        let mut calibration = Run::new(2, header(2), None).unwrap();
+        let mut calibration = planned_run(2, header(2), None).unwrap();
         let mut block = StatusBlock { state: EngineState::Paused as u32, ..StatusBlock::default() };
         let mut last = Next::Hold(100);
         for tick in 1..=20 {
@@ -719,7 +741,7 @@ pub(crate) mod tests {
 
         // The engine ends the hold part-way.
         let mut sim = Sim::new(28, 37);
-        let mut calibration = Run::new(2, header(2), None).unwrap();
+        let mut calibration = planned_run(2, header(2), None).unwrap();
         for _ in 0..10 {
             let block = sim.step(calibration.duty());
             assert!(matches!(calibration.tick(&block), Next::Hold(_)));
@@ -732,7 +754,7 @@ pub(crate) mod tests {
 
         // The speed reading goes away.
         let mut sim = Sim::new(28, 37);
-        let mut calibration = Run::new(2, header(2), None).unwrap();
+        let mut calibration = planned_run(2, header(2), None).unwrap();
         let mut last = Next::Hold(100);
         for _ in 0..12 {
             let mut block = sim.step(calibration.duty());
@@ -745,7 +767,7 @@ pub(crate) mod tests {
     #[test]
     fn a_repeated_tick_changes_nothing_and_progress_never_goes_back() {
         let mut sim = Sim::new(28, 37);
-        let mut calibration = Run::new(2, header(2), None).unwrap();
+        let mut calibration = planned_run(2, header(2), None).unwrap();
         let mut progress = 0.0;
         loop {
             let block = sim.step(calibration.duty());

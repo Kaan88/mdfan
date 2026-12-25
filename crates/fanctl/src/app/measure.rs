@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use fanctl_core::calibration::{Calibrations, Fan, Next, Run};
 use fanctl_core::config::{CHANNEL_COUNT, Channel};
-use fanctl_core::hold::{Exclusive, Renewal};
+use fanctl_core::hold::{Exclusive, Renewal, RunOrigin};
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 
 use super::{FanApp, Layout, T, fan_order, logic, ui};
 use crate::engine::Command;
 
-pub(super) const HELP: &str = "Measuring takes about two minutes a fan: full speed, then slower in steps until the fan stops, a restart, and up again until it starts. A pump is never run below 50%. Keep the PC idle: the fan's curve is off meanwhile, and the engine ends the measurement if a temperature reaches 100 °C. Results are kept for this board. On Start / Stop, Use measured fills in Start, Duration and Stop, and raises a Minimum at which the fan would stall.";
+pub(super) const HELP: &str = "Measuring takes about two minutes a fan: full speed, then slower in steps until the fan stops, a restart, and up again until it starts. A pump is never run below 50%. Keep the PC idle: the fan's curve is off meanwhile, and the engine ends the measurement if a temperature reaches 100 °C. Results are kept for this board. On Start / Stop, Use measured fills in Start and Duration, corrects a Stop you set, and raises a Minimum that would stall the fan.";
 /// No status from the engine for this long fails a run.
 const SILENT: Duration = Duration::from_secs(8);
 
@@ -30,6 +30,9 @@ pub(super) struct Measure {
     /// Where the results are kept. `None` keeps them for this window only (the demo).
     pub root: Option<PathBuf>,
     stored: Calibrations,
+    /// Results the file could not take, with their board: kept until the next one that can be
+    /// stored takes them along.
+    unsaved: Vec<(&'static str, Fan)>,
     /// The board `stored` belongs to.
     board: Option<&'static str>,
     active: Option<Active>,
@@ -46,6 +49,7 @@ pub(super) struct Measure {
 struct Active {
     index: usize,
     run: Run,
+    origin: RunOrigin,
     renewal: Renewal,
     /// Since when the engine publishes no status.
     silent: Option<Instant>,
@@ -57,15 +61,16 @@ const DURATION_STEP_MS: u32 = 100;
 
 /// The header's settings with what its fan's measurement says; `None` when that changes
 /// nothing. Start is the duty that starts the fan from rest, for as long as it took to turn.
-/// Stop is the lowest duty it keeps turning at. A Minimum below that would stall the fan where
-/// it is meant to keep it turning, so it is raised; one of 0% lets the fan rest and stays.
+/// A Stop that is set becomes the lowest duty the fan keeps turning at. One of 0% stays: the fan
+/// may run now a little below that duty, and must not be switched off there. A Minimum below it
+/// would stall the fan where it is meant to keep it turning, so it is raised; one of 0% stays.
 /// A fan that was never stopped (a pump, or one that turns at 0%) has nothing to start or stop.
 pub(super) fn with_measured(fan: &Fan, channel: &Channel) -> Option<Channel> {
     let start_duty = fan.start_duty.filter(|_| fan.stops)?;
     let next = Channel {
         start_duty: start_duty.max(fan.min_duty),
-        start_duration_ms: fan.start_ms.next_multiple_of(DURATION_STEP_MS).min(DURATION_MAX_MS),
-        stop_duty: fan.min_duty,
+        start_duration_ms: fan.start_ms.min(DURATION_MAX_MS).next_multiple_of(DURATION_STEP_MS),
+        stop_duty: if channel.stop_duty == 0 { 0 } else { fan.min_duty },
         min_duty: if channel.min_duty == 0 { 0 } else { channel.min_duty.max(fan.min_duty) },
         ..channel.clone()
     };
@@ -83,6 +88,20 @@ pub(super) enum Row<'a> {
     /// It cannot be measured, and why.
     Unavailable(&'static str),
     NotMeasured,
+}
+
+impl Measure {
+    /// Shows what the file could not take beside what it has, until the file has a newer one.
+    fn keep_unsaved(&mut self, board: &str) {
+        let stored = &mut self.stored;
+        self.unsaved.retain(|(name, fan)| {
+            let kept = *name != board || stored.fan(usize::from(fan.index)).is_none_or(|other| other.unix_s <= fan.unix_s);
+            if kept && *name == board {
+                stored.set(fan.clone());
+            }
+            kept
+        });
+    }
 }
 
 impl FanApp {
@@ -106,6 +125,7 @@ impl FanApp {
                     self.measure.note = Some(format!("The stored measurements could not be read: {error}"));
                     Calibrations::new(board)
                 });
+                self.measure.keep_unsaved(board.name);
             }
             None if self.measure.board == Some(board.name) => {}
             None => self.measure.stored = Calibrations::new(board),
@@ -126,16 +146,26 @@ impl FanApp {
     /// Keeps a result, beside what another program may have stored meanwhile. One that cannot
     /// be stored lasts until the window closes.
     fn store_measured(&mut self, fan: Fan) {
-        if let (Some(root), Some(board)) = (&self.measure.root, self.description()) {
-            match Calibrations::store(root, board, fan.clone()) {
-                Ok(stored) => {
-                    self.measure.stored = stored;
-                    return;
+        let Some((root, board)) = self.measure.root.clone().zip(self.description()) else {
+            self.measure.stored.set(fan);
+            return;
+        };
+        let measure = &mut self.measure;
+        measure.unsaved.retain(|(name, other)| (*name, other.index) != (board.name, fan.index));
+        measure.unsaved.push((board.name, fan));
+        for (name, fan) in std::mem::take(&mut measure.unsaved) {
+            if name == board.name {
+                match Calibrations::store(&root, board, fan.clone()) {
+                    Ok(stored) => {
+                        measure.stored = stored;
+                        continue;
+                    }
+                    Err(error) => measure.note = Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}")),
                 }
-                Err(error) => self.measure.note = Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}")),
             }
+            measure.unsaved.push((name, fan));
         }
-        self.measure.stored.set(fan);
+        measure.keep_unsaved(board.name);
     }
 
     /// Why header `i` cannot be measured at all; `None` when it can, once the engine controls
@@ -266,12 +296,16 @@ impl FanApp {
 
     /// Starts on the headers waiting, once no other program holds fans.
     fn begin_measuring(&mut self, headers: Vec<usize>, now: Instant) {
+        let Some(origin) = self.status.as_ref().map(RunOrigin::from) else {
+            self.measure.note = Some("The engine publishes no status.".into());
+            return;
+        };
         match self.source.turn() {
             Ok(turn) => {
                 self.measure.turn = turn;
                 self.measure.note = None;
                 self.measure.queue = headers;
-                self.next_measure(now);
+                self.next_measure(origin, now);
             }
             Err(why) => self.measure.note = Some(why),
         }
@@ -304,15 +338,15 @@ impl FanApp {
 
     /// Starts the next header waiting, skipping those that cannot run. Gives the turn back
     /// after the last one.
-    fn next_measure(&mut self, now: Instant) {
+    fn next_measure(&mut self, origin: RunOrigin, now: Instant) {
         while !self.measure.queue.is_empty() {
             let index = self.measure.queue.remove(0);
             let Some(&header) = self.headers().get(index) else { continue };
-            let started = Run::new(index, header, logic::channel_of(&self.saved, index)).and_then(|run| {
+            let started = Run::new(index, header, logic::channel_of(&self.saved, index), origin).and_then(|run| {
                 let mut renewal = Renewal::default();
                 renewal.due(run.duty(), now);
                 self.source.command(Command::Hold(index as u8, Some(run.duty())))?;
-                Ok(Active { index, run, renewal, silent: None })
+                Ok(Active { index, run, origin, renewal, silent: None })
             });
             match started {
                 Ok(active) => {
@@ -372,7 +406,7 @@ impl FanApp {
             Ok(fan) => self.store_measured(fan),
             Err(why) => self.fail_measure(index, why),
         }
-        self.next_measure(now);
+        self.next_measure(active.origin, now);
         true
     }
 }
@@ -390,8 +424,9 @@ impl FanApp {
         for fan in measured {
             self.measure.stored.set(fan);
         }
-        let mut run = Run::new(running, self.headers()[running], logic::channel_of(&self.saved, running)).unwrap();
         let mut block = StatusBlock { state: EngineState::Running as u32, ..StatusBlock::default() };
+        let origin = RunOrigin::from(&block);
+        let mut run = Run::new(running, self.headers()[running], logic::channel_of(&self.saved, running), origin).unwrap();
         for tick in 1..=34 {
             (block.tick, block.unix_ms) = (tick, tick * 1000);
             let reading = &mut block.channels[running];
@@ -399,7 +434,7 @@ impl FanApp {
             (reading.applied_duty, reading.rpm) = (f32::from(run.duty()), 650 + 11 * u16::from(run.duty()));
             run.tick(&block);
         }
-        self.measure.active = Some(Active { index: running, run, renewal: Renewal::default(), silent: None });
+        self.measure.active = Some(Active { index: running, run, origin, renewal: Renewal::default(), silent: None });
         self.measure.queue = waiting;
     }
 }
@@ -600,13 +635,13 @@ mod tests {
     }
 
     /// What the engine gives SYS_FAN1 each second at these temperatures, from rest, with the
-    /// measurement applied to a channel of this minimum.
-    fn engine_output(fan: &Fan, min_duty: u8, temps: &[f32]) -> Vec<u8> {
+    /// measurement applied to a channel of this Minimum and Stop.
+    fn engine_output(fan: &Fan, (min_duty, stop_duty): (u8, u8), temps: &[f32]) -> Vec<u8> {
         use fanctl_core::config::{Curve, Function};
         let mut config = Config::example();
         let channel = &config.channels[2];
         let profile = config.profile_for(channel).unwrap().to_owned();
-        let next = with_measured(fan, &Channel { min_duty, ..channel.clone() }).unwrap();
+        let next = with_measured(fan, &Channel { min_duty, stop_duty, ..channel.clone() }).unwrap();
         config.channels[2] = next;
         let profile = config.profiles.iter_mut().find(|p| p.name == profile).unwrap();
         (profile.curve, profile.sensor) = (Curve::Graph, "cpu_package".into());
@@ -623,7 +658,7 @@ mod tests {
     #[test]
     fn a_fan_that_starts_slowly_gets_its_start_for_as_long_as_it_needs() {
         // It takes 4.2 seconds at 40% to turn, and 30% keeps it turning but never starts it.
-        let out = engine_output(&measured(30, 40, 4_200), 0, &[&[30.0; 3][..], &[48.0; 12]].concat());
+        let out = engine_output(&measured(30, 40, 4_200), (0, 10), &[&[30.0; 3][..], &[48.0; 12]].concat());
         assert_eq!(&out[..3], [0, 0, 0], "{out:?}");
         assert!(out[3..8].iter().all(|duty| *duty >= 40), "{out:?}");
         assert!((30..40).contains(out.last().unwrap()), "then its curve: {out:?}");
@@ -636,12 +671,53 @@ mod tests {
         // Turns from 25%, stalls at 20%. Its curve asks for 23%.
         let fan = measured(25, 35, 2_000);
         // Meant to keep turning, it now runs where it does instead of at a Minimum it stalls at.
-        assert!(engine_output(&fan, 20, &[38.4; 6]).iter().all(|duty| *duty >= 25));
-        assert!(engine_output(&fan, 40, &[38.4; 6]).iter().all(|duty| *duty >= 40), "a higher Minimum stays");
-        // Allowed to rest, it rests on purpose, and starts with its pulse once asked for more.
-        let out = engine_output(&fan, 0, &[38.4, 38.4, 38.4, 60.0, 60.0]);
+        assert!(engine_output(&fan, (20, 0), &[38.4; 6]).iter().all(|duty| *duty >= 25));
+        assert!(engine_output(&fan, (40, 0), &[38.4; 6]).iter().all(|duty| *duty >= 40), "a higher Minimum stays");
+        // With a Stop of its own it rests on purpose, and starts with its pulse once asked for more.
+        let out = engine_output(&fan, (0, 10), &[38.4, 38.4, 38.4, 60.0, 60.0]);
         assert_eq!(&out[..3], [0, 0, 0], "{out:?}");
         assert!(out[3] >= 35, "{out:?}");
+    }
+
+    #[test]
+    fn use_measured_never_stops_a_fan_that_has_no_stop() {
+        // Measured to run from 25%, it may well turn at the 23% its curve asks for.
+        let fan = measured(25, 35, 2_000);
+        let channel = Channel { min_duty: 0, stop_duty: 0, ..Config::example().channels[2].clone() };
+        let next = with_measured(&fan, &channel).unwrap();
+        assert_eq!((next.start_duty, next.start_duration_ms, next.stop_duty, next.min_duty), (35, 2_000, 0, 0));
+        assert_eq!(with_measured(&fan, &next), None, "nothing left to use");
+        let out = engine_output(&fan, (0, 0), &[38.4; 6]);
+        assert!(out.iter().all(|duty| *duty >= 23), "{out:?}");
+        // One the user has set follows the measurement.
+        assert_eq!(with_measured(&fan, &Channel { stop_duty: 10, ..channel }).unwrap().stop_duty, 25);
+    }
+
+    #[test]
+    fn a_measurement_that_cannot_be_stored_outlives_the_page() {
+        let dir = std::env::temp_dir().join(format!("mdfan-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(fanctl_core::calibration::FILE);
+        std::fs::write(&file, "not json").unwrap();
+        let mut bench = Bench::new();
+        bench.app.measure.root = Some(dir.clone());
+        bench.app.measure_action(T::MeasureFan(2), bench.now());
+        bench.run_to_end();
+        assert!(bench.app.measure_note().0.starts_with("The measurement could not be stored"));
+        bench.app.load_measured();
+        assert!(matches!(bench.app.measure_row(2), Row::Measured(_)), "opening the page again keeps it");
+        // The next result that can be stored takes it along.
+        std::fs::remove_file(&file).unwrap();
+        bench.app.measure_action(T::MeasureFan(0), bench.now());
+        bench.run_to_end();
+        let stored = Calibrations::load(&dir, BOARD).unwrap();
+        assert!(stored.fan(0).is_some() && stored.fan(2).is_some(), "{stored:?}");
+        // Stored now, it gives way to what another program puts in the file.
+        std::fs::remove_file(&file).unwrap();
+        bench.app.load_measured();
+        assert_eq!(bench.app.measure_row(2), Row::NotMeasured);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn bios_header() -> usize {
@@ -649,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn a_measured_fan_fills_start_and_stop() {
+    fn a_measured_fan_fills_start_and_a_stop_that_is_set() {
         let mut bench = Bench::new();
         assert_eq!(bench.app.measure_row(2), Row::NotMeasured);
         assert!(matches!(bench.app.measure_row(bios_header()), Row::Unavailable(_)));
@@ -681,23 +757,28 @@ mod tests {
         assert!(!bench.app.status.unwrap().channels[2].held(), "the hold is over");
         assert!(bench.app.status.unwrap().channels[2].rpm > 0);
 
-        // Start / Stop offers the values; using them is an edit like any other.
-        assert_eq!(changes(&bench.app), [(2, 35, 25)]);
+        // Start / Stop offers the values; using them is an edit like any other. The header has
+        // no Stop, and gets none.
+        assert_eq!(changes(&bench.app), [(2, 35, 0)]);
         bench.app.measure.open = false;
         let layout = bench.layout();
         assert!(layout.use_measured.w > 0.0 && layout.use_measured.right() < layout.measure.x);
         assert!(layout.measure.right() < layout.start_stop.x);
         bench.app.measure_action(T::UseMeasured, bench.now());
         let channel = &bench.app.edit.channels[2];
-        assert_eq!((channel.start_duty, channel.stop_duty), (35, 25));
+        assert_eq!((channel.start_duty, channel.stop_duty), (35, 0));
         assert!((1_000..=4_000).contains(&channel.start_duration_ms) && channel.start_duration_ms.is_multiple_of(100), "{channel:?}");
         assert_eq!(bench.app.nums[T::StartDuration(2).num_slot().unwrap()].nf.value(), f64::from(channel.start_duration_ms));
-        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 25.0);
+        assert_eq!(bench.app.nums[T::StartDuty(2).num_slot().unwrap()].nf.value(), 35.0);
         assert!(!bench.app.pending.is_empty());
         assert_eq!(bench.app.measured_changes(), []);
         assert_eq!(bench.layout().use_measured.w, 0.0, "nothing left to use");
         bench.app.do_revert();
-        assert_eq!(changes(&bench.app), [(2, 35, 25)]);
+        assert_eq!(changes(&bench.app), [(2, 35, 0)]);
+        bench.app.edit.channels[2].stop_duty = 10;
+        bench.app.measure_action(T::UseMeasured, bench.now());
+        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 25.0);
+        bench.app.do_revert();
         // Made a header without a speed signal since, it keeps what it has.
         bench.app.edit.channels[2].tach = false;
         assert_eq!(changes(&bench.app), []);
@@ -801,6 +882,42 @@ mod tests {
     }
 
     #[test]
+    fn measure_all_keeps_the_planning_status_for_every_fan() {
+        for later_fan in [false, true] {
+            for restart in [false, true] {
+                let mut bench = Bench::new();
+                let headers = bench.app.measurable();
+                bench.app.measure_action(T::MeasureAll, bench.now());
+                if later_fan {
+                    for _ in 0..300 {
+                        if bench.app.measure.active.as_ref().is_some_and(|active| active.index == headers[1]) {
+                            break;
+                        }
+                        assert!(bench.tick());
+                    }
+                    assert_eq!(bench.app.measure.active.as_ref().unwrap().index, headers[1]);
+                    assert!(matches!(bench.app.measure_row(headers[0]), Row::Measured(_)));
+                }
+                tick_with(&mut bench, |block| {
+                    if restart { block.pid += 1; } else { block.config_revision ^= 1; }
+                });
+                assert!(!bench.app.measuring() && bench.app.measure.queue.is_empty(), "later fan: {later_fan}, restart: {restart}");
+                let why = if restart { "the engine was restarted" } else { "the engine took a changed configuration" };
+                assert!(bench.app.measure_note().0.contains(why), "{:?}", bench.app.measure_note());
+                bench.tick();
+                assert!(!bench.app.status.unwrap().channels.iter().any(|channel| channel.held()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_start_duration_is_capped_before_rounding() {
+        let config = Config::example();
+        let fan = measured(25, 35, u32::MAX);
+        assert_eq!(with_measured(&fan, &config.channels[2]).unwrap().start_duration_ms, 10_000);
+    }
+
+    #[test]
     fn what_ends_one_hold_ends_the_whole_batch() {
         type Change = fn(&mut StatusBlock);
         let changes: [(&str, Change); 3] = [
@@ -891,7 +1008,7 @@ mod tests {
         later.app.measure.root = Some(dir.clone());
         later.app.load_measured();
         assert!(matches!(later.app.measure_row(2), Row::Measured(_)));
-        assert_eq!(changes(&later.app), [(2, 35, 25)]);
+        assert_eq!(changes(&later.app), [(2, 35, 0)]);
         // A file that cannot be read says so and measures from nothing.
         std::fs::write(dir.join(fanctl_core::calibration::FILE), "not json").unwrap();
         later.app.load_measured();

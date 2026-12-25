@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{BoardDescription, HeaderRole};
 use crate::calibration::Calibrations;
 use crate::config::{CHANNEL_COUNT, Config, PUMP_MIN_DUTY};
-use crate::hold::{self, Feed};
+use crate::hold::{self, Feed, RunOrigin};
 use crate::status::StatusBlock;
 
 /// The file the maps of one board are kept in, beside the configurations.
@@ -91,6 +91,7 @@ pub struct Plan {
     pub steady: Vec<u8>,
     /// A group's steps end when the CPU or the GPU reaches this, in °C.
     pub limit_c: f32,
+    origin: RunOrigin,
 }
 
 impl Plan {
@@ -133,7 +134,7 @@ impl Plan {
             return Err("No controlled fan keeps turning below full speed, so there is nothing to map.".into());
         }
         let steady = steady.into_iter().flat_map(|group| group.headers).collect();
-        Ok(Self { load: load.to_string(), groups, steady, limit_c })
+        Ok(Self { load: load.to_string(), groups, steady, limit_c, origin: RunOrigin::from(block) })
     }
 }
 
@@ -363,11 +364,12 @@ impl Run {
                 return Err(format!("The duties to test on {name} are not in falling order."));
             }
         }
+        let feed = Feed::new(plan.origin);
         Ok(Self {
             plan,
             group: 0,
             step: 0,
-            feed: Feed::default(),
+            feed,
             asked_ms: None,
             applied_ms: None,
             interruptions: 0,
@@ -457,12 +459,10 @@ impl Run {
         if let Some(over) = &self.over {
             return over.clone();
         }
-        if !self.feed.take(block) {
-            return Next::Hold(self.holds());
-        }
         let step = match self.feed.changed(block) {
             Some(why) => Err(why.to_string()),
-            None => self.advance(block),
+            None if self.feed.take(block) => self.advance(block),
+            None => return Next::Hold(self.holds()),
         };
         let over = match step {
             Ok(None) => {
@@ -786,7 +786,8 @@ mod tests {
     }
 
     fn plan(limit_c: f32) -> Plan {
-        Plan { load: "CPU load".into(), groups: vec![group("CPU", &[0], &[80, 50]), group("Case", &[2, 4], &[70, 40])], steady: vec![], limit_c }
+        Plan { load: "CPU load".into(), groups: vec![group("CPU", &[0], &[80, 50]), group("Case", &[2, 4], &[70, 40])], steady: vec![], limit_c,
+            origin: RunOrigin::from(&StatusBlock::default()) }
     }
 
     /// Runs to the end. `change` may alter each block before the run sees it.
@@ -1028,6 +1029,21 @@ mod tests {
             block.channels[usize::from(channel.index)].controlled = u8::from(config.profile_for(channel).is_some());
         }
         block
+    }
+
+    #[test]
+    fn a_map_rejects_a_change_since_planning_on_its_first_tick() {
+        let config = Config::example();
+        let original = StatusBlock { pid: 42, config_revision: 7, ..controlled(&config) };
+        for (block, why) in [
+            (StatusBlock { pid: 43, ..original }, "the engine was restarted."),
+            (StatusBlock { config_revision: 8, ..original }, "the engine took a changed configuration."),
+        ] {
+            let plan = Plan::for_config("CPU load", BOARD, &config, &Calibrations::new(BOARD), &original, 90.0).unwrap();
+            let mut run = Run::new(plan).unwrap();
+            assert_eq!(run.tick(&block), Next::Failed(format!("Mapping CPU load stopped: {why}")));
+            assert_eq!(run.holds(), [None; CHANNEL_COUNT]);
+        }
     }
 
     #[test]

@@ -4,23 +4,22 @@
 //! Like `hold`, it reads and writes no hardware itself and needs no elevation.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fanctl_core::board::BoardDescription;
 use fanctl_core::calibration::{Calibrations, Fan, Next, Run};
 use fanctl_core::config::Config;
 use fanctl_core::configurations::Configurations;
+use fanctl_core::hold::RunOrigin;
 use fanctl_core::status::StatusBlock;
 use serde_json::{Value, json};
 
 use crate::CTRL_C_PRESSED;
 use crate::engine::running;
-use crate::hold::{Session, line, parse_index, unconfirmed};
+use crate::hold::{FIRST_STATUS, Session, line, parse_index, unconfirmed};
 use crate::report::{Answer, Out};
 
 const USAGE: &str = "usage: fanctl-poc calibrate <idx>|all [--json]";
-/// How long the first status of the engine is waited for.
-pub const FIRST_STATUS: Duration = Duration::from_secs(8);
 
 /// Which headers to calibrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,19 +93,17 @@ enum End {
     Stopped(String),
 }
 
-/// One header's run, and why its fan is not known to be back on its curve, if so.
-fn calibrate_one(session: &mut Session, board: &BoardDescription, config: &Config, index: usize, out: Out) -> (End, Option<String>) {
+/// One header's run, and any unconfirmed return to its curve or BIOS control.
+fn calibrate_one(session: &mut Session, board: &BoardDescription, config: &Config, origin: RunOrigin, index: usize, out: Out) -> (End, Option<String>) {
     let header = board.headers[index];
     let channel = config.channels.iter().find(|channel| usize::from(channel.index) == index);
-    let mut run = match Run::new(index, header, channel) {
+    let mut run = match Run::new(index, header, channel, origin) {
         Ok(run) => run,
         Err(why) => return (End::Failed(why), None),
     };
     out.line(format!("Calibrating {} (index {index}). Ctrl+C ends it.", header.name));
-    if let Err(why) = session.set(index, Some(run.duty())) {
-        return (End::Stopped(why), None);
-    }
     let started = Instant::now();
+    let mut asked = false;
     let end = loop {
         let block = match session.next_tick(None) {
             Ok(Some(block)) => block,
@@ -117,6 +114,7 @@ fn calibrate_one(session: &mut Session, board: &BoardDescription, config: &Confi
         out.line(format!("{}  {}", line(started.elapsed().as_secs(), header.name, &block, index), run.stage()));
         match next {
             Next::Hold(duty) => {
+                asked = true;
                 if let Err(why) = session.set(index, Some(duty)) {
                     break End::Stopped(why);
                 }
@@ -126,8 +124,11 @@ fn calibrate_one(session: &mut Session, board: &BoardDescription, config: &Confi
             Next::Stopped(why) => break End::Stopped(why),
         }
     };
+    if !asked {
+        return (end, None);
+    }
     let interrupted = CTRL_C_PRESSED.swap(false, Ordering::Relaxed);
-    let released = session.set(index, None).is_ok() && session.released(&[index], |_| {});
+    let released = session.set(index, None).is_ok() && session.released(&[index], |_| {}).is_some();
     if interrupted {
         CTRL_C_PRESSED.store(true, Ordering::Relaxed);
     }
@@ -140,6 +141,7 @@ pub fn run_calibrate(board: &BoardDescription, selection: Selection, out: Out) -
     let block = session.next_tick(Some(Instant::now() + FIRST_STATUS))?
         .ok_or("the engine published no status in time.")?;
     let (_, config) = running(board, &block)?;
+    let origin = RunOrigin::from(&block);
     let indices = headers_to_measure(selection, board, &config, &block)?;
     let root = Configurations::for_user().map_err(|error| error.to_string())?.root().to_path_buf();
     // Results that cannot be read are found out before the run, not after it.
@@ -151,7 +153,7 @@ pub fn run_calibrate(board: &BoardDescription, selection: Selection, out: Out) -
     let mut errors: Vec<String> = Vec::new();
     let mut interrupted = false;
     for index in indices {
-        let (end, unreleased) = calibrate_one(&mut session, board, &config, index, out);
+        let (end, unreleased) = calibrate_one(&mut session, board, &config, origin, index, out);
         let mut over = unreleased.is_some();
         match end {
             End::Done(fan) => {

@@ -159,6 +159,10 @@ pub trait Board {
     /// Taking a header (an empty slot or `resave`) checks for Fan Control again once the bus
     /// lock is held, right before the first manual write: the lock wait can last 250 ms.
     fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure>;
+    /// Monotonic time after a write, on the same clock as the tick.
+    fn write_completed_at(&self, tick: Instant) -> Instant {
+        Instant::now().max(tick)
+    }
     /// Hand one header back to BIOS auto, using its saved state, waiting at most `wait` for
     /// the bus.
     fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String>;
@@ -326,6 +330,8 @@ pub struct Daemon<B: Board> {
     gpu_seen: bool,
     /// A temperature at [`HOLD_MAX_C`] ended the holds and is not below [`HOLD_COOL_C`] yet.
     hold_hot: bool,
+    /// Headers that still owe full duty after an overheat, once the engine takes them back.
+    hot_handback: [bool; CHANNEL_COUNT],
     /// A hold may have stopped this fan, and the fans were given back before it was restarted.
     resting: [bool; CHANNEL_COUNT],
     stalls: [StallWatch; CHANNEL_COUNT],
@@ -454,6 +460,7 @@ impl<B: Board> Daemon<B> {
             held: [None; CHANNEL_COUNT],
             gpu_seen: false,
             hold_hot: false,
+            hot_handback: [false; CHANNEL_COUNT],
             resting: [false; CHANNEL_COUNT],
             stalls: [StallWatch::default(); CHANNEL_COUNT],
             alerts: [const { None }; CHANNEL_COUNT],
@@ -672,7 +679,6 @@ impl<B: Board> Daemon<B> {
     fn end_holds(&mut self, now: Instant, inputs: &Inputs, headers: &[Header], snapshot: Option<&Snapshot>) {
         let temps = || [inputs.cpu_package, inputs.gpu_core].into_iter().flatten();
         let blind = self.hold_blind();
-        self.hold_hot &= blind || temps().any(|temp| temp >= HOLD_COOL_C);
         if self.held.iter().all(Option::is_none) && !self.resting.contains(&true) {
             return;
         }
@@ -715,7 +721,9 @@ impl<B: Board> Daemon<B> {
                 }
                 None if self.resting[channel] && command.controlled => {
                     self.resting[channel] = false;
-                    if wanted && speed.is_none_or(|rpm| rpm == 0) {
+                    if std::mem::take(&mut self.hot_handback[channel]) {
+                        self.held[channel] = Some(Held::Full { until: None, hot: true });
+                    } else if wanted && speed.is_none_or(|rpm| rpm == 0) {
                         self.held[channel] = Some(Held::Full { until: None, hot: false });
                         (self.log)(&format!("{} may rest after an earlier hold: restarting the fan at full duty", self.header_name(channel)));
                     }
@@ -740,7 +748,10 @@ impl<B: Board> Daemon<B> {
     fn drop_hold(&mut self, channel: usize) {
         match self.held[channel].take() {
             Some(Held::Hold { unsure, .. }) => self.resting[channel] |= unsure,
-            Some(Held::Full { .. }) => self.resting[channel] = true,
+            Some(Held::Full { hot, .. }) => {
+                self.resting[channel] = true;
+                self.hot_handback[channel] |= hot && self.hold_hot;
+            }
             None => {}
         }
     }
@@ -957,7 +968,12 @@ impl<B: Board> Daemon<B> {
             self.history_labels_dirty = false;
             self.history_custom_changed = false;
         }
-        self.gpu_seen |= !self.engine.source_missing(1);
+        self.gpu_seen |= inputs.gpu_core.is_some_and(f32::is_finite);
+        let cool = |reading: Option<f32>| reading.is_some_and(|temp| temp.is_finite() && temp < HOLD_COOL_C);
+        if self.hold_hot && !self.hold_blind() && cool(inputs.cpu_package) && (!self.gpu_seen || cool(inputs.gpu_core)) {
+            self.hold_hot = false;
+            self.hot_handback.fill(false);
+        }
         if self.mode == Mode::Controlling {
             let identifying = self.identify.as_ref().map(|run| run.channel);
             let prior = self.last_raw;
@@ -1027,7 +1043,8 @@ impl<B: Board> Daemon<B> {
                 self.stalls[channel].taken_at = None;
                 self.stalls[channel].since = None;
             }
-            if needs_write(force, self.last_raw[channel], raw, taken, manual) {
+            let writing = needs_write(force, self.last_raw[channel], raw, taken, manual);
+            if writing {
                 if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
                     (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
                 }
@@ -1055,7 +1072,10 @@ impl<B: Board> Daemon<B> {
                 }
             }
             if let Some(Held::Full { until, .. }) = &mut self.held[channel] {
-                until.get_or_insert(now + HOLD_RESTART);
+                until.get_or_insert_with(|| {
+                    let at = if writing { self.board.write_completed_at(now) } else { now };
+                    at + HOLD_RESTART
+                });
             }
             if let Some(run) = self.identify.as_mut().filter(|run| run.channel == channel && !run.spinning) {
                 run.deadline = now + IDENTIFY_DURATION;
@@ -1574,6 +1594,10 @@ mod tests {
         records_unreadable: bool,
         /// A write fails before saving anything (a bus lock timeout).
         write_busy: bool,
+        /// Simulated time spent in writes since the start of the tick under test.
+        write_elapsed: Duration,
+        /// One earlier write delays this tick and fails.
+        slow_failed_write: Option<usize>,
         /// Fan Control starts while the write waits for the bus.
         fan_control_starts_on_lock: bool,
         /// Every restore waits its full bus timeout, then fails.
@@ -1635,6 +1659,10 @@ mod tests {
             })
         }
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), WriteFailure> {
+            if self.slow_failed_write == Some(channel) {
+                self.write_elapsed += Duration::from_secs(3);
+                return Err("the bus is busy".to_string().into());
+            }
             if self.write_busy {
                 return Err("the bus is busy".to_string().into());
             }
@@ -1653,6 +1681,9 @@ mod tests {
             }
             self.ops.push(Op::Write(channel, raw));
             Ok(())
+        }
+        fn write_completed_at(&self, tick: Instant) -> Instant {
+            tick + self.write_elapsed
         }
         fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String> {
             assert_ne!(self.panic_restoring, Some(channel), "injected restore panic");
@@ -3145,6 +3176,121 @@ mod tests {
         run.tick();
         hold(&mut run, 2, Some(20));
         assert_eq!((held(&run.tick()), run.daemon.hold_hot), (vec![], false));
+    }
+
+    #[test]
+    fn overheat_protection_waits_for_fresh_cool_readings() {
+        for cpu_hot in [true, false] {
+            let (mut run, _) = steady();
+            run.board().stopped = 1 << 2;
+            for channel in [0, 2, 3] {
+                hold(&mut run, channel, Some(20));
+            }
+            assert_eq!(held(&run.tick()), [0, 2, 3]);
+            let set_hot = |run: &mut Run, reading| {
+                if cpu_hot { run.board().cpu = reading; } else { run.board().gpu = reading; }
+            };
+            set_hot(&mut run, Some(100.0));
+            assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+            set_hot(&mut run, None);
+            for _ in 0..3 {
+                let status = run.tick();
+                assert_eq!(held(&status), NO_HEADERS);
+                assert!(run.daemon.hold_hot, "CPU was hot: {cpu_hot}");
+                assert_eq!(after_hold(&status), [0, 2, 3]);
+                assert!([0, 2, 3].iter().all(|&index| status.channels[index].applied_duty == 100.0));
+                hold(&mut run, 0, Some(20));
+                hold(&mut run, 4, Some(20));
+            }
+            set_hot(&mut run, Some(90.0));
+            assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+            set_hot(&mut run, Some(89.0));
+            let status = run.tick();
+            assert_eq!(held(&status), NO_HEADERS);
+            assert_eq!(after_hold(&status), NO_HEADERS);
+            hold(&mut run, 0, Some(20));
+            assert_eq!(held(&run.tick()), [0]);
+        }
+    }
+
+    #[test]
+    fn hot_headers_resume_at_full_duty_after_a_hand_back() {
+        for cpu_hot in [true, false] {
+            for way in ["pause", "Fan Control", "sleep"] {
+                let (mut run, _) = steady();
+                run.board().stopped = 1 << 2;
+                for channel in [0, 2, 3] {
+                    hold(&mut run, channel, Some(20));
+                }
+                assert_eq!(held(&run.tick()), [0, 2, 3]);
+                let set_hot = |run: &mut Run, reading| {
+                    if cpu_hot { run.board().cpu = Some(reading); } else { run.board().gpu = Some(reading); }
+                };
+                set_hot(&mut run, 100.0);
+                assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+                run.ops();
+                let now = run.now();
+                let resume = match way {
+                    "pause" => { run.daemon.request(Request::Pause, now); Some(Request::Resume) }
+                    "sleep" => { run.daemon.request(Request::Suspending, now); Some(Request::ResumedFromSleep) }
+                    _ => { run.board().fan_control = true; None }
+                };
+                set_hot(&mut run, 95.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+                assert_eq!(run.board().manual, 0);
+                assert!(run.ops().iter().all(|op| matches!(op, Op::Restore(..))));
+                run.ticks(3);
+                assert!(run.ops().is_empty());
+                if let Some(resume) = resume {
+                    run.daemon.request(resume, run.now());
+                } else {
+                    run.board().fan_control = false;
+                }
+                for _ in 0..4 {
+                    let status = run.tick();
+                    assert_eq!(after_hold(&status), [0, 2, 3], "{way}, CPU was hot: {cpu_hot}");
+                    assert!([0, 2, 3].iter().all(|&index| status.channels[index].applied_duty == 100.0));
+                }
+                set_hot(&mut run, 89.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_gpu_reading_counts_even_during_engine_recovery() {
+        let mut run = Run::new(Fake { gpu: None, ..warm() });
+        run.ticks(5);
+        run.board().gpu = Some(55.0);
+        run.tick();
+        assert!(run.daemon.engine.source_missing(1), "one sample does not end sensor recovery");
+        run.board().gpu = None;
+        hold(&mut run, 0, Some(20));
+        let status = run.tick();
+        assert_eq!(held(&status), NO_HEADERS);
+        assert_eq!(status.message(), "No hold now: a temperature reading is missing.");
+    }
+
+    #[test]
+    fn a_restart_counts_from_the_successful_write_after_a_slow_failure() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 0, Some(20));
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        run.ops();
+        hold(&mut run, 0, None);
+        hold(&mut run, 2, None);
+        run.board().stopped = 1 << 2;
+        run.board().slow_failed_write = Some(0);
+        assert_eq!(after_hold(&run.tick()), [2]);
+        assert!(run.ops().contains(&Op::Write(2, 255)));
+        let written_at = run.now() + run.board().write_elapsed;
+        assert!(!run.daemon.hold_due(written_at + HOLD_RESTART - Duration::from_millis(1)));
+        assert!(run.daemon.hold_due(written_at + HOLD_RESTART));
+        run.board().slow_failed_write = None;
+        run.secs += 4;
+        assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+        assert!(run.ops().contains(&Op::Write(2, curve)));
     }
 
     #[test]

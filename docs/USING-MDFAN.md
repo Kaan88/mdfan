@@ -107,7 +107,7 @@ If a fan starts and then slows to zero, check the lowest duty at which it keeps 
 
 Results are stored per board in `calibration.json` in the configuration folder and serve every configuration. Measure a fan again after replacing it or changing its control mode in the BIOS.
 
-Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. For each fan with a profile it sets Start to the duty that started the fan, Duration to the time it took, and Stop to the lowest duty it kept turning at. A Minimum above 0% that would let the fan stall is raised to that duty too. These are pending edits: **Apply** saves them.
+Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. For each fan with a profile it sets Start to the duty that started the fan and Duration to the time it took. A Stop you have set becomes the lowest duty the fan kept turning at. A Stop of 0% stays, so the fan is not switched off at a speed where it runs now. A Minimum above 0% that would let the fan stall is raised to that duty too. These are pending edits: **Apply** saves them.
 
 From a terminal, `fanctl-poc calibrate` runs the same measurement without the window. See [Commands](#commands-for-scripts-and-ai-agents).
 
@@ -125,7 +125,7 @@ The engine keeps a hold within its own rules, whatever asks for it:
 - A pump stays at 50% or more. The header's own minimum, Start and Stop settings do not apply to a hold.
 - A hold lasts ten seconds unless it is renewed, so it ends by itself when the program that asked for it is closed.
 - Pause, Fan Control, sleep and exit end every hold as the fans go back to the BIOS. A header that loses its profile loses its hold.
-- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and the engine had one before, or when either reads 100 °C. After 100 °C the fans that were held run at full speed, and no hold is taken, until the CPU and the GPU are below 90 °C. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing or at 100 °C. The engine's status message and log say "Holds ended" with the reason.
+- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and the engine had one before, or when either reads 100 °C. After 100 °C, the engine refuses holds and runs previously held headers at full speed whenever it controls them. This lasts until fresh readings show the CPU and any previously seen GPU below 90 °C. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing or at 100 °C. The engine's status message and log say "Holds ended" with the reason.
 
 The curve keeps working unseen during a hold and takes over when it ends. If the fan then reads 0 RPM, the engine first runs it at full duty for two seconds, unless the curve wants it stopped. A fan without a speed reading gets the same restart when it was stopped before the hold or the hold ran it slower than before. A fan held below full speed raises no stall alert. A pump does, and so does any fan held at full speed. Identify on a held header runs as usual and returns to the hold.
 
@@ -144,6 +144,8 @@ The curve keeps working unseen during a hold and takes over when it ends. If the
 | `validate <file.toml>` | Checks a configuration for this board and lists every problem |
 
 Add `--json` to get one JSON document on standard output, with progress on standard error. It has `schema`, `command`, `ok` and, on failure, `error`. The exit code is 0 only when `ok` is true. `fanctl-poc --help` lists the limits of each argument.
+
+`hold` reports the requested `percent` and the `expected_duty` after the pump minimum. For `hold` and `map`, `released: true` means the engine confirmed curve duty or BIOS control for every header the command held.
 
 Tune fans and `map` share their stored results, so **Show results** in the window includes loads measured from a terminal.
 

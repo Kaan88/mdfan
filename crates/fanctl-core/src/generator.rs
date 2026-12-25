@@ -770,13 +770,20 @@ fn shape(unit: &Unit, u: usize, style: Style, loads: &[Option<Load>], chosen: &[
     }
     full = full.min(limit);
 
-    // A load beyond the full-speed point still tells us how slow the fan can stay before
-    // the final ramp. Keep that reading on the cool side of the ramp.
-    for (temp, duty) in &mut anchors {
-        if *temp >= full && *duty < REFERENCE {
-            *temp = full - RAMP_C;
+    // A load beyond the full-speed point can keep the fan slow before the final ramp, as
+    // long as its anchor would still come after all cooler anchors and stay distinct.
+    let ramp = full - RAMP_C;
+    let last_cooler = anchors.iter().map(|point| point.0).filter(|temp| *temp < full).reduce(f32::max);
+    anchors.retain_mut(|(temp, duty)| {
+        if *temp < full {
+            true
+        } else if *duty < REFERENCE && last_cooler.is_none_or(|cooler| ramp - cooler >= MERGE_C) {
+            *temp = ramp;
+            true
+        } else {
+            false
         }
-    }
+    });
     anchors.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
 
     // A hotter load never gets less duty than a cooler one.
@@ -1085,7 +1092,7 @@ fn note(unit: &Unit, shape: &Shape, loads: &[Option<Load>]) -> String {
         }
     }
     if !unit.calibrated {
-        text += " Calibration was missing for at least one fan.";
+        text += " At least one of these fans was not measured in Fans → Start / Stop → Measure.";
     }
     text
 }

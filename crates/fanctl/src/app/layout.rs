@@ -63,7 +63,7 @@ pub struct Layout {
     pub find_fans: Rect,
     pub organize: Rect,
     pub start_stop: Rect,
-    /// Start / Stop: opens the Measure view, and fills Start and Stop from what it found.
+    /// Start / Stop: opens the Measure view, and fills the fields from what it found.
     pub measure: Rect,
     pub use_measured: Rect,
     /// The Measure view: every fan, and one per row.

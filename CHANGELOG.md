@@ -4,7 +4,7 @@ Each release's section below is published as its GitHub release notes. The relea
 
 ## Unreleased
 
-- Add **Measure** to Fans → Start / Stop: mdfan runs a fan through its speeds and finds its top speed, the lowest duty it keeps turning at and the duty that starts it. **Use measured** fills Start, Duration and Stop from the result and raises a Minimum at which the fan would stall. A pump is never run below 50%. `fanctl-poc calibrate <index>|all` does the same from a terminal. See **Measuring fans** in the guide. Built and unit-tested, not run on hardware.
+- Add **Measure** to Fans → Start / Stop: mdfan runs a fan through its speeds and finds its top speed, the lowest duty it keeps turning at and the duty that starts it. **Use measured** fills Start and Duration from the result, corrects a Stop you have set and raises a Minimum at which the fan would stall. A pump is never run below 50%. `fanctl-poc calibrate <index>|all` does the same from a terminal. See **Measuring fans** in the guide. Built and unit-tested, not run on hardware.
 - Overview marks a fan that a hold runs at a fixed speed as **held**.
 - Add **Configurations → Tune fans**: mdfan runs chosen loads, slows one group of fans at a time, records what that does to the CPU and the GPU, and offers Silent, Balanced and Cool configurations to save. Each result says what to expect and why. The active configuration stays as it is. See **Tune fans** in the guide. Built and unit-tested, not run on hardware.
 - Remove **AI tuning**, which was hidden in 0.5.0. Tune fans replaces it. Configurations you saved from it stay and work as before.

@@ -8,7 +8,12 @@
 //! drop these; the engine lets exactly these messages through with `ChangeWindowMessageFilterEx`.
 //! Find the window with `FindWindowW(ENGINE_WINDOW_CLASS, null)` and
 //! `PostMessageW` one of the messages below. A message carries no reply: its effect shows in the
-//! status block on the next tick (the `Paused` state, a channel's `identify` countdown).
+//! status block on the next tick (the `Paused` state, a channel's `identify` countdown and
+//! its hold flag).
+//!
+//! Windows lets a message on that list through from any program on the desktop, whatever its
+//! rights, and a posted message does not name its sender. So each message is safe to take
+//! from anyone: the engine decides what it does and keeps its own limits.
 
 /// The class name of the engine's hidden window.
 pub const ENGINE_WINDOW_CLASS: &str = "mdfan-engine";
@@ -26,9 +31,44 @@ pub const MSG_RESUME: u32 = WM_APP + 3;
 /// Hand every fan back to the BIOS and exit. Not let through the message filter, so only an
 /// elevated process (`mdfan-engine uninstall`) can send it.
 pub const MSG_EXIT: u32 = WM_APP + 4;
+/// Hold one header at a fixed duty in place of its curve. `wParam` is the board's header
+/// index and `lParam` the duty in percent, 0 to 100. Any other `lParam` ([`HOLD_END`]) ends
+/// the hold. A hold lasts [`HOLD_SECONDS`]: post the message again to renew it or to change
+/// its duty.
+///
+/// The engine takes a hold only while it controls the fans, and only for a header with a
+/// profile. The pump minimum applies; the header's configured minimum, start and stop duties
+/// do not. Its curve keeps running unseen and takes over when the hold ends:
+/// - when the hold is not renewed or is ended,
+/// - when the engine gives the fans back (pause, Fan Control, sleep, exit) or the header
+///   loses its profile,
+/// - when the header's curve is at its failsafe: its temperature input is missing or at 100 °C,
+/// - for every hold, when the CPU reading is missing (or the GPU reading, if the engine ever
+///   had one) or either reads 100 °C.
+///
+/// After 100 °C the headers that were held run at full duty, and no hold is taken, until the
+/// CPU and the GPU are below 90 °C: a curve on an average or with a slow response may still ask
+/// for little then. A header a hold slowed that reads 0 RPM at the end, or has no speed
+/// reading, first runs at full duty for two seconds or the longer Duration set for it, and up
+/// to eight more while it still reads 0 RPM, unless its curve wants it stopped. The
+/// status block marks a held header with [`HELD`](crate::status::HELD) and one at full duty
+/// after a hold with [`AFTER_HOLD`](crate::status::AFTER_HOLD).
+///
+/// The engine does not tell senders apart, so the last message counts. Programs of mdfan take
+/// turns through [`Exclusive`](crate::hold::Exclusive).
+pub const MSG_HOLD: u32 = WM_APP + 5;
 
 /// How long an Identify run lasts.
 pub const IDENTIFY_SECONDS: u8 = 5;
+/// How long a hold lasts unless [`MSG_HOLD`] renews it.
+pub const HOLD_SECONDS: u8 = 10;
+/// The `lParam` of [`MSG_HOLD`] that ends a hold.
+pub const HOLD_END: isize = -1;
+
+/// The duty an `lParam` of [`MSG_HOLD`] asks for; `None` ends the hold.
+pub fn hold_duty(lparam: isize) -> Option<u8> {
+    u8::try_from(lparam).ok().filter(|duty| *duty <= 100)
+}
 
 /// The Task Scheduler task that starts the engine at logon, elevated (`mdfan-engine install`).
 /// The window starts a stopped engine with `schtasks /Run /TN "mdfan engine"`.
@@ -109,6 +149,16 @@ mod tests {
         assert!(!is_real_window_title("not mdfan"));
         assert!(is_demo_window_title("mdfan (demo)"));
         assert!(!is_demo_window_title("mdfan"));
+    }
+
+    #[test]
+    fn a_hold_carries_a_duty_of_0_to_100_and_anything_else_ends_it() {
+        assert_eq!(hold_duty(0), Some(0));
+        assert_eq!(hold_duty(100), Some(100));
+        assert_eq!(hold_duty(101), None);
+        assert_eq!(hold_duty(HOLD_END), None);
+        assert_eq!(hold_duty(256), None, "not taken as 0 by truncation");
+        assert_eq!(hold_duty(isize::MIN), None);
     }
 
     #[test]

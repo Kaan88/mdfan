@@ -120,32 +120,7 @@ mod render {
         let mut app = fresh_app().with_configurations(Some(store.clone()), Name::default());
         app.open_configurations_for_test();
         render(&mut app, Page::Overview, &format!("configurations{tag}"), dark, dir, size);
-        let mut tuning = fresh_app().with_configurations(Some(store.clone()), Name::default());
-        tuning.open_configurations_for_test();
-        tuning.tuning_shot(false);
-        render(&mut tuning, Page::Overview, &format!("ai-tuning{tag}"), dark, dir, size);
-        tuning.tuning_options_shot();
-        render(&mut tuning, Page::Overview, &format!("ai-options{tag}"), dark, dir, size);
-        tuning.configuration_action_for_test(T::ConfigCancel, 0);
-        tuning.tuning_shot(true);
-        render(&mut tuning, Page::Overview, &format!("ai-preview{tag}"), dark, dir, size);
-        let mut repeat = fresh_app().with_configurations(Some(store.clone()), Name::default());
-        repeat.open_configurations_for_test();
-        repeat.tuning_repeat_shot();
-        render(&mut repeat, Page::Overview, &format!("ai-repeat{tag}"), dark, dir, size);
-        type Shot = (&'static str, fn(&mut FanApp));
-        let shots: [Shot; 4] = [
-            ("ai-running", |app| app.tuning_running_shot(false)),
-            ("ai-leave", |app| app.tuning_running_shot(true)),
-            ("ai-missing", |app| app.tuning_missing_shot()),
-            ("ai-preview-fans", |app| app.tuning_fans_shot()),
-        ];
-        for (name, stage) in shots {
-            let mut app = fresh_app().with_configurations(Some(store.clone()), Name::default());
-            app.open_configurations_for_test();
-            stage(&mut app);
-            render(&mut app, Page::Overview, &format!("{name}{tag}"), dark, dir, size);
-        }
+        crate::app::tune_fans_shots(|app, name| render(app, Page::Overview, &format!("{name}{tag}"), dark, dir, size));
         app.configuration_action_for_test(T::ConfigNew, 0);
         render(&mut app, Page::Overview, &format!("configuration-new{tag}"), dark, dir, size);
         app.configuration_action_for_test(T::ConfigCancel, 0);
@@ -361,6 +336,21 @@ mod render {
                 thresholds.start_stop_for_test();
                 thresholds.refresh_edits_for_test(now);
                 render(&mut thresholds, Page::Fans, &format!("fans-start-stop{tag}"), dark, &dir, size);
+
+                // 7b. Measure: two fans measured, one part-way through its run, one waiting.
+                let mut measure = fresh_app();
+                let mut demo_m = DemoStatus::new(Config::example());
+                prime(&mut measure, &mut demo_m, 12, now);
+                let measured = |index: u8, header: &str, max_rpm: u16, min: (u8, u16), start: Option<u8>| fanctl_core::calibration::Fan {
+                    index, header: header.into(), max_rpm, min_duty: min.0, min_rpm: min.1, stopped_at: start.map(|_| min.0 - 1), start_duty: start,
+                    start_ms: if start.is_some() { 2_000 } else { 0 }, table: vec![(100, max_rpm), (min.0, min.1)], unix_s: 0,
+                };
+                measure.measure_view_for_test(
+                    vec![measured(0, "CPU_FAN", 1790, (25, 520), Some(35)), measured(1, "PUMP_FAN", 2840, (50, 1610), None)],
+                    2,
+                    vec![4],
+                );
+                render(&mut measure, Page::Fans, &format!("fans-measure{tag}"), dark, &dir, size);
                 setup_shots(&tag, dark, &dir, size);
                 configuration_shots(&store, &tag, dark, &dir, size);
                 render(&mut fans, Page::Settings, &format!("settings{tag}"), dark, &dir, size);

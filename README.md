@@ -92,6 +92,10 @@ If `release all` reports a failure, restart the computer and check that the fans
 
 On **Curves**, choose Graph, Flat, Linear, Trigger, Auto, Sync or Mix, or duplicate an existing curve, then assign it on **Fans**. Mix can combine several curves. Fan Control imports support [all five tested mix functions](docs/FANCONTROL-FINDINGS.md#what-the-export-numbers-mean). Auto filters small fluctuations below the load zone and responds to the temperature trend near load. [Manage curves and sensors](docs/USING-MDFAN.md#managing-curves-and-sensors) explains how to remove unused items.
 
+## Tune fans
+
+**Configurations → Tune fans** runs chosen loads, slows one group of fans at a time and records what that does to the temperatures. From this it offers Silent, Balanced and Cool configurations to save. Start with **Fans → Start / Stop → Measure**, which finds how slowly each fan can run. [Tune fans](docs/USING-MDFAN.md#tune-fans) explains the loads, the limits and the results, and [Commands](docs/USING-MDFAN.md#commands-for-scripts-and-ai-agents) the same work from a script or an AI agent. Built and unit-tested, not run on hardware.
+
 ## Temperature tray icons
 
 Open **Sensors → Tray icons** to add individual CPU, GPU or custom
@@ -112,7 +116,7 @@ All screenshots use demo data, rendered headless by the test suite.
 
 ## Documentation
 
-- [Using mdfan](docs/USING-MDFAN.md): configurations, Find my fans, stall alerts, sensors and history, Fan Control import, the engine and tray, recovery, settings and updates.
+- [Using mdfan](docs/USING-MDFAN.md): configurations, Tune fans, Find my fans, measuring fans, commands for scripts, stall alerts, sensors and history, Fan Control import, the engine and tray, recovery, settings and updates.
 - [How profiles work](docs/PROFILES.md): curves, response settings, and what happens when a sensor disappears.
 - [Config reference](docs/CONFIG.md): every TOML field, its default and its limits. The [example TOML](docs/config.example.toml) is the MSI default configuration.
 - [Gigabyte B650 GAMING X AX V2](docs/boards/gigabyte-b650-gaming-x-ax-v2.md): header roles and owner verification.

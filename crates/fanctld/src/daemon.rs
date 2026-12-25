@@ -19,15 +19,26 @@
 //!   [`RELEASE_RETRY`] while the engine is not controlling, and the status says so.
 //! - A failing write or restore is logged when it starts failing, when its error changes and when
 //!   it works again, not every tick.
+//! - A *hold* (`MSG_HOLD`) puts a fixed duty in place of a header's curve for a short lease,
+//!   for calibration and measurement. The curve keeps running unseen, so the end of a hold is
+//!   one write of the curve's duty. A hold never takes a header that has no profile and never
+//!   keeps one manual: giving the fans back drops every hold, and [`Daemon::end_holds`] ends
+//!   them each tick when the lease is over, the header's curve is at its failsafe, a
+//!   temperature reading is missing or one is at [`HOLD_MAX_C`]. Only a control tick, which
+//!   has just checked all that, puts a held duty on a fan.
+//! - A fan a hold may have stopped restarts at full duty before its curve has it again, also
+//!   when the fans were given back in between. After [`HOLD_MAX_C`] the held fans, and any that
+//!   still need that restart, stay at full duty and no hold is taken until the temperatures are
+//!   below [`HOLD_COOL_C`].
 
 use std::time::{Duration, Instant};
 
 use fanctl_core::board::{BoardDescription, BoardIdentity, Header, HeaderRole};
 use fanctl_core::config::{CHANNEL_COUNT, Config, named_revision};
 use fanctl_core::configurations::Name;
-use fanctl_core::control::IDENTIFY_SECONDS;
+use fanctl_core::control::{HOLD_SECONDS, IDENTIFY_SECONDS};
 use fanctl_core::history::{self, HistoryBlock, Names, Sample};
-use fanctl_core::status::{EngineState, StatusBlock};
+use fanctl_core::status::{AFTER_HOLD, EngineState, HELD, StatusBlock};
 use fanctl_engine::{ChannelCommand, Engine, Inputs, TickOutput, fill_status};
 use fanctl_hw::chip::{Snapshot, pwm_percent};
 
@@ -44,8 +55,30 @@ const ERROR_SHOWN_FOR: Duration = Duration::from_secs(30);
 const STALL_GRACE: Duration = Duration::from_secs(15);
 const STALL_FOR: Duration = Duration::from_secs(10);
 const RECOVERY_FOR: Duration = Duration::from_secs(5);
+/// A driven fan that reads 0 RPM for this long gets its Start again, and how often at most.
+const STILL_FOR: Duration = Duration::from_secs(5);
+const START_AGAIN_EVERY: Duration = Duration::from_secs(30);
+/// Starts given again within this long of each other are logged once.
+const START_AGAIN_LOGGED: Duration = Duration::from_secs(600);
 const IDENTIFY_DURATION: Duration = Duration::from_secs(IDENTIFY_SECONDS as u64);
 pub const IDENTIFY_POLL_MS: u32 = 500;
+const HOLD_LEASE: Duration = Duration::from_secs(HOLD_SECONDS as u64);
+/// How long a fan that a hold may have stopped runs at full duty before its curve takes over,
+/// or the Duration set for its start when that is longer.
+const HOLD_RESTART: Duration = Duration::from_secs(2);
+/// How much longer than that a fan that still reads 0 RPM gets, and how often it is looked at.
+const HOLD_RESTART_MORE: Duration = Duration::from_secs(8);
+const HOLD_RESTART_LOOK: Duration = Duration::from_secs(1);
+/// Every hold ends when the CPU or the GPU reads this.
+const HOLD_MAX_C: f32 = fanctl_engine::CRITICAL_TEMP as f32;
+/// Holds are taken again, and the headers held then are back on their curves, once the CPU and
+/// the GPU read less than this.
+const HOLD_COOL_C: f32 = 90.0;
+
+/// Whether the CPU or the GPU reads [`HOLD_MAX_C`] or more.
+fn at_limit(inputs: &Inputs) -> bool {
+    [inputs.cpu_package, inputs.gpu_core].into_iter().flatten().any(|temp| temp >= HOLD_MAX_C)
+}
 
 struct Identify {
     channel: usize,
@@ -53,14 +86,55 @@ struct Identify {
     spinning: bool,
 }
 
+/// A header whose duty a hold has taken from its curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    Hold {
+        /// Percent, before the pump minimum.
+        duty: u8,
+        deadline: Instant,
+        /// Asked to end. The next tick ends it, with a reading of the fan to go by.
+        ended: bool,
+        /// The raw value the header had before the hold; `None` when it had none.
+        before: Option<u8>,
+        /// The fan cannot be taken to run as before the hold: it was stopped or had no
+        /// command then, or the hold commanded less.
+        unsure: bool,
+    },
+    /// The hold is over and the fan runs at full duty before its curve has it again.
+    Full {
+        /// When to look whether the fan turns, [`HOLD_RESTART`] or the longer Duration after the
+        /// first write of it that succeeded, and when to wait for that no longer.
+        wait: Option<(Instant, Instant)>,
+        /// A temperature ended the hold or came during the restart, so it lasts until that is
+        /// over. Else the fan rests, or its speed is unknown, and has to start.
+        hot: bool,
+    },
+}
+
 #[derive(Clone, Copy, Default)]
 struct StallWatch {
     taken_at: Option<Instant>,
     since: Option<Instant>,
     stalled: bool,
+    /// Since when the fan stands still although it is driven, when it last got its Start again
+    /// for that, and whether it has not turned since.
+    still: Option<Instant>,
+    started_at: Option<Instant>,
+    starting: bool,
 }
 
 impl StallWatch {
+    /// Whether a fan that stands `still` is due its Start again.
+    fn wants_start(&mut self, now: Instant, still: bool) -> bool {
+        if !still {
+            self.still = None;
+            return false;
+        }
+        now.duration_since(*self.still.get_or_insert(now)) >= STILL_FOR
+            && self.started_at.is_none_or(|at| now.duration_since(at) >= START_AGAIN_EVERY)
+    }
+
     /// Returns true on the transition into a stall.
     fn observe(&mut self, now: Instant, rpm: Option<u16>, duty: u8, identifying: bool) -> bool {
         let eligible = !identifying
@@ -113,9 +187,13 @@ pub trait Board {
     /// after the firmware took the header back), then issue the manual command. The slot changes
     /// only once a fresh save succeeded, so a failure before that keeps the earlier save and
     /// with it the hand-back that clears the durable record.
-    /// Taking a header (an empty slot or `resave`) checks for Fan Control again once the bus
-    /// lock is held, right before the first manual write: the lock wait can last 250 ms.
+    /// Checks for Fan Control again once the bus lock is held, right before writing: the lock
+    /// wait can last 250 ms.
     fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<Self::Saved>, resave: bool) -> Result<(), WriteFailure>;
+    /// Monotonic time after a write, on the same clock as the tick.
+    fn write_completed_at(&self, tick: Instant) -> Instant {
+        Instant::now().max(tick)
+    }
     /// Hand one header back to BIOS auto, using its saved state, waiting at most `wait` for
     /// the bus.
     fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String>;
@@ -131,8 +209,8 @@ pub trait Board {
 /// Why a manual write did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteFailure {
-    /// Fan Control is running, or the process scan was incomplete, under the bus lock before
-    /// the header was taken. Nothing was saved or written.
+    /// Fan Control is running, or the process scan was incomplete, under the bus lock. Nothing
+    /// was saved or written.
     FanControl(Option<bool>),
     Hardware(String),
 }
@@ -206,6 +284,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Identify(usize),
+    /// Hold a header at this duty in percent, renewing its lease; `None` ends the hold.
+    Hold(usize, Option<u8>),
     Pause,
     Resume,
     /// The machine woke up: the chip may have lost manual mode, so write every taken header.
@@ -274,6 +354,17 @@ pub struct Daemon<B: Board> {
     /// may be stale, so ownership is published as unconfirmed until a fresh read.
     unverified: [bool; CHANNEL_COUNT],
     identify: Option<Identify>,
+    /// Headers a hold has taken from their curve. Only under control, and only headers with
+    /// a profile.
+    held: [Option<Held>; CHANNEL_COUNT],
+    /// The GPU has had a reading: a hold needs one from then on, as it always needs the CPU's.
+    gpu_seen: bool,
+    /// A temperature was at [`HOLD_MAX_C`] and is not below [`HOLD_COOL_C`] yet.
+    hold_hot: bool,
+    /// A hand-back cut this header's hold or restart short, and whether its fan may stand still
+    /// for that. Once its curve has it, it runs at full duty while `hold_hot` lasts, and a fan
+    /// that may stand still gets its restart.
+    cut_short: [Option<bool>; CHANNEL_COUNT],
     stalls: [StallWatch; CHANNEL_COUNT],
     alerts: [Option<StallAlert>; CHANNEL_COUNT],
     force_write: bool,
@@ -397,6 +488,11 @@ impl<B: Board> Daemon<B> {
             last_raw: [None; CHANNEL_COUNT],
             unverified: [false; CHANNEL_COUNT],
             identify: None,
+            held: [None; CHANNEL_COUNT],
+            gpu_seen: false,
+            hold_hot: false,
+
+            cut_short: [None; CHANNEL_COUNT],
             stalls: [StallWatch::default(); CHANNEL_COUNT],
             alerts: [const { None }; CHANNEL_COUNT],
             force_write: false,
@@ -466,6 +562,7 @@ impl<B: Board> Daemon<B> {
                     self.set_gpu(None);
                 }
                 self.block.config_revision = named_revision(config.revision(), name.as_str());
+
                 self.config = config;
                 self.config_mtime = mtime;
                 self.block.config_mtime = mtime;
@@ -482,11 +579,12 @@ impl<B: Board> Daemon<B> {
     }
 
     pub fn request(&mut self, request: Request, now: Instant) {
-        if self.mode == Mode::Unsupported || (self.mode == Mode::AwaitingConfig && matches!(request, Request::Identify(_) | Request::Resume | Request::Pause)) {
+        if self.mode == Mode::Unsupported || (self.mode == Mode::AwaitingConfig && matches!(request, Request::Identify(_) | Request::Hold(..) | Request::Resume | Request::Pause)) {
             return;
         }
         if self.suspended && !matches!(request, Request::ResumedFromSleep | Request::Suspending) { return; }
         match request {
+            Request::Hold(channel, duty) => self.hold(channel, duty, now),
             Request::Identify(channel) => {
                 if self.mode == Mode::Controlling && self.identify.is_none()
                     && self.description.is_some_and(|board| channel < board.headers.len())
@@ -540,6 +638,171 @@ impl<B: Board> Daemon<B> {
         }
     }
 
+    /// Starts, renews or changes a hold (`Some`), or asks it to end (`None`). Only for a
+    /// header with a profile to return to, while this engine drives the fans.
+    fn hold(&mut self, channel: usize, duty: Option<u8>, now: Instant) {
+        let Some(duty) = duty else {
+            if let Some(Some(Held::Hold { ended, .. })) = self.held.get_mut(channel) {
+                *ended = true;
+            }
+            return;
+        };
+        if self.mode != Mode::Controlling || !self.commands.get(channel).is_some_and(|command| command.controlled) {
+            return;
+        }
+        let Some(&header) = self.description.and_then(|board| board.headers.get(channel)) else { return };
+        // Whoever renews a hold that ended for this must not get it back meanwhile.
+        if let Some(why) = self.hold_barred(channel) {
+            self.last_error = Some((format!("No hold now: {why}."), now));
+            return;
+        }
+        let duty = duty.min(100);
+        let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
+        let raw = duty_to_raw(header.configured(configured), duty);
+        // A hold asked to end and held again before the tick ended it goes on as one hold:
+        // what it did to the fan so far still counts.
+        // So does what one cut short did to it.
+        let left = self.cut_short[channel].take() == Some(true);
+        let (was, before, unsure) = match self.held[channel] {
+            Some(Held::Hold { duty, ended, before, unsure, .. }) => ((!ended).then_some(duty), before, unsure),
+            _ => (None, self.last_raw[channel], left),
+        };
+        let unsure = unsure || before.is_none_or(|before| before == 0 || raw < before);
+        self.held[channel] = Some(Held::Hold { duty, deadline: now + HOLD_LEASE, ended: false, before, unsure });
+        if was != Some(duty) {
+            (self.log)(&format!("hold {} at {duty}%", header.name));
+        }
+    }
+
+    /// Why no header may be held as of the last control tick.
+    fn holds_barred(&self) -> Option<&'static str> {
+        if self.hold_hot || [self.block.cpu_package, self.block.gpu_core].iter().any(|temp| *temp >= HOLD_MAX_C) {
+            Some("a temperature reached 100 °C and is not below 90 °C yet")
+        } else if self.hold_blind() {
+            Some("a temperature reading is missing")
+        } else {
+            None
+        }
+    }
+
+    fn hold_barred(&self, channel: usize) -> Option<&'static str> {
+        self.holds_barred().or(self.commands[channel].failsafe.then_some("the curve's temperature input is missing or at 100 °C"))
+    }
+
+    /// Whether a temperature reading that a hold needs is missing.
+    fn hold_blind(&self) -> bool {
+        self.engine.source_missing(0) || (self.gpu_seen && self.engine.source_missing(1))
+    }
+
+    /// Whether a hold, or a restart after one, is over before the next poll: its control tick
+    /// is due now. Polls can be five seconds apart.
+    pub fn hold_due(&self, now: Instant) -> bool {
+        self.mode == Mode::Controlling && !self.suspended && self.held.iter().flatten().any(|held| match *held {
+            Held::Hold { deadline, ended, .. } => ended || now >= deadline,
+            Held::Full { wait, hot } => !hot && wait.is_some_and(|(look, _)| now >= look),
+        })
+    }
+
+    /// Ends the holds that are over: asked to end, not renewed, or on a header whose curve is
+    /// at its failsafe, and all of them when a temperature reading is missing or one is at
+    /// [`HOLD_MAX_C`]. The curve's state takes the fan to run as the curve left it, so a header
+    /// that reads 0 RPM, or reads no speed after a hold that may have stopped it, first
+    /// restarts at full duty, unless its curve wants it stopped. Until a temperature at the
+    /// limit is over (`hold_hot`), every header that was held or needs that restart runs at full
+    /// duty, whatever its curve asks for: an average or a slow response may not have seen it yet.
+    fn end_holds(&mut self, now: Instant, headers: &[Header], snapshot: Option<&Snapshot>) {
+        if self.held.iter().all(Option::is_none) && self.cut_short.iter().all(Option::is_none) {
+            return;
+        }
+        // Every place below goes by this one flag, so no way a fan gets here can miss it.
+        let hot = self.hold_hot;
+        let all = if hot {
+            Some("a temperature reached 100 °C")
+        } else if self.hold_blind() {
+            Some("a temperature reading is missing")
+        } else {
+            None
+        };
+        let mut reported = None;
+        for channel in 0..CHANNEL_COUNT {
+            let command = self.commands[channel];
+            let wanted = command.applied_duty.is_some_and(|duty| duty > 0);
+            let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
+            let signal = headers.get(channel).is_some_and(|header| header.has_speed_signal(configured));
+            let speed = snapshot.filter(|_| signal).and_then(|snapshot| snapshot.channels[channel].rpm);
+            let (unsure, why) = match self.held[channel] {
+                // Its profile was removed: this tick's writes give it back, unless Identify runs on it.
+                Some(_) if !command.controlled => {
+                    self.drop_hold(channel);
+                    continue;
+                }
+                Some(Held::Full { mut wait, hot: before }) => {
+                    let started = match &mut wait {
+                        Some((look, last)) if now >= *look => {
+                            // A reading that is missing now does not say that the fan turns.
+                            let turns = !wanted || !signal || speed.is_some_and(|rpm| rpm > 0) || now >= *last;
+                            if !turns { *look = (now + HOLD_RESTART_LOOK).min(*last); }
+                            turns
+                        }
+                        _ => false,
+                    };
+                    let over = if before || hot { started && !hot && !command.failsafe } else { started || !wanted };
+                    self.held[channel] = (!over).then_some(Held::Full { wait, hot: before || hot });
+                    continue;
+                }
+                Some(Held::Hold { deadline, ended, unsure, .. }) => {
+                    // No hold stands in for its own curve's failsafe either.
+                    let forced = all.or(command.failsafe.then_some("the curve's temperature input is missing or at 100 °C"));
+                    match forced {
+                        Some(why) => {
+                            reported.get_or_insert(why);
+                            (unsure, why)
+                        }
+                        None if ended => (unsure, "ended by its sender"),
+                        None if now >= deadline => (unsure, "not renewed"),
+                        None => continue,
+                    }
+                }
+                None if command.controlled => {
+                    let Some(unsure) = self.cut_short[channel].take() else { continue };
+                    if hot || (unsure && wanted && speed.is_none_or(|rpm| rpm == 0)) {
+                        self.held[channel] = Some(Held::Full { wait: None, hot });
+                        (self.log)(&format!("the hold on {} was cut short: {}", self.header_name(channel),
+                            if hot { "full duty until the temperatures are down" } else { "restarting the fan at full duty" }));
+                    }
+                    continue;
+                }
+                None => continue,
+            };
+            let critical = hot || command.failsafe;
+            let restart = speed.map_or(unsure, |rpm| rpm == 0) && wanted;
+            self.held[channel] = (critical || restart).then_some(Held::Full { wait: None, hot: critical });
+            (self.log)(&format!("hold on {} ended: {why}{}", self.header_name(channel),
+                if critical { "; full duty until that is over" } else if restart { "; restarting the fan at full duty" } else { "" }));
+        }
+        if let Some(why) = reported {
+            self.last_error = Some((format!("Holds ended: {why}."), now));
+        }
+    }
+
+    /// The header goes back to the BIOS, and its hold with it. That is remembered until its
+    /// curve has it again.
+    fn drop_hold(&mut self, channel: usize) {
+        let unsure = match self.held[channel].take() {
+            Some(Held::Hold { unsure, .. }) => unsure,
+            Some(Held::Full { .. }) => true,
+            None => return,
+        };
+        self.cut_short[channel] = Some(unsure || self.cut_short[channel] == Some(true));
+    }
+
+    /// With the fans given back there is nothing to hold.
+    fn drop_holds(&mut self) {
+        if self.held.iter().any(Option::is_some) {
+            (self.log)("holds ended: mdfan gave the fans back");
+        }
+        (0..CHANNEL_COUNT).for_each(|channel| self.drop_hold(channel));
+    }
     /// Whether every header recorded by an earlier process is confirmed on BIOS control.
     fn may_control(&self) -> bool {
         self.recovery == Recovery::Clear
@@ -605,6 +868,10 @@ impl<B: Board> Daemon<B> {
         self.mode = Mode::Controlling;
         self.force_write = true;
         self.identify = None;
+        self.drop_holds();
+        // The curves ticked on meanwhile and take their fans to turn. Nobody knows how the BIOS or
+        // Fan Control left them.
+        (0..CHANNEL_COUNT).for_each(|channel| self.engine.restart(channel));
         // It ticks only under control, so its response state is from before the break: start
         // from the current reading. `gpu_hot` follows readings throughout and is kept.
         self.gpu_curve = gpu_curve(&self.config);
@@ -655,6 +922,8 @@ impl<B: Board> Daemon<B> {
                 if self.saved[channel].is_some() {
                     status.manual = 2;
                 }
+                // Nothing is read, driven or held now.
+                (status.identify, status.rpm_valid, status.applied_duty) = (0, 0, f32::NAN);
             }
             return &self.block;
         }
@@ -742,9 +1011,17 @@ impl<B: Board> Daemon<B> {
             self.history_labels_dirty = false;
             self.history_custom_changed = false;
         }
+        self.gpu_seen |= inputs.gpu_core.is_some_and(f32::is_finite);
+        let cool = |reading: Option<f32>| reading.is_some_and(|temp| temp.is_finite() && temp < HOLD_COOL_C);
+        if at_limit(&inputs) {
+            self.hold_hot = true;
+        } else if self.hold_hot && !self.hold_blind() && cool(inputs.cpu_package) && (!self.gpu_seen || cool(inputs.gpu_core)) {
+            self.hold_hot = false;
+        }
         if self.mode == Mode::Controlling {
             let identifying = self.identify.as_ref().map(|run| run.channel);
             let prior = self.last_raw;
+            self.end_holds(now, description.headers, snapshot.as_ref());
             self.write_fans(now, description.headers, snapshot.as_ref(), None);
             self.check_stalls(now, description.headers, snapshot.as_ref(), identifying, &prior);
         } else {
@@ -791,17 +1068,27 @@ impl<B: Board> Daemon<B> {
                 }
                 continue;
             }
-            let duty = if identifying { Some(100) } else { command.applied_duty };
+            let duty = match self.held[channel] {
+                _ if identifying => Some(100),
+                Some(Held::Full { .. }) => Some(100),
+                // Identify ended between two control ticks, and nothing has checked the
+                // temperatures since the last one: its full duty stays until the next.
+                Some(Held::Hold { .. }) if only.is_some() => Some(100),
+                Some(Held::Hold { duty, .. }) => Some(duty),
+                None => command.applied_duty,
+            };
             let Some(duty) = duty else { continue };
             let configured = self.config.channels.iter().find(|c| usize::from(c.index) == channel);
             let raw = duty_to_raw(header.configured(configured), duty);
+            let restart = HOLD_RESTART.max(Duration::from_millis(configured.map_or(0, |c| c.start_duration_ms.into())));
             let manual = snapshot.and_then(|s| s.channels[channel].manual);
             let taken = self.is_taken(channel);
             if !taken || manual == Some(false) {
                 self.stalls[channel].taken_at = None;
                 self.stalls[channel].since = None;
             }
-            if needs_write(force, self.last_raw[channel], raw, taken, manual) {
+            let writing = needs_write(force, self.last_raw[channel], raw, taken, manual);
+            if writing {
                 if taken && manual == Some(false) && !force && self.last_raw[channel] == Some(raw) {
                     (self.log)(&format!("{} was back on BIOS control: taking it again", self.header_name(channel)));
                 }
@@ -822,9 +1109,18 @@ impl<B: Board> Daemon<B> {
                     }
                     Err(WriteFailure::Hardware(error)) => {
                         self.channel_failed(now, channel, format!("writing {} failed: {error}", self.header_name(channel)));
+                        // The fan has not had its restart: the time starts with a write that succeeds.
+                        if let Some(Held::Full { wait, .. }) = &mut self.held[channel] { *wait = None; }
+                        self.engine.restart(channel);
                         continue;
                     }
                 }
+            }
+            if let Some(Held::Full { wait, .. }) = &mut self.held[channel] {
+                wait.get_or_insert_with(|| {
+                    let look = if writing { self.board.write_completed_at(now) } else { now } + restart;
+                    (look, look + HOLD_RESTART_MORE)
+                });
             }
             if let Some(run) = self.identify.as_mut().filter(|run| run.channel == channel && !run.spinning) {
                 run.deadline = now + IDENTIFY_DURATION;
@@ -844,27 +1140,48 @@ impl<B: Board> Daemon<B> {
             // A successful stop ends the episode. Missing tach samples, failed writes
             // and low but nonzero commands cannot clear a latched stall.
             if self.last_raw[channel] == Some(0) {
-                watch.since = None;
-                watch.stalled = false;
+                *watch = StallWatch { taken_at: watch.taken_at, started_at: watch.started_at, ..StallWatch::default() };
                 self.alerts[channel] = None;
                 continue;
             }
-            // Exclude only the bounded spin-up interval from zero-RPM timing.
-            if !watch.stalled && self.engine.starting(channel, now.duration_since(self.started).as_secs_f64()) {
-                watch.since = None;
+            // Exclude only the bounded spin-up interval from zero-RPM timing. A Start given again
+            // to a fan that stands still does not put its alert off.
+            let starting = self.engine.starting(channel, now.duration_since(self.started).as_secs_f64());
+            if starting && !watch.stalled && !watch.starting {
+                (watch.since, watch.still) = (None, None);
                 continue;
             }
             let rpm = snapshot.map(|s| &s.channels[channel])
                 .filter(|reading| reading.manual == Some(true)).and_then(|reading| reading.rpm);
             let Some(duty) = prior[channel].zip(self.last_raw[channel]).map(|(before, after)| before.min(after)) else {
-                watch.since = None;
+                (watch.since, watch.still) = (None, None);
                 continue;
             };
+            // The curve takes a driven fan to turn. One that stands still, for whatever reason,
+            // needs its Start again: this can only raise its duty.
+            watch.starting &= rpm.is_none_or(|rpm| rpm == 0);
+            // A Start waits while the curve asks for 0%: both times count from when it is given.
+            if watch.starting && self.engine.start_due(channel) {
+                (watch.started_at, watch.still) = (Some(now), None);
+            }
+            let still = rpm == Some(0) && duty > 0 && !starting && self.held[channel].is_none() && identifying != Some(channel);
+            if watch.wants_start(now, still) && self.engine.start_again(channel) {
+                let before = watch.started_at.replace(now);
+                (watch.still, watch.starting) = (None, true);
+                if before.is_none_or(|at| now.duration_since(at) >= START_AGAIN_LOGGED) {
+                    (self.log)(&format!("{} reads 0 RPM although it is driven: starting the fan again", header.name));
+                }
+            }
             // A header may gain tach monitoring while already under control.
             watch.taken_at.get_or_insert(now);
-            if watch.observe(now, rpm, duty, identifying == Some(channel)) {
+            let pump = header.configured(configured).role == HeaderRole::Pump;
+            // A hold below full duty may stop a fan on purpose, to find where it stops. It never
+            // stops a pump, and at full duty every fan turns: those stay watched, as a cooling
+            // map holds every header for an hour or more.
+            let testing = self.held[channel].is_some() && !pump && self.last_raw[channel] != Some(255);
+            if watch.observe(now, rpm, duty, identifying == Some(channel) || testing) {
                 let alert = StallAlert {
-                    pump: header.configured(configured).role == HeaderRole::Pump,
+                    pump,
                     fan: configured.unwrap().name.clone(),
                 };
                 (self.log)(&format!("{}: {} ({})", alert.title(), alert.fan, header.name));
@@ -921,6 +1238,15 @@ impl<B: Board> Daemon<B> {
             Err(error) => {
                 self.unverified[channel] = true;
                 self.channel_failed(now, channel, format!("giving {} back to the BIOS failed: {error}", self.header_name(channel)));
+                // It stays manual at the duty of a hold, chosen without regard to the temperatures,
+                // and nothing watches that any more: full duty until the hand-back works. Not while
+                // Fan Control may drive it, which the write checks again, and not on the way to
+                // sleep, where every hand-back shares one deadline.
+                if self.cut_short[channel].is_some() && !self.suspended && self.board.fan_control_running() == Some(false) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.board.write(channel, 255, &mut self.saved[channel], false)
+                    }));
+                }
                 false
             }
         }
@@ -931,6 +1257,7 @@ impl<B: Board> Daemon<B> {
     /// record through sleep and wake. Returns how many remain.
     fn release_before(&mut self, now: Instant, deadline: Instant) -> usize {
         self.identify = None;
+        self.drop_holds();
         let headers = self.description.map_or(&[][..], |board| board.headers);
         let mut order: Vec<usize> = (0..CHANNEL_COUNT).collect();
         order.sort_by_key(|&channel| match headers.get(channel).map(|header| header.role) {
@@ -1016,6 +1343,7 @@ impl<B: Board> Daemon<B> {
 
     fn release_headers(&mut self, now: Instant) -> usize {
         self.identify = None;
+        self.drop_holds();
         (0..CHANNEL_COUNT).filter(|&channel| !self.release(channel, now)).count()
     }
 
@@ -1249,7 +1577,11 @@ impl<B: Board> Daemon<B> {
             status.identify = self.identify.as_ref().filter(|run| run.channel == channel && run.spinning).map_or(0, |run| {
                 let left = run.deadline.saturating_duration_since(now).as_secs_f32().ceil();
                 left.clamp(0.0, f32::from(IDENTIFY_SECONDS)) as u8
-            });
+            }) | match self.held[channel].filter(|_| controlling) {
+                Some(Held::Hold { .. }) => HELD,
+                Some(Held::Full { .. }) => AFTER_HOLD,
+                None => 0,
+            };
         }
     }
 
@@ -1332,6 +1664,10 @@ mod tests {
         records_unreadable: bool,
         /// A write fails before saving anything (a bus lock timeout).
         write_busy: bool,
+        /// Simulated time spent in writes since the start of the tick under test.
+        write_elapsed: Duration,
+        /// One earlier write delays this tick and fails.
+        slow_failed_write: Option<usize>,
         /// Fan Control starts while the write waits for the bus.
         fan_control_starts_on_lock: bool,
         /// Every restore waits its full bus timeout, then fails.
@@ -1393,10 +1729,14 @@ mod tests {
             })
         }
         fn write(&mut self, channel: usize, raw: u8, saved: &mut Option<u8>, resave: bool) -> Result<(), WriteFailure> {
+            if self.slow_failed_write == Some(channel) {
+                self.write_elapsed += Duration::from_secs(3);
+                return Err("the bus is busy".to_string().into());
+            }
             if self.write_busy {
                 return Err("the bus is busy".to_string().into());
             }
-            if (saved.is_none() || resave) && self.fan_control_starts_on_lock {
+            if self.fan_control_starts_on_lock {
                 self.fan_control = true;
                 return Err(WriteFailure::FanControl(Some(true)));
             }
@@ -1411,6 +1751,9 @@ mod tests {
             }
             self.ops.push(Op::Write(channel, raw));
             Ok(())
+        }
+        fn write_completed_at(&self, tick: Instant) -> Instant {
+            tick + self.write_elapsed
         }
         fn restore(&mut self, channel: usize, saved: &Self::Saved, wait: Duration) -> Result<(), String> {
             assert_ne!(self.panic_restoring, Some(channel), "injected restore panic");
@@ -2640,6 +2983,1224 @@ mod tests {
         assert!(!run.daemon.is_taken(6));
     }
 
+    fn hold(run: &mut Run, channel: usize, duty: Option<u8>) {
+        let now = run.now();
+        run.daemon.request(Request::Hold(channel, duty), now);
+    }
+
+    /// Under control at steady temperatures, the first writes taken off: the engine, and
+    /// the raw value the case fans' curve asks for.
+    fn steady() -> (Run, u8) {
+        let mut run = Run::new(warm());
+        run.tick();
+        run.ops();
+        let curve = run.daemon.last_raw[2].unwrap();
+        assert_eq!(curve, percent_to_raw(30));
+        (run, curve)
+    }
+
+    const NO_HEADERS: [usize; 0] = [];
+
+    fn held(status: &StatusBlock) -> Vec<usize> {
+        (0..CHANNEL_COUNT).filter(|&channel| status.channels[channel].held()).collect()
+    }
+
+    /// The headers at full duty after a hold.
+    fn after_hold(status: &StatusBlock) -> Vec<usize> {
+        (0..CHANNEL_COUNT).filter(|&channel| status.channels[channel].after_hold()).collect()
+    }
+
+    #[test]
+    fn a_hold_replaces_the_curve_until_its_lease_runs_out() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 2, Some(60));
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(60))]);
+        assert_eq!(held(&status), [2]);
+        assert_eq!(status.channels[2].identify_seconds(), 0);
+        assert_eq!(status.channels[2].applied_duty, 60.0);
+        assert_eq!(status.channels[2].target_duty, 30.0, "the curve keeps running unseen");
+        // Renewed: it outlasts the lease without another write.
+        for _ in 0..3 {
+            run.ticks(usize::from(HOLD_SECONDS) / 2);
+            hold(&mut run, 2, Some(60));
+        }
+        assert_eq!(held(&run.tick()), [2]);
+        // Not renewed: the last tick inside the lease still holds, the next one ends it.
+        run.ticks(usize::from(HOLD_SECONDS) - 2);
+        assert_eq!(run.ops(), vec![]);
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, curve)], "the fan ran, so no restart");
+        assert_eq!(held(&status), NO_HEADERS);
+        assert_eq!(status.channels[2].applied_duty, 30.0);
+        assert!(status.message().is_empty(), "{}", status.message());
+        assert_eq!(logged("hold SYS_FAN1 at 60%"), 1, "a renewal is not logged");
+        assert_eq!(logged("hold on SYS_FAN1 ended: not renewed"), 1);
+        assert!(run.daemon.held.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_hold_changes_duty_and_ends_when_its_sender_says_so() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 2, Some(60));
+        hold(&mut run, 4, Some(100));
+        assert_eq!(held(&run.tick()), [2, 4]);
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(60)), Op::Write(4, 255)]);
+        hold(&mut run, 2, Some(45));
+        run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(45))]);
+        hold(&mut run, 2, None);
+        assert_eq!(held(&run.tick()), [4], "one header's end leaves the other held");
+        assert_eq!(run.ops(), vec![Op::Write(2, curve)]);
+        assert_eq!(logged("hold on SYS_FAN1 ended: ended by its sender"), 1);
+        // Ending a hold that is not there, and headers the board does not have, do nothing.
+        hold(&mut run, 2, None);
+        hold(&mut run, 99, None);
+        hold(&mut run, 99, Some(50));
+        hold(&mut run, usize::MAX, Some(50));
+        assert_eq!(held(&run.tick()), [4]);
+        assert_eq!(run.ops(), vec![]);
+        // Ended and held again before the tick: it goes on as one hold.
+        hold(&mut run, 4, None);
+        hold(&mut run, 4, Some(100));
+        assert_eq!(held(&run.tick()), [4]);
+        assert_eq!(run.ops(), vec![]);
+    }
+
+    #[test]
+    fn a_hold_needs_a_profile_and_an_engine_in_control() {
+        // Before the first control tick there is no curve to return to.
+        let mut run = Run::new(warm());
+        hold(&mut run, 2, Some(60));
+        assert_eq!(held(&run.tick()), NO_HEADERS);
+        assert!(run.ops().contains(&Op::Write(2, percent_to_raw(30))));
+        // A header without a profile stays with the BIOS.
+        hold(&mut run, 6, Some(60));
+        assert_eq!(held(&run.tick()), NO_HEADERS);
+        assert_eq!(run.ops(), vec![]);
+        assert!(!run.daemon.is_taken(6));
+        // Paused: nothing is taken for a hold.
+        let now = run.now();
+        run.daemon.request(Request::Pause, now);
+        run.ops();
+        hold(&mut run, 2, Some(60));
+        assert_eq!(held(&run.tick()), NO_HEADERS);
+        assert_eq!(run.ops(), vec![]);
+        assert_eq!(run.board().manual, 0);
+        assert_eq!(logged("hold SYS_FAN"), 0);
+    }
+
+    #[test]
+    fn a_hold_keeps_the_pump_minimum_but_not_the_configured_one() {
+        let (mut run, _) = steady();
+        // The pump header's configured minimum is 60%, the CPU fan's 30%.
+        hold(&mut run, 1, Some(0));
+        hold(&mut run, 0, Some(10));
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(0, percent_to_raw(10)), Op::Write(1, percent_to_raw(50))]);
+        assert_eq!(status.channels[1].applied_duty, 50.0);
+        assert_eq!(status.channels[0].applied_duty, 10.0);
+        hold(&mut run, 1, Some(255));
+        run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(1, 255)], "a duty above 100% is 100%");
+    }
+
+    #[test]
+    fn giving_the_fans_back_drops_every_hold() {
+        type Way = (&'static str, fn(&mut Run));
+        let ways: [Way; 3] = [
+            ("pause", |run| {
+                let now = run.now();
+                run.daemon.request(Request::Pause, now);
+                run.daemon.request(Request::Resume, now);
+            }),
+            ("Fan Control", |run| {
+                run.board().fan_control = true;
+                run.tick();
+                run.board().fan_control = false;
+            }),
+            ("sleep", |run| {
+                let now = run.now();
+                run.daemon.request(Request::Suspending, now);
+                run.daemon.request(Request::ResumedFromSleep, now);
+            }),
+        ];
+        for (way, give_back) in ways {
+            let (mut run, curve) = steady();
+            hold(&mut run, 2, Some(60));
+            hold(&mut run, 4, Some(0));
+            assert_eq!(held(&run.tick()), [2, 4], "{way}");
+            give_back(&mut run);
+            assert!(run.daemon.held.iter().all(Option::is_none), "{way}");
+            assert_eq!(run.daemon.cut_short[2], Some(false), "{way}: it ran faster than before");
+            assert_eq!(run.daemon.cut_short[4], Some(true), "{way}: it may rest");
+            run.ops();
+            // Well inside the old lease: under control again, both follow their curve.
+            let status = run.tick();
+            assert_eq!(run.daemon.mode(), Mode::Controlling, "{way}");
+            assert_eq!(held(&status), NO_HEADERS, "{way}");
+            let ops = run.ops();
+            assert!(ops.contains(&Op::Write(2, curve)) && ops.contains(&Op::Write(4, curve)), "{way}: {ops:?}");
+            assert_eq!(logged("holds ended: mdfan gave the fans back"), 1, "{way}");
+            LOGGED.with_borrow_mut(Vec::clear);
+        }
+        // Stopping the engine hands a held header back like any other.
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(60));
+        run.tick();
+        let status = *run.daemon.shutdown("test");
+        assert_eq!(held(&status), NO_HEADERS);
+        assert_eq!(run.board().manual, 0);
+    }
+
+    #[test]
+    fn a_missing_temperature_reading_ends_every_hold() {
+        type Lose = (&'static str, fn(&mut Fake));
+        let lose: [Lose; 2] = [("CPU", |fake| fake.cpu = None), ("GPU", |fake| fake.gpu = None)];
+        for (source, lose) in lose {
+            let (mut run, _) = steady();
+            hold(&mut run, 0, Some(60));
+            hold(&mut run, 2, Some(60));
+            run.tick();
+            lose(run.board());
+            // The engine bridges three seconds, and so does a hold.
+            for _ in 0..3 {
+                hold(&mut run, 0, Some(60));
+                hold(&mut run, 2, Some(60));
+                assert_eq!(held(&run.tick()), [0, 2], "{source}");
+            }
+            hold(&mut run, 0, Some(60));
+            hold(&mut run, 2, Some(60));
+            let status = run.tick();
+            assert_eq!(held(&status), NO_HEADERS, "{source}");
+            assert_eq!(status.message(), "Holds ended: a temperature reading is missing.", "{source}");
+            assert!(run.ops().contains(&Op::Write(2, 255)), "{source}: its curve is at full duty");
+            // While the reading stays missing a new hold lasts no tick and writes nothing.
+            hold(&mut run, 2, Some(20));
+            assert_eq!(held(&run.tick()), NO_HEADERS, "{source}");
+            assert_eq!(run.ops(), vec![], "{source}");
+        }
+        // A PC without a GPU reading: there is none to lose.
+        LOGGED.with_borrow_mut(Vec::clear);
+        let mut run = Run::new(Fake { cpu: Some(50.0), ..Fake::default() });
+        run.tick();
+        for _ in 0..8 {
+            hold(&mut run, 0, Some(60));
+            assert_eq!(held(&run.tick()), [0]);
+        }
+        assert!(!run.daemon.gpu_seen);
+        // But the case fans' curve reads it and is at its failsafe: no hold stands in for that.
+        assert_eq!(run.daemon.last_raw[2], Some(255));
+        run.ops();
+        hold(&mut run, 0, Some(60));
+        hold(&mut run, 2, Some(20));
+        let status = run.tick();
+        assert_eq!(held(&status), [0]);
+        assert_eq!(run.ops(), vec![]);
+        assert_eq!(status.message(), "No hold now: the curve's temperature input is missing or at 100 °C.");
+        assert_eq!(logged("hold SYS_FAN1"), 0);
+    }
+
+    #[test]
+    fn a_temperature_at_the_curves_failsafe_point_ends_every_hold() {
+        assert_eq!(HOLD_MAX_C, 100.0, "the log and status texts name it");
+        type Heat = (&'static str, fn(&mut Fake, f32));
+        let heat: [Heat; 2] = [("CPU", |fake, temp| fake.cpu = Some(temp)), ("GPU", |fake, temp| fake.gpu = Some(temp))];
+        for (source, heat) in heat {
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(20));
+            run.tick();
+            heat(run.board(), 99.9);
+            hold(&mut run, 2, Some(20));
+            assert_eq!(held(&run.tick()), [2], "{source}: below the limit");
+            assert_eq!(run.daemon.last_raw[2], Some(percent_to_raw(20)), "{source}");
+            heat(run.board(), 100.0);
+            hold(&mut run, 2, Some(20));
+            let status = run.tick();
+            assert_eq!(held(&status), NO_HEADERS, "{source}");
+            assert_eq!(status.message(), "Holds ended: a temperature reached 100 °C.", "{source}");
+            assert_eq!(logged("hold on SYS_FAN1 ended: a temperature reached 100 °C"), 1, "{source}");
+            // The curve follows an average and has not seen it: full duty all the same, and the
+            // renewals of a sender that did not notice change nothing until it is over.
+            assert!(run.daemon.commands[2].applied_duty.unwrap() < 60, "{source}: {:?}", run.daemon.commands[2]);
+            for temp in [100.0, 97.0, 90.0] {
+                heat(run.board(), temp);
+                for _ in 0..3 {
+                    hold(&mut run, 2, Some(20));
+                    let status = run.tick();
+                    assert_eq!((held(&status), after_hold(&status)), (vec![], vec![2]), "{source} at {temp}");
+                    assert_eq!(run.daemon.last_raw[2], Some(255), "{source} at {temp}");
+                    assert_eq!(status.message(), "No hold now: a temperature reached 100 °C and is not below 90 °C yet.");
+                }
+            }
+            heat(run.board(), 89.9);
+            assert_eq!(after_hold(&run.tick()), NO_HEADERS, "{source}: over");
+            assert_ne!(run.daemon.last_raw[2], Some(255), "{source}: back on its curve");
+            hold(&mut run, 2, Some(20));
+            assert_eq!(held(&run.tick()), [2], "{source}: and holds are taken again");
+            LOGGED.with_borrow_mut(Vec::clear);
+        }
+        // Without a hold the engine's own rules apply, also while paused, and none is taken
+        // until it is over.
+        for paused in [false, true] {
+            let (mut run, _) = steady();
+            if paused { run.daemon.request(Request::Pause, run.now()); }
+            run.board().cpu = Some(100.0);
+            run.tick();
+            if paused { run.daemon.request(Request::Resume, run.now()); }
+            for temp in [100.0, 95.0, 90.0] {
+                run.board().cpu = Some(temp);
+                run.tick();
+                hold(&mut run, 2, Some(20));
+                let status = run.tick();
+                assert_eq!((held(&status), after_hold(&status)), (vec![], vec![]), "at {temp}, paused: {paused}");
+            }
+            run.board().cpu = Some(89.0);
+            run.tick();
+            hold(&mut run, 2, Some(20));
+            assert_eq!(held(&run.tick()), [2], "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn a_restart_that_meets_an_overheat_lasts_until_that_is_over() {
+        for cpu_hot in [true, false] {
+            let set = |run: &mut Run, temp| {
+                if cpu_hot { run.board().cpu = Some(temp); } else { run.board().gpu = Some(temp); }
+            };
+            // The fan rests after its hold and restarts for two seconds when the heat comes.
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.board().stopped = 1 << 2;
+            hold(&mut run, 2, None);
+            assert_eq!(after_hold(&run.tick()), [2]);
+            run.board().stopped = 0;
+            for temp in [100.0, 100.0, 100.0, 95.0, 95.0] {
+                set(&mut run, temp);
+                let status = run.tick();
+                assert_eq!((held(&status), after_hold(&status)), (vec![], vec![2]), "at {temp}, CPU: {cpu_hot}");
+                assert_eq!(run.daemon.last_raw[2], Some(255), "at {temp}, CPU: {cpu_hot}");
+                hold(&mut run, 3, Some(20)); // refused: the next tick shows none
+            }
+            set(&mut run, 89.0);
+            assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+
+            // Cool for one reading only, before the two seconds at full duty are over.
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(20));
+            run.tick();
+            for temp in [100.0, 89.0, 100.0, 95.0, 95.0] {
+                set(&mut run, temp);
+                assert_eq!(after_hold(&run.tick()), [2], "at {temp}, CPU: {cpu_hot}");
+                assert_eq!(run.daemon.last_raw[2], Some(255), "at {temp}, CPU: {cpu_hot}");
+            }
+        }
+    }
+
+    #[test]
+    fn overheat_protection_waits_for_fresh_cool_readings() {
+        for cpu_hot in [true, false] {
+            let (mut run, _) = steady();
+            run.board().stopped = 1 << 2;
+            for channel in [0, 2, 3] {
+                hold(&mut run, channel, Some(20));
+            }
+            assert_eq!(held(&run.tick()), [0, 2, 3]);
+            let set_hot = |run: &mut Run, reading| {
+                if cpu_hot { run.board().cpu = reading; } else { run.board().gpu = reading; }
+            };
+            set_hot(&mut run, Some(100.0));
+            assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+            set_hot(&mut run, None);
+            for _ in 0..3 {
+                let status = run.tick();
+                assert_eq!(held(&status), NO_HEADERS);
+                assert!(run.daemon.hold_hot, "CPU was hot: {cpu_hot}");
+                assert_eq!(after_hold(&status), [0, 2, 3]);
+                assert!([0, 2, 3].iter().all(|&index| status.channels[index].applied_duty == 100.0));
+                hold(&mut run, 0, Some(20));
+                hold(&mut run, 4, Some(20));
+            }
+            set_hot(&mut run, Some(90.0));
+            assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+            run.board().stopped = 0;
+            set_hot(&mut run, Some(89.0));
+            let status = run.tick();
+            assert_eq!(held(&status), NO_HEADERS);
+            assert_eq!(after_hold(&status), NO_HEADERS);
+            hold(&mut run, 0, Some(20));
+            assert_eq!(held(&run.tick()), [0]);
+        }
+    }
+
+    #[test]
+    fn hot_headers_resume_at_full_duty_after_a_hand_back() {
+        for cpu_hot in [true, false] {
+            for way in ["pause", "Fan Control", "sleep"] {
+                let (mut run, _) = steady();
+                run.board().stopped = 1 << 2;
+                for channel in [0, 2, 3] {
+                    hold(&mut run, channel, Some(20));
+                }
+                assert_eq!(held(&run.tick()), [0, 2, 3]);
+                let set_hot = |run: &mut Run, reading| {
+                    if cpu_hot { run.board().cpu = Some(reading); } else { run.board().gpu = Some(reading); }
+                };
+                set_hot(&mut run, 100.0);
+                assert_eq!(after_hold(&run.tick()), [0, 2, 3]);
+                run.ops();
+                let now = run.now();
+                let resume = match way {
+                    "pause" => { run.daemon.request(Request::Pause, now); Some(Request::Resume) }
+                    "sleep" => { run.daemon.request(Request::Suspending, now); Some(Request::ResumedFromSleep) }
+                    _ => { run.board().fan_control = true; None }
+                };
+                set_hot(&mut run, 95.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+                assert_eq!(run.board().manual, 0);
+                assert!(run.ops().iter().all(|op| matches!(op, Op::Restore(..))));
+                run.ticks(3);
+                assert!(run.ops().is_empty());
+                if let Some(resume) = resume {
+                    run.daemon.request(resume, run.now());
+                } else {
+                    run.board().fan_control = false;
+                }
+                for _ in 0..4 {
+                    let status = run.tick();
+                    assert_eq!(after_hold(&status), [0, 2, 3], "{way}, CPU was hot: {cpu_hot}");
+                    assert!([0, 2, 3].iter().all(|&index| status.channels[index].applied_duty == 100.0));
+                }
+                run.board().stopped = 0;
+                set_hot(&mut run, 89.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_cut_short_owes_full_duty_after_an_overheat_meanwhile() {
+        for cpu_hot in [true, false] {
+            for (way, turns) in [("pause", true), ("pause", false), ("Fan Control", true), ("Fan Control", false)] {
+                let what = format!("{way}, turning since: {turns}, CPU: {cpu_hot}");
+                let set = |run: &mut Run, temp| {
+                    if cpu_hot { run.board().cpu = Some(temp); } else { run.board().gpu = Some(temp); }
+                };
+                // Released at 0 RPM, its two seconds at full duty have begun.
+                let (mut run, curve) = steady();
+                hold(&mut run, 2, Some(0));
+                run.tick();
+                run.board().stopped = 1 << 2;
+                hold(&mut run, 2, None);
+                assert_eq!(after_hold(&run.tick()), [2], "{what}");
+                let now = run.now();
+                if way == "pause" { run.daemon.request(Request::Pause, now); } else { run.board().fan_control = true; }
+                run.tick();
+                set(&mut run, 100.0);
+                run.tick();
+                set(&mut run, 95.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS, "{what}: the BIOS has it");
+                run.board().stopped = u16::from(!turns) << 2;
+                let now = run.now();
+                if way == "pause" { run.daemon.request(Request::Resume, now); } else { run.board().fan_control = false; }
+                for _ in 0..6 {
+                    assert_eq!(after_hold(&run.tick()), [2], "{what}");
+                    assert_eq!(run.daemon.last_raw[2], Some(255), "{what}");
+                }
+                run.board().stopped = 0;
+                set(&mut run, 89.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS, "{what}");
+                assert!(run.daemon.last_raw[2] >= Some(curve), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fan_that_starts_slowly_keeps_its_restart_until_it_turns() {
+        let stopped = || {
+            let (mut run, curve) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.board().stopped = 1 << 2;
+            hold(&mut run, 2, None);
+            (run, curve)
+        };
+        let restarting = |run: &mut Run| (0..60).take_while(|_| after_hold(&run.tick()) == [2]).count();
+        for seconds in [1, 4, 8] {
+            let (mut run, curve) = stopped();
+            for second in 0..seconds {
+                assert_eq!(after_hold(&run.tick()), [2], "second {second} of {seconds}");
+            }
+            run.board().stopped = 0;
+            assert!(restarting(&mut run) <= 2, "{seconds}");
+            assert_eq!(run.daemon.last_raw[2], Some(curve), "{seconds}");
+        }
+        // One that never turns goes back to its curve, where it raises a stall alert.
+        let (mut run, curve) = stopped();
+        assert!((10..=11).contains(&restarting(&mut run)));
+        assert_eq!(run.daemon.last_raw[2], Some(curve));
+
+        // Without a speed signal only the time counts: the Duration set for its start.
+        for (duration_ms, ticks) in [(0, 2), (1_000, 2), (5_000, 5)] {
+            let mut config = Config::example();
+            (config.channels[3].start_duty, config.channels[3].start_duration_ms) = (40, duration_ms);
+            let mut run = Run::with_config(config, warm());
+            run.ticks(8);
+            hold(&mut run, 3, Some(10));
+            run.tick();
+            hold(&mut run, 3, None);
+            assert_eq!((0..60).take_while(|_| after_hold(&run.tick()) == [3]).count(), ticks, "{duration_ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_hold_cut_short_owes_full_duty_after_an_overheat_even_if_it_never_slowed_the_fan() {
+        for way in ["pause", "Fan Control on the tick that reads 100"] {
+            for duty in [60, 100] {
+                let (mut run, curve) = steady();
+                hold(&mut run, 2, Some(duty));
+                assert_eq!(held(&run.tick()), [2]);
+                let now = run.now();
+                if way == "pause" { run.daemon.request(Request::Pause, now); } else { run.board().fan_control = true; }
+                run.board().cpu = Some(100.0);
+                run.tick();
+                run.board().cpu = Some(95.0);
+                run.tick();
+                let now = run.now();
+                if way == "pause" { run.daemon.request(Request::Resume, now); } else { run.board().fan_control = false; }
+                for _ in 0..4 {
+                    assert_eq!(after_hold(&run.tick()), [2], "{way}, {duty}%");
+                    assert_eq!(run.daemon.last_raw[2], Some(255), "{way}, {duty}%");
+                }
+                run.board().cpu = Some(60.0);
+                assert_eq!(after_hold(&run.tick()), NO_HEADERS, "{way}, {duty}%");
+                assert!(run.daemon.last_raw[2] >= Some(curve) && run.daemon.last_raw[2] < Some(255), "{way}, {duty}%");
+            }
+        }
+        // Without an overheat it just has its curve again.
+        let (mut run, curve) = steady();
+        hold(&mut run, 2, Some(60));
+        run.tick();
+        let now = run.now();
+        run.daemon.request(Request::Pause, now);
+        run.tick();
+        run.daemon.request(Request::Resume, now);
+        assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+        assert_eq!(run.daemon.last_raw[2], Some(curve));
+    }
+
+    #[test]
+    fn a_restart_ended_by_a_removed_profile_is_still_owed() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        run.board().stopped = 1 << 2;
+        hold(&mut run, 2, None);
+        assert_eq!(after_hold(&run.tick()), [2]);
+        let mut without = Config::example();
+        without.channels.retain(|channel| channel.index != 2);
+        run.daemon.apply_config(Ok((without, 7, Name::default())));
+        assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+        assert!(!run.daemon.is_taken(2));
+        run.board().stopped = 0;
+        run.board().cpu = Some(100.0);
+        run.tick();
+        run.board().cpu = Some(95.0);
+        run.daemon.apply_config(Ok((Config::example(), 8, Name::default())));
+        for _ in 0..4 {
+            assert_eq!(after_hold(&run.tick()), [2]);
+            assert_eq!(run.daemon.last_raw[2], Some(255));
+        }
+    }
+
+    #[test]
+    fn a_new_hold_takes_over_what_the_one_cut_short_left() {
+        // Header 3 has no speed signal: it gets its restart once, after the hold that is over last.
+        let (mut run, _) = steady();
+        hold(&mut run, 3, Some(10));
+        run.tick();
+        let now = run.now();
+        run.daemon.request(Request::Pause, now);
+        run.daemon.request(Request::Resume, now);
+        run.daemon.mode = Mode::Controlling;
+        hold(&mut run, 3, Some(60));
+        assert_eq!(held(&run.tick()), [3]);
+        hold(&mut run, 3, None);
+        let restarting: Vec<bool> = (0..12).map(|_| after_hold(&run.tick()) == [3]).collect();
+        assert_eq!(restarting.iter().filter(|on| **on).count(), 2, "{restarting:?}");
+    }
+
+    #[test]
+    fn a_fan_the_bios_cannot_take_back_is_not_left_at_the_duty_of_its_hold() {
+        for way in ["pause", "Fan Control", "sleep"] {
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(0));
+            hold(&mut run, 4, Some(80));
+            run.tick();
+            run.ops();
+            run.board().fail_restores = true;
+            let now = run.now();
+            match way {
+                "pause" => run.daemon.request(Request::Pause, now),
+                "sleep" => run.daemon.request(Request::Suspending, now),
+                _ => run.board().fan_control = true,
+            }
+            run.ticks(8);
+            let writes: Vec<Op> = run.ops().into_iter().filter(|op| matches!(op, Op::Write(..))).collect();
+            if way == "pause" {
+                // Also the one its hold had not slowed: its curve may ask for more by now.
+                assert!([2, 4].iter().all(|index| writes.contains(&Op::Write(*index, 255))), "{writes:?}");
+                assert!(writes.iter().all(|op| matches!(op, Op::Write(2 | 4, 255))), "{writes:?}");
+            } else {
+                assert!(writes.is_empty(), "{way}: Fan Control has the fans, or the PC goes to sleep: {writes:?}");
+            }
+            run.board().fail_restores = false;
+            run.ticks(6);
+            assert_eq!(run.board().manual, 0, "{way}: given back as soon as that works");
+        }
+    }
+
+    #[test]
+    fn a_hold_that_ends_as_its_header_loses_the_profile_is_still_owed() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        let mut without = Config::example();
+        without.channels.retain(|channel| channel.index != 2);
+        run.daemon.apply_config(Ok((without, 7, Name::default())));
+        hold(&mut run, 2, None);
+        run.board().fail_restores = true;
+        run.ops();
+        run.tick();
+        assert_eq!(writes(&mut run, 2), [255], "it cannot be given back");
+    }
+
+    #[test]
+    fn identify_does_not_keep_the_hold_of_a_header_without_a_profile() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        let mut without = Config::example();
+        without.channels.retain(|channel| channel.index != 2);
+        run.daemon.apply_config(Ok((without, 7, Name::default())));
+        let now = run.now();
+        run.daemon.request(Request::Identify(2), now);
+        hold(&mut run, 2, None);
+        run.tick();
+        assert_eq!(run.daemon.last_raw[2], Some(255), "identify runs");
+        assert!(!run.daemon.hold_due(run.now()), "nothing is left to end");
+        // The fan is still owed its full speed when it cannot be given back.
+        run.board().fail_restores = true;
+        run.ops();
+        run.ticks(8);
+        let raws = writes(&mut run, 2);
+        assert!(!raws.is_empty() && raws.iter().all(|raw| *raw == 255), "{raws:?}");
+    }
+
+    #[test]
+    fn a_missing_reading_does_not_pass_for_a_fan_that_turns() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        run.board().stopped = 1 << 2;
+        hold(&mut run, 2, None);
+        run.tick();
+        run.board().busy = true;
+        for _ in 0..4 {
+            assert_eq!(after_hold(&run.tick()), [2]);
+            assert_eq!(run.daemon.last_raw[2], Some(255));
+        }
+        (run.board().busy, run.board().stopped) = (false, 0);
+        run.ticks(2);
+        assert_eq!(run.daemon.last_raw[2], Some(curve));
+    }
+
+    #[test]
+    fn a_fan_taken_from_the_bios_gets_its_start() {
+        // Without a speed signal nothing would notice that the BIOS or Fan Control stopped it.
+        for way in ["pause", "Fan Control"] {
+            let mut run = Run::with_config(with_start(3), warm());
+            run.ticks(10);
+            let now = run.now();
+            if way == "pause" { run.daemon.request(Request::Pause, now); } else { run.board().fan_control = true; }
+            run.ticks(5);
+            writes(&mut run, 3);
+            let now = run.now();
+            if way == "pause" { run.daemon.request(Request::Resume, now); } else { run.board().fan_control = false; }
+            run.ticks(5);
+            assert_eq!(writes(&mut run, 3), [percent_to_raw(40), percent_to_raw(30)], "{way}");
+        }
+    }
+
+    #[test]
+    fn a_failed_first_command_above_start_leaves_the_start_to_be_given() {
+        let mut config = with_start(3);
+        let profile = config.profile_for(&config.channels[3]).unwrap().to_owned();
+        let profile = config.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+        (profile.curve, profile.sensor) = (fanctl_core::config::Curve::Linear, "cpu_package".into());
+        profile.speed_profile = vec![(40.0, 30), (80.0, 70)];
+        profile.function = Default::default();
+        let mut run = Run::with_config(config, warm());
+        (run.board().cpu, run.board().fail_writes) = (Some(80.0), true);
+        run.tick();
+        (run.board().cpu, run.board().fail_writes) = (Some(40.0), false);
+        run.secs += 4;
+        run.tick();
+        assert_eq!(writes(&mut run, 3), [percent_to_raw(40)]);
+    }
+
+    #[test]
+    fn a_fan_on_its_way_to_zero_is_not_started_again() {
+        for (min_duty, starts) in [(0, false), (20, true)] {
+            let mut run = Run::with_config(on_trigger(min_duty, 40, 1), warm());
+            run.board().cpu = Some(60.0);
+            run.ticks(20);
+            run.board().cpu = Some(40.0);
+            run.ticks(14);
+            writes(&mut run, 2);
+            // It stands still while the steps go on down.
+            run.board().stopped = 1 << 2;
+            run.ticks(25);
+            assert_eq!(writes(&mut run, 2).contains(&percent_to_raw(40)), starts, "Minimum {min_duty}");
+        }
+    }
+
+    #[test]
+    fn short_spells_of_a_zero_target_do_not_keep_a_stalled_fan_from_its_start() {
+        // Three polls at 25%, then two on the way to 0% that never get there.
+        let mut run = Run::with_config(on_trigger(0, 25, 5), warm());
+        let polls = |run: &mut Run, count| for _ in 0..count {
+            run.board().cpu = Some(if run.secs % 5 < 3 { 60.0 } else { 40.0 });
+            run.tick();
+        };
+        polls(&mut run, 20);
+        run.board().stopped = 1 << 2;
+        writes(&mut run, 2);
+        polls(&mut run, 15);
+        let raws = writes(&mut run, 2);
+        assert!(!raws.contains(&0) && raws.contains(&percent_to_raw(40)), "{raws:?}");
+    }
+
+    #[test]
+    fn a_start_due_as_the_curve_turns_to_zero_is_not_given() {
+        for falls_after in 0..12 {
+            let mut run = Run::with_config(on_trigger(0, 25, 1), warm());
+            run.board().cpu = Some(60.0);
+            run.ticks(20);
+            run.board().stopped = 1 << 2;
+            run.ticks(falls_after);
+            run.board().cpu = Some(40.0);
+            writes(&mut run, 2);
+            run.ticks(30);
+            let raws = writes(&mut run, 2);
+            assert!(raws.last() == Some(&0) && !raws.contains(&percent_to_raw(40)), "after {falls_after}: {raws:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_that_had_to_wait_is_not_followed_by_another_at_once() {
+        // The curve turns to 0% just after the Start is due and back before it gets there.
+        for falls_after in 0..12 {
+            let mut run = Run::with_config(on_trigger(0, 35, 1), warm());
+            run.board().cpu = Some(60.0);
+            run.ticks(20);
+            run.board().stopped = 1 << 2;
+            run.ticks(falls_after);
+            run.board().cpu = Some(40.0);
+            run.ticks(29);
+            run.board().cpu = Some(60.0);
+            writes(&mut run, 2);
+            let given: Vec<usize> = (0..70).filter(|_| { run.tick(); writes(&mut run, 2).contains(&percent_to_raw(40)) }).collect();
+            assert!((2..=3).contains(&given.len()), "after {falls_after}: {given:?}");
+            assert!(given.windows(2).all(|pair| pair[1] - pair[0] >= 30), "after {falls_after}: {given:?}");
+        }
+    }
+
+    /// [`with_start`] on header 2, under a Trigger that asks for 0% below 45 °C and `high` from
+    /// 55 °C, and falls by `down` points a poll. Every header has the Minimum `min_duty`.
+    fn on_trigger(min_duty: u8, high: u8, down: u8) -> Config {
+        let mut config = with_start(2);
+        for channel in &mut config.channels { channel.min_duty = min_duty; }
+        let profile = config.profile_for(&config.channels[2]).unwrap().to_owned();
+        let profile = config.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+        (profile.curve, profile.sensor) = (fanctl_core::config::Curve::Trigger { response: 0, response_down: None }, "cpu_package".into());
+        profile.speed_profile = vec![(45.0, 0), (55.0, high)];
+        profile.function = Default::default();
+        (profile.function.step_size_min_decreasing, profile.function.step_size_max_decreasing) = (1, down);
+        config
+    }
+
+    /// The example with a Start of 40% for two seconds on a header.
+    fn with_start(channel: usize) -> Config {
+        let mut config = Config::example();
+        (config.channels[channel].start_duty, config.channels[channel].start_duration_ms) = (40, 2_000);
+        config
+    }
+
+    fn writes(run: &mut Run, channel: usize) -> Vec<u8> {
+        run.ops().into_iter().filter_map(|op| match op { Op::Write(index, raw) if index == channel => Some(raw), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_driven_fan_that_stands_still_gets_its_start_again() {
+        let (start, curve) = (percent_to_raw(40), percent_to_raw(30));
+        let mut run = Run::with_config(with_start(2), warm());
+        run.ticks(20);
+        writes(&mut run, 2);
+        run.ticks(20);
+        assert_eq!(writes(&mut run, 2), [0; 0], "it turns");
+        run.board().stopped = 1 << 2;
+        run.ticks(8);
+        assert_eq!(writes(&mut run, 2), [start]);
+        run.board().stopped = 0;
+        run.ticks(20);
+        assert_eq!(writes(&mut run, 2), [curve], "its curve again once it turns");
+        // One that never turns gets it twice a minute at most, and never less than its curve asks.
+        run.board().stopped = 1 << 2;
+        run.ticks(120);
+        let raws = writes(&mut run, 2);
+        assert!((3..=5).contains(&raws.iter().filter(|raw| **raw == start).count()), "{raws:?}");
+        assert!(raws.iter().all(|raw| *raw >= curve), "{raws:?}");
+        assert_eq!(run.daemon.block.channels[2].stalled, 1, "and still raises its alert");
+
+        // Nothing to go by, nothing to give, or stopped on purpose.
+        let mut off = with_start(2);
+        off.profiles[2].speed_profile = vec![(20.0, 0), (60.0, 0), (95.0, 100)];
+        for channel in &mut off.channels { channel.min_duty = 0; }
+        for (what, channel, config) in [("no Start", 2, Config::example()), ("no speed signal", 3, with_start(3)), ("its curve wants 0%", 2, off)] {
+            let mut run = Run::with_config(config, warm());
+            run.ticks(20);
+            run.board().stopped = 1 << channel;
+            writes(&mut run, channel);
+            run.ticks(60);
+            assert_eq!(writes(&mut run, channel), [0; 0], "{what}");
+        }
+        // Under a hold it may be stopped on purpose, and the hold's duty is the one asked for.
+        let mut run = Run::with_config(with_start(2), warm());
+        run.ticks(20);
+        run.board().stopped = 1 << 2;
+        writes(&mut run, 2);
+        for _ in 0..30 {
+            hold(&mut run, 2, Some(35));
+            run.tick();
+        }
+        assert_eq!(writes(&mut run, 2), [percent_to_raw(35)]);
+    }
+
+    #[test]
+    fn measured_settings_applied_as_a_fan_stalls_still_start_it() {
+        // Whenever it stops around the change, the reading before it may still show it turning.
+        for stops_at in 0..6 {
+            let mut run = Run::new(warm());
+            run.ticks(20);
+            writes(&mut run, 2);
+            for tick in 0..14 {
+                if tick == stops_at { run.board().stopped = 1 << 2; }
+                if tick == 3 { run.daemon.apply_config(Ok((with_start(2), 7, Name::default()))); }
+                run.tick();
+            }
+            assert!(writes(&mut run, 2).contains(&percent_to_raw(40)), "stopped at {stops_at}");
+        }
+    }
+
+    #[test]
+    fn a_failed_starting_write_leaves_the_start_to_be_given() {
+        // Header 3 has no speed signal, so nothing would notice. The next poll comes after the
+        // two seconds of the Start.
+        let mut run = Run::with_config(with_start(3), warm());
+        run.board().fail_writes = true;
+        run.tick();
+        run.board().fail_writes = false;
+        writes(&mut run, 3);
+        run.secs += 4;
+        run.tick();
+        assert_eq!(writes(&mut run, 3), [percent_to_raw(40)]);
+        run.secs += 4;
+        run.tick();
+        assert_eq!(writes(&mut run, 3), [percent_to_raw(30)]);
+    }
+    #[test]
+    fn the_first_gpu_reading_counts_even_during_engine_recovery() {
+        let mut run = Run::new(Fake { gpu: None, ..warm() });
+        run.ticks(5);
+        run.board().gpu = Some(55.0);
+        run.tick();
+        assert!(run.daemon.engine.source_missing(1), "one sample does not end sensor recovery");
+        run.board().gpu = None;
+        hold(&mut run, 0, Some(20));
+        let status = run.tick();
+        assert_eq!(held(&status), NO_HEADERS);
+        assert_eq!(status.message(), "No hold now: a temperature reading is missing.");
+    }
+
+    #[test]
+    fn a_restart_counts_from_the_successful_write_after_a_slow_failure() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 0, Some(20));
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        run.ops();
+        hold(&mut run, 0, None);
+        hold(&mut run, 2, None);
+        run.board().stopped = 1 << 2;
+        run.board().slow_failed_write = Some(0);
+        assert_eq!(after_hold(&run.tick()), [2]);
+        assert!(run.ops().contains(&Op::Write(2, 255)));
+        let written_at = run.now() + run.board().write_elapsed;
+        assert!(!run.daemon.hold_due(written_at + HOLD_RESTART - Duration::from_millis(1)));
+        assert!(run.daemon.hold_due(written_at + HOLD_RESTART));
+        run.board().slow_failed_write = None;
+        run.board().stopped = 0;
+        run.secs += 4;
+        assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+        assert!(run.ops().contains(&Op::Write(2, curve)));
+    }
+
+    #[test]
+    fn a_curve_of_its_own_sensor_at_the_limit_ends_its_hold() {
+        use fanctl_core::config::{CustomSensor, SensorKind};
+        let mut config = Config::example();
+        config.sensors.push(CustomSensor { name: "Water".into(), kind: SensorKind::File { slot: 1 } });
+        config.profiles[2].sensor = "Water".into();
+        let mut run = Run::with_config(config, warm());
+        let water = |run: &mut Run, temp: f32| {
+            let mut files = [None; 16];
+            files[0] = Some(temp);
+            run.daemon.set_files(files);
+            hold(run, 0, Some(60));
+            hold(run, 2, Some(20));
+            run.tick()
+        };
+        water(&mut run, 40.0);
+        assert_eq!(held(&water(&mut run, 99.9)), [0, 2]);
+        let status = water(&mut run, 100.0);
+        assert_eq!((held(&status), after_hold(&status)), (vec![0], vec![2]), "only the fan that cools it");
+        assert_eq!(run.daemon.last_raw[2], Some(255));
+        for _ in 0..4 {
+            assert_eq!(after_hold(&water(&mut run, 100.0)), [2]);
+        }
+        assert_eq!(held(&water(&mut run, 95.0)), [0], "back on its curve first");
+        assert_eq!(held(&water(&mut run, 95.0)), [0, 2]);
+    }
+
+    #[test]
+    fn a_stopped_fan_is_not_held_again_while_a_reading_is_missing() {
+        // The CPU fan's own curve is healthy without the GPU, so only the hold's rule counts.
+        let (mut run, _) = steady();
+        hold(&mut run, 0, Some(0));
+        run.tick();
+        run.board().stopped = 1;
+        run.board().gpu = None;
+        for _ in 0..3 {
+            hold(&mut run, 0, Some(0));
+            run.tick();
+        }
+        run.ops();
+        for tick in 0..20 {
+            hold(&mut run, 0, Some(0));
+            let status = run.tick();
+            assert_eq!(held(&status), NO_HEADERS, "tick {tick}");
+            assert!(run.daemon.last_raw[0].unwrap() > 0, "tick {tick}");
+        }
+        assert_eq!(run.ops().first(), Some(&Op::Write(0, 255)), "restarted");
+        run.board().gpu = Some(45.0);
+        run.ticks(5);
+        hold(&mut run, 0, Some(20));
+        assert_eq!(held(&run.tick()), [0], "with every reading back");
+    }
+
+    #[test]
+    fn only_a_control_tick_gives_a_fan_to_a_hold() {
+        for (cpu, then) in [(50.0, percent_to_raw(0)), (100.0, 255)] {
+            let mut config = Config::example();
+            config.poll_interval_ms = 5000;
+            let mut run = Run::with_config(config, warm());
+            run.tick();
+            run.ops();
+            let now = run.now();
+            run.daemon.request(Request::Identify(2), now);
+            hold(&mut run, 2, Some(0));
+            // Identify ends between two control ticks, which are the ones that read a temperature.
+            for half_second in 1..=12 {
+                run.daemon.identify_tick(now + Duration::from_millis(500 * half_second), 0);
+            }
+            assert!(run.daemon.identify.is_none());
+            assert_eq!(run.ops(), vec![Op::Write(2, 255)], "still at full duty");
+            run.secs += 6;
+            hold(&mut run, 2, Some(0));
+            run.board().cpu = Some(cpu);
+            run.tick();
+            assert_eq!(run.daemon.last_raw[2], Some(then), "at {cpu} °C");
+        }
+    }
+
+    #[test]
+    fn a_restart_counts_from_the_first_write_that_succeeds() {
+        for rollback_fails in [false, true] {
+            let (mut run, curve) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.board().stopped = 1 << 2;
+            hold(&mut run, 2, None);
+            (run.board().fail_writes, run.board().fail_restores) = (true, rollback_fails);
+            run.ops();
+            for _ in 0..6 {
+                assert_eq!(after_hold(&run.tick()), [2], "rollback fails: {rollback_fails}");
+            }
+            (run.board().fail_writes, run.board().fail_restores) = (false, false);
+            run.ops();
+            run.tick();
+            run.board().stopped = 0;
+            run.ticks(2);
+            let writes: Vec<Op> = run.ops().into_iter().filter(|op| matches!(op, Op::Write(2, _))).collect();
+            assert_eq!(writes, [Op::Write(2, 255), Op::Write(2, curve)], "rollback fails: {rollback_fails}");
+        }
+    }
+
+    #[test]
+    fn a_fan_that_still_rests_after_a_break_is_restarted() {
+        for (rests, first) in [(true, 255), (false, percent_to_raw(30))] {
+            let (mut run, curve) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.board().stopped = 1 << 2;
+            let now = run.now();
+            run.daemon.request(Request::Pause, now);
+            run.daemon.request(Request::Resume, now);
+            run.board().stopped = u16::from(rests) << 2;
+            run.ops();
+            run.tick();
+            let writes = |run: &mut Run| run.ops().into_iter().filter(|op| matches!(op, Op::Write(2, _))).collect::<Vec<_>>();
+            assert_eq!(writes(&mut run), [Op::Write(2, first)], "rests: {rests}");
+            run.board().stopped = 0;
+            run.ticks(3);
+            assert_eq!(run.daemon.last_raw[2], Some(curve));
+            assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+        }
+    }
+
+    #[test]
+    fn a_hold_is_over_on_time_between_slow_polls() {
+        let mut config = Config::example();
+        config.poll_interval_ms = 5000;
+        let mut run = Run::with_config(config, warm());
+        run.tick();
+        hold(&mut run, 2, Some(0));
+        let asked = run.now();
+        run.tick();
+        run.board().stopped = 1 << 2;
+        let at = |seconds: u64| asked + Duration::from_secs(seconds);
+        let due = |run: &Run, seconds: u64| run.daemon.hold_due(at(seconds));
+        assert!(!due(&run, 9) && due(&run, 10), "its lease");
+        run.daemon.tick(at(10), 0, None);
+        assert_eq!(run.daemon.last_raw[2], Some(255));
+        assert!(!due(&run, 11) && due(&run, 12), "its restart");
+        run.daemon.tick(at(12), 0, None);
+        assert_eq!(run.daemon.last_raw[2], Some(255), "still at 0 RPM");
+        assert!(!due(&run, 12) && due(&run, 13), "looked at again a second later, not at every message");
+        run.board().stopped = 0;
+        run.daemon.tick(at(13), 0, None);
+        assert_eq!(run.daemon.last_raw[2], Some(percent_to_raw(30)));
+        assert!(!due(&run, 60), "nothing left to end");
+        run.daemon.request(Request::Hold(2, Some(50)), at(13));
+        run.daemon.tick(at(15), 0, None);
+        assert!(!due(&run, 15));
+        run.daemon.request(Request::Hold(2, None), at(15));
+        assert!(due(&run, 15), "ended by its sender");
+        // Full duty after a temperature has no time of its own: it must not tick without end.
+        run.daemon.request(Request::Hold(2, Some(50)), at(15));
+        run.board().cpu = Some(100.0);
+        run.daemon.tick(at(20), 0, None);
+        assert_eq!(run.daemon.last_raw[2], Some(255));
+        assert!(!due(&run, 60));
+        run.daemon.request(Request::Pause, at(21));
+        assert!(!due(&run, 60));
+    }
+
+    #[test]
+    fn a_suspended_engine_shows_no_hold() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(60));
+        run.tick();
+        let now = run.now();
+        run.daemon.request(Request::Suspending, now);
+        let status = run.tick();
+        assert_eq!(held(&status), NO_HEADERS);
+        assert!(status.channels.iter().all(|channel| channel.identify == 0 && channel.applied_duty.is_nan() && channel.rpm_valid == 0));
+    }
+
+    #[test]
+    fn a_fan_stopped_under_a_hold_restarts_at_full_duty_before_its_curve() {
+        let (mut run, curve) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, 0)]);
+        run.board().stopped = 1 << 2;
+        hold(&mut run, 2, None);
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, 255)]);
+        assert_eq!((held(&status), after_hold(&status)), (vec![], vec![2]), "no hold any more, and not on its curve yet");
+        assert_eq!(logged("hold on SYS_FAN1 ended: ended by its sender; restarting the fan at full duty"), 1);
+        assert_eq!(after_hold(&run.tick()), [2]);
+        assert_eq!(run.ops(), vec![]);
+        run.board().stopped = 0;
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, curve)]);
+        assert_eq!((held(&status), after_hold(&status)), (vec![], vec![]));
+
+        // A lease that runs out restarts it the same way, and a new hold takes it from there.
+        hold(&mut run, 2, Some(0));
+        run.board().stopped = 1 << 2;
+        run.ticks(usize::from(HOLD_SECONDS));
+        assert_eq!(run.ops(), vec![Op::Write(2, 0), Op::Write(2, 255)]);
+        hold(&mut run, 2, Some(40));
+        assert_eq!(held(&run.tick()), [2]);
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(40))]);
+
+        // A fan found stopped restarts even when its hold never slowed it.
+        let (mut run, _) = steady();
+        run.board().stopped = 1 << 4;
+        hold(&mut run, 4, Some(60));
+        run.tick();
+        hold(&mut run, 4, None);
+        run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(4, percent_to_raw(60)), Op::Write(4, 255)]);
+    }
+
+    #[test]
+    fn a_fan_its_curve_wants_stopped_is_not_restarted() {
+        let mut config = Config::example();
+        config.profiles[2].speed_profile = vec![(20.0, 0), (60.0, 0), (95.0, 100)];
+        for channel in &mut config.channels {
+            channel.min_duty = 0;
+        }
+        let mut run = Run::with_config(config, warm());
+        run.board().stopped = 1 << 2;
+        run.tick();
+        assert_eq!(run.daemon.last_raw[2], Some(0));
+        run.ops();
+        hold(&mut run, 2, Some(40));
+        run.tick();
+        hold(&mut run, 2, None);
+        assert_eq!(held(&run.tick()), NO_HEADERS);
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(40)), Op::Write(2, 0)]);
+    }
+
+    #[test]
+    fn without_a_speed_reading_a_fan_restarts_only_after_a_hold_that_may_have_stopped_it() {
+        // The example's header 3 has no tach: the fake's 900 RPM there is not a reading.
+        let (mut run, curve) = steady();
+        hold(&mut run, 3, Some(60));
+        run.tick();
+        hold(&mut run, 3, None);
+        assert_eq!(held(&run.tick()), NO_HEADERS);
+        assert_eq!(run.ops(), vec![Op::Write(3, percent_to_raw(60)), Op::Write(3, curve)], "never below its curve");
+        // Once below what it had before, it stays unsure however the hold goes on.
+        for duty in [60, 10, 60] {
+            hold(&mut run, 3, Some(duty));
+            run.tick();
+        }
+        run.ops();
+        hold(&mut run, 3, None);
+        assert_eq!(after_hold(&run.tick()), [3]);
+        assert_eq!(run.ops(), vec![Op::Write(3, 255)]);
+        run.ticks(2);
+        assert_eq!(run.ops(), vec![Op::Write(3, curve)]);
+
+        // A header with a tach and no reading this tick is treated the same way.
+        hold(&mut run, 2, Some(10));
+        run.tick();
+        run.ops();
+        run.board().busy = true;
+        hold(&mut run, 2, None);
+        run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, 255)]);
+    }
+
+    #[test]
+    fn a_held_fan_raises_no_stall_alert_until_its_curve_has_it_again() {
+        let mut run = Run::new(warm());
+        run.ticks(20);
+        run.board().stopped = 1 << 2;
+        for _ in 0..20 {
+            hold(&mut run, 2, Some(40));
+            assert_eq!(run.tick().channels[2].stalled, 0);
+        }
+        assert!(run.daemon.take_stall_alerts().iter().all(Option::is_none));
+        // The hold over and the fan still at 0 RPM on its curve: now it is a stall.
+        hold(&mut run, 2, None);
+        run.ticks(4);
+        assert_eq!(run.tick().channels[2].stalled, 0, "restart and timer start over");
+        run.ticks(10);
+        assert_eq!(run.tick().channels[2].stalled, 1);
+        assert!(run.daemon.take_stall_alerts()[2].is_some());
+    }
+
+    #[test]
+    fn a_pump_and_a_fan_at_full_duty_stay_watched_under_a_hold() {
+        for (channel, duty, title) in [(1, 50, "The pump has stopped"), (1, 0, "The pump has stopped"), (2, 100, "A fan has stalled")] {
+            let mut run = Run::new(warm());
+            run.ticks(20);
+            for _ in 0..20 {
+                hold(&mut run, channel, Some(duty));
+                assert_eq!(run.tick().channels[channel].stalled, 0, "it turns");
+            }
+            run.board().stopped = 1 << channel;
+            for _ in 0..12 {
+                hold(&mut run, channel, Some(duty));
+                run.tick();
+            }
+            assert!(run.daemon.block.channels[channel].held(), "still held");
+            assert_eq!(run.daemon.block.channels[channel].stalled, 1, "{channel} at {duty}%");
+            assert_eq!(run.daemon.take_stall_alerts()[channel].as_ref().map(StallAlert::title), Some(title));
+        }
+    }
+
+    #[test]
+    fn identify_runs_over_a_hold_and_the_hold_takes_the_header_back() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(60));
+        run.tick();
+        run.ops();
+        let now = run.now();
+        run.daemon.request(Request::Identify(2), now);
+        let status = run.tick();
+        assert_eq!(run.ops(), vec![Op::Write(2, 255)]);
+        assert_eq!((status.channels[2].identify_seconds(), status.channels[2].held()), (5, true));
+        for _ in 0..5 {
+            hold(&mut run, 2, Some(60));
+            run.tick();
+        }
+        assert_eq!(run.ops(), vec![Op::Write(2, percent_to_raw(60))]);
+        let status = run.tick();
+        assert_eq!((status.channels[2].identify_seconds(), status.channels[2].held()), (0, true));
+    }
+
+    #[test]
+    fn a_hold_outlasts_a_reload_unless_its_header_loses_the_profile() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(60));
+        hold(&mut run, 4, Some(60));
+        run.tick();
+        run.ops();
+        let mut config = Config::example();
+        config.channels.retain(|channel| channel.index != 4);
+        config.profiles[2].speed_profile[0].1 = 35;
+        run.daemon.apply_config(Ok((config, 7, Name::default())));
+        let status = run.tick();
+        assert_eq!(held(&status), [2]);
+        assert!(run.daemon.held[4].is_none());
+        // Header 3 follows the edited curve; header 2, on the same curve, keeps its held duty.
+        assert_eq!(run.ops(), vec![Op::Write(3, percent_to_raw(35)), Op::Restore(4, 132)]);
+        assert_eq!(run.daemon.last_raw[2], Some(percent_to_raw(60)));
+        // With the BIOS again: a renewal is refused and takes nothing.
+        hold(&mut run, 4, Some(60));
+        assert_eq!(held(&run.tick()), [2]);
+        assert_eq!(run.ops(), vec![]);
+        assert!(!run.daemon.is_taken(4));
+    }
+
     #[test]
     fn removing_a_profile_gives_that_header_back() {
         let mut run = Run::new(warm());
@@ -3147,6 +4708,28 @@ mod tests {
         assert!(run.ops().is_empty(), "nothing saved or written");
         assert_eq!(run.daemon.mode(), Mode::Paused(Pause::FanControl));
         assert_eq!(status.state(), EngineState::Paused);
+    }
+
+    #[test]
+    fn fan_control_starting_during_the_bus_wait_prevents_later_writes_too() {
+        for way in ["a new duty", "full duty after a failed hand-back"] {
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.ops();
+            run.board().fan_control_starts_on_lock = true;
+            if way == "a new duty" {
+                hold(&mut run, 2, Some(70));
+            } else {
+                run.board().fail_restores = true;
+                let now = run.now();
+                run.daemon.request(Request::Pause, now);
+            }
+            run.ticks(8);
+            let writes: Vec<Op> = run.ops().into_iter().filter(|op| matches!(op, Op::Write(..))).collect();
+            assert!(writes.is_empty(), "{way}: {writes:?}");
+            assert!(run.board().fan_control, "{way}: it started while a write waited");
+        }
     }
 
     #[test]

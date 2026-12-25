@@ -17,7 +17,9 @@
 
 mod color_edit;
 mod configurations;
-pub use configurations::TuneAction;
+pub use configurations::FansAction;
+#[cfg(test)]
+pub(crate) use configurations::tune_fans_shots;
 mod curves;
 mod curve_types;
 mod fans;
@@ -26,6 +28,7 @@ mod history;
 mod icon;
 mod import;
 mod layout;
+mod measure;
 mod overview;
 mod question;
 mod sensors;
@@ -169,6 +172,13 @@ pub enum T {
     StartDuty(u8),
     StartDuration(u8),
     StopDuty(u8),
+    /// Opens the Measure view of Start / Stop.
+    Measure,
+    /// Measure every fan that can be measured; Stop while one runs.
+    MeasureAll,
+    MeasureFan(u8),
+    /// Fills the fields of Start / Stop from the stored measurements.
+    UseMeasured,
     NoTach(u8),
     Identify(u8),
     FindFans,
@@ -184,7 +194,7 @@ pub enum T {
     SetupTach,
     SetupCaseFan,
     ConfigList,
-    Tune(TuneAction),
+    TuneFans(FansAction),
     ConfigName,
     ConfigNew,
     ConfigRename,
@@ -445,12 +455,13 @@ impl T {
             | T::SensorWindow
             | T::AddSource
             | T::ChipSource(_) => Page::Sensors,
-            T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::StartDuty(_) | T::StartDuration(_) | T::StopDuty(_) | T::NoTach(_) | T::Identify(_) => Page::Fans,
+            T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..) | T::FanGroup(_) | T::ChanName(_) | T::ChanProfile(_) | T::ChanMin(_) | T::StartDuty(_) | T::StartDuration(_) | T::StopDuty(_) | T::NoTach(_) | T::Identify(_)
+            | T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => Page::Fans,
             T::SetupPrimary | T::SetupNo | T::SetupCancel | T::SetupName | T::SetupProfile | T::SetupTach | T::SetupCaseFan => Page::Fans,
             T::Backdrop(_) | T::SignIn(_) | T::SignInSeconds | T::SetSignIn | T::StartEngineOnOpen | T::AutoUpdates | T::CheckUpdates | T::InstallUpdate
             | T::InstallPawnIo | T::Import | T::Repository | T::LogsFolder | T::ConfigFolder => Page::Settings,
             T::Caption(_) | T::Rail | T::Apply | T::Revert | T::FindFans
-            | T::Tune(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
+            | T::TuneFans(_) | T::ConfigList | T::ConfigName | T::ConfigNew | T::ConfigRename | T::ConfigDelete
             | T::ConfigSwitch | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
             | T::ImportScope | T::ImportCancel | T::ImportUse
             | T::LeaveScope | T::LeaveKeep | T::LeaveStop => return None,
@@ -544,12 +555,13 @@ impl T {
                 | T::NoTach(_)
                 | T::Identify(_)
                 | T::OrganizeFans | T::StartStop | T::GroupColor(_) | T::MoveFan(..)
+                | T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured
                 | T::FindFans
                 | T::SetupPrimary
                 | T::SetupNo
                 | T::SetupCancel
                 | T::SetupTach | T::SetupCaseFan
-                | T::Tune(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+                | T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
                 | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel
                 | T::Apply
                 | T::Revert
@@ -606,6 +618,7 @@ pub struct FanApp {
     fan_scroll: usize,
     organizing: bool,
     start_stop: bool,
+    measure: measure::Measure,
     fan_drag: Option<u8>,
     fan_motion: Option<(u8, Instant, f32, f32)>,
     group_color: Option<color_edit::ColorEdit<u8>>,
@@ -731,6 +744,7 @@ impl FanApp {
             fan_scroll: 0,
             organizing: false,
             start_stop: false,
+            measure: measure::Measure::default(),
             fan_drag: None,
             fan_motion: None,
             group_color: None,
@@ -1540,6 +1554,7 @@ impl FanApp {
             self.sync_channels();
         }
         self.start_stop = false;
+        self.measure.open = false;
         let leaving = self.page;
         self.commit_numbers(|t| t.page() == Some(leaving));
         self.wizard = None;
@@ -1598,6 +1613,7 @@ impl FanApp {
             Command::Identify(channel) => self.identify_sent[usize::from(channel)] = sent,
             Command::Pause => self.pause_sent = sent,
             Command::Resume => self.resume_sent = sent,
+            Command::Hold(..) => {}
         }
     }
 
@@ -1904,7 +1920,6 @@ impl FanApp {
 
     /// Lets go of every press the window holds, without acting (rule 2).
     fn let_go(&mut self) {
-        self.hold_end();
         self.fan_drag = None;
         self.fan_motion = None;
         self.drag = None;
@@ -1959,14 +1974,17 @@ impl FanApp {
             T::Identify(i) => {
                 self.identify_enabled()
                     && !self.identify_busy()
+                    && !self.measuring()
+                    && !self.tuning_fans()
                     && usize::from(i) < self.headers().len()
             }
+            T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => self.measure_enabled(t),
             T::SetupPrimary => !matches!(self.wizard.as_ref().map(|wizard| wizard.step), Some(crate::wizard::Step::Ready))
-                || (self.identify_enabled() && !self.identify_busy()),
+                || (self.identify_enabled() && !self.identify_busy() && !self.measuring() && !self.tuning_fans()),
             T::SetupCaseFan => self.wizard.as_ref().is_some_and(|w| w.dual_purpose() && matches!(w.step, crate::wizard::Step::Assign { .. })),
             T::SetupTach => self.wizard.as_ref().is_some_and(|wizard| wizard.headers[wizard.index].has_tach),
             T::ConfigSwitch | T::ConfigNew | T::ConfigRename | T::ConfigDelete => self.configuration_action_enabled(t),
-            T::Tune(action) => self.tune_enabled(action),
+            T::TuneFans(action) => self.tune_fans_enabled(action),
             T::Apply | T::Revert => !self.pending.is_empty(),
             t if t.page() == Some(Page::Settings) && self.page == Page::Settings => {
                 layout.window_settings.shows(r) && self.settings_enabled(t)
@@ -2396,7 +2414,7 @@ impl FanApp {
         if self.page == Page::Fans && self.wizard.is_some() {
             return [T::SetupPrimary, T::SetupNo, T::SetupCancel, T::SetupTach, T::SetupCaseFan].into_iter().find_map(check);
         }
-        if let Some(hit) = check(T::StartStop).or_else(|| check(T::OrganizeFans)).or_else(|| check(T::FindFans)) {
+        if let Some(hit) = [T::StartStop, T::OrganizeFans, T::FindFans, T::Measure, T::MeasureAll, T::UseMeasured].into_iter().find_map(check) {
             return Some(hit);
         }
         if self.page.edits() {
@@ -2453,7 +2471,7 @@ impl FanApp {
                     if let Some(hit) = check(T::MoveFan(i as u8)).or_else(|| check(T::GroupColor(i as u8))) {
                         return Some(hit);
                     }
-                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))) {
+                    if let Some(hit) = check(T::Identify(i as u8)).or_else(|| check(T::NoTach(i as u8))).or_else(|| check(T::MeasureFan(i as u8))) {
                         return Some(hit);
                     }
                 }
@@ -2594,7 +2612,20 @@ impl FanApp {
             }
             T::StartStop => {
                 self.commit_numbers(|t| t.page() == Some(Page::Fans));
-                self.start_stop = !self.start_stop;
+                // Done on the Measure view goes back to Start / Stop.
+                if self.measure.open {
+                    self.measure.open = false;
+                } else {
+                    self.start_stop = !self.start_stop;
+                }
+                if self.start_stop {
+                    self.load_measured();
+                }
+                cx.request_redraw_all();
+            }
+            T::Measure | T::MeasureAll | T::MeasureFan(_) | T::UseMeasured => {
+                self.commit_numbers(|t| t.page() == Some(Page::Fans));
+                self.measure_action(t, cx.now());
                 cx.request_redraw_all();
             }
             T::OrganizeFans => {
@@ -2608,14 +2639,16 @@ impl FanApp {
                 self.setup_action(t, cx.now());
                 cx.request_redraw_all();
             }
-            T::Tune(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
+            T::TuneFans(_) | T::ConfigNew | T::ConfigRename | T::ConfigDelete | T::ConfigSwitch
             | T::ConfigConfirm | T::ConfigDiscard | T::ConfigCancel => {
                 self.configuration_action(t);
                 cx.request_redraw_all();
             }
             T::Apply => {
                 self.commit_numbers(|_| true);
-                self.do_apply();
+                if self.pending.is_empty() || !self.ask_to_leave(question::Leave::Apply) {
+                    self.do_apply();
+                }
                 cx.request_redraw_all();
             }
             T::Revert => {
@@ -2679,10 +2712,18 @@ impl FanApp {
         if self.page == Page::Sensors { self.history.capture_edge(); }
         self.record_samples(now, now_ms);
         self.rebuild_overview();
-        if self.tick_tuning() {
+
+        if headers_changed {
+            self.stop_measuring();
+            self.load_measured();
+        }
+        if self.tick_measure(now) {
             cx.request_redraw_all();
         }
-        if self.take_suite_end() && !cx.focused() {
+        if self.tick_tune_fans(now) {
+            cx.request_redraw_all();
+        }
+        if self.take_tune_fans_end() && !cx.focused() {
             icon::flash();
         }
         let continuous = continuous && self.view.alive();
@@ -2841,7 +2882,7 @@ impl FanApp {
                 self.hist.push(slot, value);
             }
             for i in 0..CHANNEL_COUNT {
-                if block.channels[i].identify > 0
+                if block.channels[i].identify_seconds() > 0
                     || self.identify_sent[i].is_some_and(|at| now.duration_since(at) >= WAIT)
                 {
                     self.identify_sent[i] = None;
@@ -2962,8 +3003,9 @@ impl FanApp {
         let mut stops: Vec<T> = Vec::new();
         if self.configurations_open() {
             for t in layout.configurations.targets() {
-                // A held − or + that reaches its end keeps the keyboard.
-                if self.enabled(t, layout) || (self.hold_repeats(t) && self.focus.is_focused(t)) {
+                // A − or + that reached its end keeps the keyboard.
+                let step = matches!(t, T::TuneFans(FansAction::Less | FansAction::More));
+                if self.enabled(t, layout) || (step && self.focus.is_focused(t)) {
                     self.focus.add(t);
                 }
             }
@@ -2977,7 +3019,7 @@ impl FanApp {
             }
             return;
         }
-        stops.extend([T::StartStop,T::OrganizeFans,T::FindFans]);
+        stops.extend([T::UseMeasured, T::Measure, T::MeasureAll, T::StartStop,T::OrganizeFans,T::FindFans]);
         match self.page {
             Page::Overview => {
                 stops.push(T::Pause);
@@ -3023,7 +3065,7 @@ impl FanApp {
                 for i in layout.f_visible.clone().map(|pos|layout.order[pos]) {
                     let index = i as u8;
                     if self.start_stop {
-                        stops.extend([T::StartDuty(index), T::StartDuration(index), T::StopDuty(index)]);
+                        stops.extend([T::StartDuty(index), T::StartDuration(index), T::StopDuty(index), T::MeasureFan(index)]);
                         continue;
                     }
                     stops.extend([T::MoveFan(index),T::FanGroup(index),T::GroupColor(index),T::ChanName(index), T::ChanProfile(index), T::ChanMin(index), T::Identify(index), T::NoTach(index)]);
@@ -3183,7 +3225,7 @@ impl FanApp {
         !session_ending && self.ask_to_leave(question::Leave::Close)
     }
 
-    /// The window was asked to close: a running suite asks first.
+    /// The window was asked to close: a run of Tune fans asks first.
     fn request_close(&mut self, cx: &mut Cx<'_, Message>) {
         if self.ask_before_close(icon::session_ending()) {
             if cx.window().is_minimized() == Some(true) {
@@ -3196,7 +3238,8 @@ impl FanApp {
     }
 
     fn close_window(&mut self, cx: &mut Cx<'_, Message>) {
-        self.save_tuning();
+        self.stop_measuring();
+        self.stop_tune_fans();
         if let Some(value) = self.saver.capture_now(cx.window()) {
             self.save_place(value);
         }
@@ -3283,14 +3326,16 @@ impl App for FanApp {
             "tick" => {
                 let minimized = cx.window().is_minimized() == Some(true);
                 let (w, h) = cx.size();
-                if (cx.hidden() || minimized || w <= 0.0 || h <= 0.0) && !self.tuning_recording() {
-                    // A benchmark still needs status samples while a workload is in front.
+                if (cx.hidden() || minimized || w <= 0.0 || h <= 0.0)
+                    && !self.tuning_fans() && !self.measuring()
+                {
+                    // These still need status samples, and their holds renewals, out of sight.
                 } else {
                     icon::apply(); // the one icon the window gets, if `start` was too early
                     self.on_tick(cx, layout.as_ref());
                     self.mark_pending_configuration();
-                    // Asked for from the tray. It waits for Find my fans and a tuning suite to end.
-                    if self.wizard.is_none() && !self.tuning_recording() && icon::take_show_update() {
+                    // Asked for from the tray. It waits for Find my fans to end.
+                    if self.wizard.is_none() && icon::take_show_update() {
                         self.show_update(cx);
                     }
                     self.arm_tick(cx);
@@ -3315,19 +3360,11 @@ impl App for FanApp {
             }
             "fan-motion" => self.animate_fan(cx),
             "close" => {
-                self.save_tuning();
+                self.stop_measuring();
+                self.stop_tune_fans();
                 cx.exit();
             }
-            configurations::HOLD_TIMER => {
-                if self.hold_tick() {
-                    cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::EVERY);
-                }
-                cx.request_redraw_all();
-            }
-            configurations::SAVE_TIMER => {
-                self.save_tuning();
-                cx.request_redraw_all();
-            }
+
             settings::CHECK_TIMER => {
                 self.automatic_check(cx);
                 cx.timer_at(settings::CHECK_TIMER, cx.now() + settings::CHECK_POLL);
@@ -3458,7 +3495,6 @@ impl FanApp {
                     if let Some(t) = target {
                         self.redraw_hover(cx, layout, t);
                     }
-                    self.hold_moved();
                 }
                 let hit = self.hover_number(layout, x, y);
                 if hit != self.hover_num {
@@ -3483,7 +3519,6 @@ impl FanApp {
             Event::PointerLeave => {
                 self.pointer = None;
                 self.hover = None;
-                self.hold_moved();
                 self.hover_num = None;
                 self.hover_point = None;
                 self.history.hover = None;
@@ -3517,9 +3552,7 @@ impl FanApp {
                         return;
                     }
                     self.pressed.press(t);
-                    if self.hold_press(t) {
-                        cx.timer_at(configurations::HOLD_TIMER, cx.now() + configurations::DELAY);
-                    }
+
                     self.redraw_hover(cx, layout, t);
                     if !matches!(t, T::Caption(_)) {
                         self.set_focus(cx, Some(t));
@@ -3541,11 +3574,7 @@ impl FanApp {
                 if self.page == Page::Curves && self.graph_event(cx, layout, &e) {
                     return;
                 }
-                if button == MouseButton::Left && self.hold_end() {
-                    self.pressed.cancel();
-                    cx.request_redraw_all();
-                    return;
-                }
+
                 if button == MouseButton::Left {
                     match self.rail.release(layout.rail, &ui::rail_look(&self.pal, self.high_contrast), x, y) {
                         rail::Outcome::Chose(id) => {
@@ -3579,6 +3608,12 @@ impl FanApp {
                     if self.scroll_headers(layout, delta) {
                         cx.request_redraw_all();
                     }
+                }
+                if let Some(layout) = layout.as_ref()
+                    && self.pointer.is_some_and(|(x, y)| layout.configurations.scroll_view.contains(x, y))
+                    && self.scroll_tune_fans(layout, -dy) == Some(true)
+                {
+                    cx.request_redraw_all();
                 }
                 if let Some(layout) = layout.as_ref()
                     && self.wheel_settings(layout, dy)
@@ -3617,7 +3652,10 @@ impl FanApp {
                 if let Some(layout) = layout.as_ref()
                     && let Some(key @ (KeyName::PageUp | KeyName::PageDown)) = k.name.as_ref()
                 {
-                    if let Some(moved) = self.page_settings(layout, *key == KeyName::PageDown) {
+                    let down = *key == KeyName::PageDown;
+                    let page = layout.configurations.scroll_view.h * 0.8;
+                    let moved = self.scroll_tune_fans(layout, if down { page } else { -page }).or_else(|| self.page_settings(layout, down));
+                    if let Some(moved) = moved {
                         if moved {
                             cx.request_redraw_all();
                         }
@@ -3713,13 +3751,7 @@ impl FanApp {
                             cx.request_redraw_all();
                         }
                     }
-                    t if self.hold_repeats(t) && button::key(name, k.mods) => {
-                        self.focus.key_used();
-                        if self.key_may_activate(t, layout.as_ref()) && self.hold_key(t, k.repeat, cx.now()) {
-                            cx.timer_at(configurations::SAVE_TIMER, cx.now() + configurations::SAVE_AFTER);
-                        }
-                        cx.request_redraw_all();
-                    }
+
                     t if t.is_button() && !k.repeat && button::key(name, k.mods)
                         && self.key_may_activate(t, layout.as_ref()) =>
                     {

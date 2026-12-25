@@ -348,14 +348,16 @@ pub fn post_quit() {
     unsafe { PostQuitMessage(0) };
 }
 
-/// The thread's message loop, until `WM_QUIT` (or a `GetMessageW` failure).
-pub fn message_loop() {
+/// The thread's message loop, until `WM_QUIT` (or a `GetMessageW` failure). `after` runs after
+/// every message.
+pub fn message_loop(after: impl Fn()) {
     // SAFETY: a plain message loop on this thread's queue.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            after();
         }
     }
 }

@@ -63,7 +63,7 @@ impl FanApp {
     pub(super) fn identify_busy(&self) -> bool {
         self.identify_sent.iter().any(Option::is_some)
             || self.status.as_ref().filter(|_| self.view.controlling())
-                .is_some_and(|block| block.channels.iter().any(|reading| reading.identify > 0))
+                .is_some_and(|block| block.channels.iter().any(|reading| reading.identify_seconds() > 0))
     }
 
     fn setup_rpm(&self) -> Option<u16> {

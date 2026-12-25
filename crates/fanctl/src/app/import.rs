@@ -54,7 +54,7 @@ impl FanApp {
         if let Some(mut dialog) = self.import_dialog.take() {
             dialog.sheet.close(&mut self.focus);
             if accept && let Ok(import) = dialog.result {
-                if self.tuning_recording() {
+                if self.tuning_fans() {
                     self.ask_to_leave(Leave::Import(Box::new(import)));
                 } else {
                     self.accept_import(import.config);

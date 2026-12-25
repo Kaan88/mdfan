@@ -29,8 +29,8 @@ jobs:
       # Unit tests only: nothing here opens PawnIO, the Super I/O chip, MSRs or fans.
       - name: Test
         run: cargo test --workspace --no-fail-fast
-      - name: Check tuning device selection with simulated hardware
-        run: python -I tools/test-tuning-devices.py
+      - name: Check the render load's device selection with simulated hardware
+        run: python -I tools/test-load-devices.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       # Also fails when CHANGELOG.md has no notes for the workspace version.

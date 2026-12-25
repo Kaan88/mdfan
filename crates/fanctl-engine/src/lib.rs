@@ -59,6 +59,10 @@ pub struct ChannelCommand {
     /// held graph can still change its output after edits to the minimum.
     /// The daemon compares applied duty against the last hardware command.
     pub write: bool,
+    /// The profile's temperature input is missing or at the critical temperature. The duty is
+    /// full duty then, except for a graph at the critical temperature: its response settings
+    /// still apply. The daemon lets no hold stand in for it.
+    pub failsafe: bool,
 }
 
 /// One tick's results, reused by the engine every tick (no per-tick allocation).
@@ -80,7 +84,9 @@ pub struct TickOutput {
 /// Intel's TjMax and the same value CoolerControl uses for a missing temperature, so every
 /// curve reaches full duty exactly where the emergency path lands.
 /// TODO(verify): confirm 100 °C is also the right failsafe temperature for the GPU core.
-const CRITICAL_TEMP: f64 = 100.0;
+/// The daemon ends a hold at the same temperature, so a held header is back on its curve
+/// where the curve is at full duty.
+pub const CRITICAL_TEMP: f64 = 100.0;
 const MAX_DUTY_VALUE: u8 = 100;
 
 /// One configured profile, prepared for the engine: the curve normalised (sorted, monotonic,
@@ -155,11 +161,16 @@ struct ChannelState {
     start_duty: u8,
     stop_duty: u8,
     start_duration_ms: u32,
-    /// Header output survives curve resets independently of step-limiter history.
-    commanded_on: bool,
-    /// Deadline on the tick clock. The unboosted duty stays separate from the write.
+    /// The fan may be at rest: the next duty above 0% gets its Start. Survives curve resets
+    /// independently of step-limiter history.
+    needs_start: bool,
+    /// Its curve asks for 0% and no floor keeps it on, though steps may still lead down there.
+    stopping: bool,
+    /// Deadline on the tick clock.
     start_until: f64,
-    after_start: Option<u8>,
+    /// The duty after Stop and the floor, without a Start: what the steps go on from. A Start
+    /// changes only `last_written`.
+    settled: Option<u8>,
     /// Present exactly when the profile's function is `Standard`.
     standard: Option<StandardState>,
     threshold: ThresholdState,
@@ -191,9 +202,10 @@ impl ChannelState {
             start_duty,
             stop_duty,
             start_duration_ms,
-            commanded_on: false,
+            needs_start: true,
+            stopping: false,
             start_until: 0.,
-            after_start: None,
+            settled: None,
             standard,
             threshold: ThresholdState::new(),
             latch: LatchState::new(),
@@ -503,14 +515,14 @@ impl Engine {
                     == next.profiles[new_channel.profile_index].config;
             // Applying edits is not a stop. Keep the original deadline for an unchanged
             // boost, but never extend it or reuse the old curve's pending demand.
-            new_channel.commanded_on = old_channel.commanded_on;
+            new_channel.needs_start = old_channel.needs_start;
             let same_start = new_channel.start_duty == old_channel.start_duty
                 && new_channel.start_duration_ms == old_channel.start_duration_ms;
             if same_start {
                 new_channel.start_until = old_channel.start_until;
             }
             if same_profile && same_start && new_channel.stop_duty == old_channel.stop_duty {
-                new_channel.after_start = old_channel.after_start;
+                new_channel.settled = old_channel.settled;
                 new_channel.standard = old_channel.standard.clone();
                 new_channel.threshold = old_channel.threshold.clone();
                 new_channel.latch = old_channel.latch.clone();
@@ -520,12 +532,40 @@ impl Engine {
         *self = next;
     }
 
+    /// This header's fan may be at rest, whatever it was commanded: the next duty above 0% gets
+    /// its Start. For a header taken from the BIOS, and after a write that failed.
+    pub fn restart(&mut self, index: usize) {
+        if let Some(Some(channel)) = self.channels.get_mut(index) { channel.needs_start = true; }
+    }
+
+    /// [`restart`](Self::restart) for a fan that stands still although it is driven. False, and
+    /// nothing changes, when it is driven at its Start or above already, or is to stop anyway.
+    pub fn start_again(&mut self, index: usize) -> bool {
+        let raises = self.channels.get(index).and_then(Option::as_ref).is_some_and(|channel| {
+            !channel.stopping && channel.last_written.is_some_and(|duty| duty > 0 && duty < channel.start_duty)
+        });
+        if raises { self.restart(index); }
+        raises
+    }
+
+    /// Whether this header still has a Start to come, at the next duty that needs one.
+    pub fn start_due(&self, index: usize) -> bool {
+        self.channels.get(index).and_then(Option::as_ref).is_some_and(|channel| channel.needs_start)
+    }
+
     /// Whether this physical header is inside an explicitly timed spin-up window.
     /// Use the same monotonic clock as tick. Legacy one-tick pulses have no grace.
     pub fn starting(&self, index: usize, now_secs: f64) -> bool {
         self.channels.get(index).and_then(Option::as_ref).is_some_and(|channel| {
             channel.start_duty > 0 && channel.start_duration_ms > 0 && now_secs < channel.start_until
         })
+    }
+
+    /// Whether a built-in source (0 the CPU package, 1 the GPU core) counts as missing as of
+    /// the last tick: no reading for longer than the grace, or not back without a gap for
+    /// [`RECOVERY_SECONDS`] yet. Its profiles are at full duty meanwhile.
+    pub fn source_missing(&self, slot: usize) -> bool {
+        self.failsafe.get(slot).copied().unwrap_or(true)
     }
 
     /// The daemon supplies a fresh restricted-worker snapshot before each tick.
@@ -606,47 +646,49 @@ impl Engine {
                     continue;
                 };
                 // Imported control rates belong to the destination, after combining demands.
-                // After a startup pulse, rate-limit from the pre-pulse demand; when starting
-                // from a full stop into >= stop_duty, do not trap the fan below stop_duty.
-                let base = channel.after_start.take().or(channel.last_written);
                 let f = &profile.config.function;
-                let stepped = if let Some(last) = base
+                let stepped = if let Some(last) = channel.settled
                     && !matches!(profile.config.curve, Curve::Linear)
                     && f.step_size_min_decreasing == 1 {
                     let next = duty.clamp(last.saturating_sub(f.step_size_max_decreasing), last.saturating_add(f.step_size_max));
-                    if last == 0 && duty >= channel.stop_duty && next < channel.stop_duty { duty } else { next }
+                    // A step that ends below the stop duty leads back to 0% or the floor, where the
+                    // next one starts again: it would never get past the stop duty.
+                    if next < channel.stop_duty && duty >= channel.stop_duty { duty } else { next }
                 } else { duty };
                 let prev = channel.last_written;
-                let applied = Self::apply_limits(channel, stepped, now_secs);
+                let applied = Self::apply_limits(channel, stepped, duty, now_secs);
                 *out = ChannelCommand {
                     controlled: true, target_duty: Some(f32::from(duty)), applied_duty: Some(applied),
-                    write: prev != Some(applied),
+                    write: prev != Some(applied), failsafe: false,
                 };
             }
         }
         &self.output
     }
 
-    fn apply_limits(channel: &mut ChannelState, duty: u8, now_secs: f64) -> u8 {
+    /// The duty to write for this tick's `duty`, on its way by steps to `target`.
+    fn apply_limits(channel: &mut ChannelState, duty: u8, target: u8, now_secs: f64) -> u8 {
         // The function's step decision, then stop_duty, then the channel's min_duty floor and
         // pump floor, then any startup pulse from a full stop. NOTE(port): CoolerControl has no
         // min-duty floor in the engine (device-side clamping); the function state tracks the
         // pre-floor duty, so these behave like write-time clamps, not like function inputs.
         let requested = if duty < channel.stop_duty { 0 } else { duty };
-        let mut floored = requested.max(channel.min_duty);
-        let starting = !channel.commanded_on && floored > 0;
-        channel.commanded_on = floored > 0;
+        let settled = requested.max(channel.min_duty);
+        channel.settled = Some(settled);
+        // A fan that already stands still on its way to 0% only stopped a little sooner. Its Start
+        // waits for a target that needs it.
+        channel.stopping = channel.min_duty == 0 && target < channel.stop_duty.max(1);
+        let starting = channel.needs_start && settled > 0 && !channel.stopping;
+        channel.needs_start = settled == 0 || (channel.needs_start && !starting);
         if starting {
             channel.start_until = now_secs + f64::from(channel.start_duration_ms) / 1000.;
-        }
-        if floored == 0 {
+        } else if settled == 0 {
             channel.start_until = 0.;
-        } else if (starting || now_secs < channel.start_until) && floored < channel.start_duty {
-            channel.after_start = Some(duty);
-            floored = channel.start_duty;
         }
-        channel.last_written = Some(floored);
-        floored
+        let boosted = settled > 0 && (starting || now_secs < channel.start_until);
+        let written = if boosted { settled.max(channel.start_duty) } else { settled };
+        channel.last_written = Some(written);
+        written
     }
 
     fn fail_safe(channel: &mut ChannelState) -> ChannelCommand {
@@ -660,12 +702,12 @@ impl Engine {
         channel.threshold.last_manual_speeds_set.push_back(MAX_DUTY_VALUE);
         channel.latch.no_duty_set_counter = 0;
         let write = channel.last_written != Some(MAX_DUTY_VALUE);
-        channel.after_start = None;
         channel.start_until = 0.;
-        channel.commanded_on = true;
-        channel.last_written = Some(MAX_DUTY_VALUE);
+        (channel.needs_start, channel.stopping) = (false, false);
+        (channel.settled, channel.last_written) = (Some(MAX_DUTY_VALUE), Some(MAX_DUTY_VALUE));
         ChannelCommand {
             controlled: true, target_duty: Some(100.0), applied_duty: Some(MAX_DUTY_VALUE), write,
+            failsafe: true,
         }
     }
 
@@ -715,25 +757,31 @@ impl Engine {
                 .map(|standard| interpolate_profile(&profile.curve, standard.last_applied_temp)),
         };
         threshold_post_process(&mut channel.threshold, &mut data);
+        // From rest the steps would climb through duties below the stop duty, which all mean 0%:
+        // the fan would rest for as long as that takes. It goes to the stop duty at once.
+        if let (Some(next), Some(target)) = (data.duty, target_duty)
+            && next < channel.stop_duty && target >= channel.stop_duty
+        {
+            data.duty = Some(channel.stop_duty);
+            if let Some(last) = channel.threshold.last_manual_speeds_set.back_mut() { *last = channel.stop_duty; }
+        }
         if let Some(standard) = channel.standard.as_mut() {
             standard_post_process(standard, data.duty);
         }
         latch_end(&mut channel.latch, &mut data);
-        // Restore the latest unboosted duty on expiry even if hysteresis holds.
-        // While waiting, do not trigger extra writes on a skipped tick.
-        if data.duty.is_some() || now_secs >= channel.start_until {
-            data.duty = data.duty.or(channel.after_start.take());
-        }
         // A held graph keeps its last step-limited demand. Reapply the header
         // limits to that demand so a floor edit can start or stop the fan.
         // Feeding back last_written here would keep a boost or an old floor.
+        let (before, boosted) = (channel.last_written, channel.last_written > channel.settled);
         let demand = data.duty.or_else(|| channel.threshold.last_manual_speeds_set.back().copied());
-        let applied = demand.map(|duty| Self::apply_limits(channel, duty, now_secs));
+        let applied = demand.map(|duty| Self::apply_limits(channel, duty, target_duty.unwrap_or(duty), now_secs));
         ChannelCommand {
             controlled: true,
             target_duty: target_duty.map(f32::from),
             applied_duty: applied,
-            write: data.duty.is_some(),
+            // The end of a Start is written even if hysteresis holds the duty.
+            write: data.duty.is_some() || (boosted && applied != before),
+            failsafe: source_value.is_some_and(|temp| temp >= CRITICAL_TEMP),
         }
     }
 }
@@ -936,6 +984,80 @@ mod tests {
         assert_eq!(series(&cfg, &[30.; 4]), [50, 50, 20, 20]);
         cfg.channels[0].min_duty = 60;
         assert_eq!(series(&cfg, &[30.; 3]), [60, 60, 60]);
+    }
+
+    #[test]
+    fn a_start_given_again_never_leaves_a_step_limited_fan_behind() {
+        // Low duty 10% under a Minimum of 30%, then five points more per poll of five seconds.
+        for duration_ms in [0, 2_000, 10_000] {
+            let mut cfg = typed(Curve::Trigger { response: 0, response_down: None }, &[(40., 10), (70., 100)]);
+            let f = &mut cfg.profiles[0].function;
+            (f.step_size_max, f.step_size_min_decreasing, f.step_size_max_decreasing) = (5, 1, 100);
+            let channel = &mut cfg.channels[0];
+            (channel.min_duty, channel.start_duty, channel.start_duration_ms) = (30, 40, duration_ms);
+            let run = |again: Option<usize>| {
+                let mut engine = Engine::new(&cfg);
+                (0..24).map(|i| {
+                    if again == Some(i) { assert!(engine.start_again(0)); }
+                    let temp = if i < 6 { 30. } else { 80. };
+                    engine.tick(5. * i as f64, &Inputs { cpu_package: Some(temp), gpu_core: None }).channels[0].applied_duty.unwrap()
+                }).collect::<Vec<_>>()
+            };
+            let plain = run(None);
+            for at in 4..7 {
+                let again = run(Some(at));
+                assert!(again.iter().zip(&plain).all(|(again, plain)| again >= plain), "{duration_ms} ms, at {at}:\n{again:?}\n{plain:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_mix_of_minimum_stop_start_and_steps_reaches_what_its_curve_asks_for() {
+        // Long enough for steps of one point, and for the longest Start.
+        const PHASES: [(usize, f32); 4] = [(12, 30.), (120, 80.), (120, 30.), (120, 80.)];
+        const FALLING: std::ops::Range<usize> = 132..252;
+        let trigger = Curve::Trigger { response: 0, response_down: None };
+        let mut checked = 0;
+        for (curve, low) in [(Curve::Graph, 0), (Curve::Graph, 25), (trigger.clone(), 0), (trigger, 25)] {
+            for (min_duty, stop_duty) in [0, 20, 50].into_iter().flat_map(|min| [0, 30, 40, 60].map(|stop| (min, stop))) {
+                for (start_duty, start_duration_ms) in [(45, 0), (45, 10_000), (80, 0), (80, 10_000)] {
+                    for (up, down) in [(1, 1), (1, 100), (8, 1), (8, 100), (100, 1), (100, 100)] {
+                        let mut cfg = typed(curve.clone(), &[(40., low), (70., 100)]);
+                        let f = &mut cfg.profiles[0].function;
+                        (f.step_size_min, f.step_size_max, f.step_size_min_decreasing, f.step_size_max_decreasing) = (1, up, 1, down);
+                        let channel = &mut cfg.channels[0];
+                        (channel.min_duty, channel.stop_duty) = (min_duty, stop_duty);
+                        (channel.start_duty, channel.start_duration_ms) = (start_duty, start_duration_ms);
+                        if cfg.validate().is_err() { continue; }
+                        checked += 1;
+                        let what = format!("{curve:?} from {low}%, Minimum {min_duty}, Stop {stop_duty}, Start {start_duty} for {start_duration_ms} ms, steps {up} up and {down} down");
+                        let run = |poke: fn(&mut Engine)| {
+                            let mut engine = Engine::new(&cfg);
+                            let mut out = Vec::new();
+                            for (ticks, temp) in PHASES {
+                                for _ in 0..ticks {
+                                    if out.len() % 7 == 6 { poke(&mut engine); }
+                                    let inputs = Inputs { cpu_package: Some(temp), gpu_core: None };
+                                    out.push(engine.tick(out.len() as f64, &inputs).channels[0].applied_duty.unwrap());
+                                }
+                            }
+                            out
+                        };
+                        let plain = run(|_| {});
+                        let rest = if low < stop_duty { min_duty } else { min_duty.max(low) };
+                        assert_eq!([plain[11], plain[131], plain[251], plain[371]], [rest, 100, rest, 100], "{what}: {plain:?}");
+                        assert!(plain.iter().all(|duty| *duty >= stop_duty || [min_duty, start_duty].contains(duty)), "{what}: {plain:?}");
+                        assert!(plain.windows(2).all(|pair| pair[0] > 0 || pair[1] == 0 || pair[1] >= start_duty), "{what}: {plain:?}");
+                        // A Start given again only ever raises the duty, and never on the way to rest.
+                        for again in [run(|engine| { engine.start_again(0); }), run(|engine| engine.restart(0))] {
+                            assert!(again.iter().zip(&plain).all(|(again, plain)| again >= plain), "{what}:\n{again:?}\n{plain:?}");
+                            if rest == 0 { assert_eq!(again[FALLING], plain[FALLING], "{what}"); }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 500, "{checked} valid configurations");
     }
 
     #[test]
@@ -1854,6 +1976,82 @@ mod tests {
             [0, 40, 20, 0, 0]);
         // A lost sensor overrides stop after the normal three-second grace period.
         assert_eq!(e.tick(8.0, &Inputs { cpu_package: None, gpu_core: None }).channels[0].applied_duty, Some(100));
+    }
+
+    #[test]
+    fn a_graph_starts_a_resting_fan_at_its_stop_duty_and_not_after_the_steps_below_it() {
+        // 2% a tick from 0 would take 18 ticks to a stop duty of 35%.
+        for (min, max) in [(1, 2), (1, 1), (4, 6)] {
+            let mut cfg = typed(Curve::Graph, &[(20., 0), (45., 0), (50., 35), (90., 100)]);
+            cfg.profiles[0].function = Function { step_size_min: min, step_size_max: max, ..Function::default() };
+            (cfg.channels[0].stop_duty, cfg.channels[0].start_duty) = (35, 40);
+            let out = series(&cfg, &[30., 30., 85., 85., 85., 30., 30.]);
+            assert_eq!(&out[..3], [0, 0, 40], "steps of {min} to {max}: {out:?}");
+            assert_eq!((out[3], out[4]), (35 + max, 35 + 2 * max), "then by its steps: {out:?}");
+            assert!(out[5] >= 35 && out[6] < out[4], "down by its steps too: {out:?}");
+            // Below the stop duty it is still off, and without one nothing changes.
+            assert_eq!(series(&cfg, &[30., 49., 49.]), [0, 0, 0]);
+            cfg.channels[0].stop_duty = 0;
+            cfg.channels[0].start_duty = 0;
+            assert_eq!(series(&cfg, &[30., 85., 85.]), [0, max, 2 * max]);
+        }
+    }
+
+    #[test]
+    fn a_generated_silent_graph_starts_when_its_accepted_target_reaches_stop_duty() {
+        use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+        use fanctl_core::calibration::{Calibrations, Fan};
+        use fanctl_core::cooling_map::{GroupMap, LoadMap, Maps, Reading};
+        use fanctl_core::generator;
+
+        let mut calibrations = Calibrations::new(BOARD);
+        calibrations.set(Fan {
+            index: 2, header: BOARD.headers[2].name.into(), max_rpm: 1500, min_duty: 35, min_rpm: 500,
+            stopped_at: Some(34), start_duty: Some(40), start_ms: 2000, table: vec![(100, 1500), (35, 500)], unix_s: 0,
+        });
+        let mut maps = Maps::new(BOARD);
+        maps.set(LoadMap {
+            load: "Render".into(), unix_s: 1, limit_c: 90., groups: vec![GroupMap {
+                name: "Case".into(), headers: vec![2], limited: false,
+                readings: [(100, 65.), (70, 66.), (35, 82.)].map(|(duty, cpu)| Reading {
+                    duty, cpu, gpu: None, rpm: None, settled: true, seconds: 90,
+                }).to_vec(),
+            }],
+        });
+        for period_ms in [500, 1000, 5000] {
+            let mut config = Config::example();
+            config.channels[2].min_duty = 0;
+            config.poll_interval_ms = period_ms;
+            let presets = generator::generate(BOARD, &config, &calibrations, &maps).unwrap();
+            let mut engine = Engine::with_headers(&presets[0].config, Some(BOARD.headers));
+            let period = f64::from(period_ms) / 1000.;
+            let mut started = false;
+            for ms in (0..=120_000).step_by(period_ms as usize) {
+                let cpu = if ms < 30_000 { 35. } else { 70. };
+                let channel = engine.tick(f64::from(ms) / 1000., &Inputs { cpu_package: Some(cpu), gpu_core: None }).channels[2];
+                if started {
+                    assert!(channel.applied_duty.unwrap() >= 35, "poll period {period} s");
+                } else if channel.target_duty.is_some_and(|duty| duty >= 35.) {
+                    assert_eq!(channel.applied_duty, Some(40), "poll period {period} s");
+                    started = true;
+                } else {
+                    assert_eq!(channel.applied_duty, Some(0), "poll period {period} s");
+                }
+            }
+            assert!(started, "poll period {period} s");
+        }
+    }
+
+    #[test]
+    fn a_graph_at_the_critical_temperature_says_so_and_keeps_its_response() {
+        let mut cfg = typed(Curve::Graph, &[(20., 30), (90., 100)]);
+        cfg.profiles[0].function = standard_function(5, 3., false);
+        let mut engine = Engine::new(&cfg);
+        let mut at = |second: f64, cpu: f32| engine.tick(second, &Inputs { cpu_package: Some(cpu), gpu_core: None }).channels[0];
+        assert!(!at(0., 40.).failsafe && !at(1., 99.9).failsafe);
+        let critical = at(2., 100.);
+        assert!(critical.failsafe && critical.applied_duty.unwrap() < 100, "{critical:?}");
+        assert!(!at(3., 99.).failsafe);
     }
 
     #[test]

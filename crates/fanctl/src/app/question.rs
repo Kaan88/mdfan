@@ -1,5 +1,5 @@
-//! The question before something in this window ends a running AI tuning suite. The suite keeps
-//! recording while it is shown, and every way out except "Stop suite" keeps it running.
+//! The question before something in this window ends a run of Tune fans. The run goes on while the
+//! question is shown, and every way out except the Stop button keeps it.
 
 use fanctl_core::fancontrol_import::Import;
 use mdshared_ui::controls::button::{self, Kind, Look};
@@ -11,27 +11,30 @@ use mdshared_ui::overlay::{self, Sheet, SheetOutcome};
 use mdshared_ui::press::{self, Armed};
 
 use super::{FanApp, Message, T, configurations};
-use crate::logic::Page;
 
 /// What the user was about to do.
 pub(super) enum Leave {
     Back,
-    Page(Page),
     Close,
     Import(Box<Import>),
+    /// Apply the pending edits, which a run under the other pages does not survive.
+    Apply,
 }
 
 impl Leave {
     fn text(&self) -> &'static str {
         match self {
-            Self::Back | Self::Page(_) => {
-                "Leaving AI tuning stops the suite, and you would have to run it again. It keeps recording while you decide."
+            Self::Back => {
+                "The load that runs now has to be measured again. Finished loads are kept. You can use other pages without stopping it."
             }
             Self::Close => {
-                "Closing the window stops the suite, and you would have to run it again. You can minimize the window instead."
+                "Closing the window stops it. The load that runs now has to be measured again, and finished loads are kept. You can minimize the window instead."
             }
             Self::Import(_) => {
-                "Using the import opens Curves and stops the suite, and you would have to run it again. It keeps recording while you decide."
+                "The import becomes the active configuration, so it stops. Finished loads are kept. You can import again when it is done."
+            }
+            Self::Apply => {
+                "Applying the edits changes the configuration that is being measured, so it stops. Finished loads are kept. You can apply the edits when it is done."
             }
         }
     }
@@ -66,15 +69,16 @@ impl Question {
         let card = self.sheet.card();
         overlay::draw_dialog_card(p, pal, card);
         let inner = card.inset(24.0);
-        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, "Stop the running suite?", pal.text, inner.w);
+        let stop_label = "Stop";
+        p.text(Face::Semibold, 19.0, inner.x, inner.y + 9.0, "Stop Tune fans?", pal.text, inner.w);
         p.paragraph(Face::Ui, 13.0, inner.x, inner.y + 30.0, inner.w, self.leave.text(), pal.text);
         let y = inner.bottom() - 30.0;
         let keep_w = button::width(p, "Keep running", Kind::Primary);
-        let stop_w = button::width(p, "Stop suite", Kind::Secondary);
+        let stop_w = button::width(p, stop_label, Kind::Secondary);
         let keep = Rect::new(inner.right() - keep_w, y, keep_w, 30.0);
         self.buttons = [keep, Rect::new(keep.x - 8.0 - stop_w, y, stop_w, 30.0)];
         for (target, rect, label, kind) in [
-            (T::LeaveStop, self.buttons[1], "Stop suite", Kind::Secondary),
+            (T::LeaveStop, self.buttons[1], stop_label, Kind::Secondary),
             (T::LeaveKeep, self.buttons[0], "Keep running", Kind::Primary),
         ] {
             app.focus.add_in(self.sheet.scope(), target);
@@ -91,13 +95,14 @@ impl Question {
 }
 
 impl FanApp {
-    /// Asks before `leave` ends a running suite. False when nothing records: go ahead.
+    /// Asks before `leave` ends a run of Tune fans. False when nothing runs: go ahead.
     pub(super) fn ask_to_leave(&mut self, leave: Leave) -> bool {
-        if !self.tuning_recording() {
+        if !self.tuning_fans() {
             return false;
         }
         // The rail may already show the page that was chosen.
-        self.rail.set_selected(configurations::RAIL_ID);
+        let shown = if self.configurations_open() { configurations::RAIL_ID } else { self.page.index() as u32 };
+        self.rail.set_selected(shown);
         if let Some(question) = &mut self.question {
             question.leave = leave;
             return true;
@@ -113,7 +118,7 @@ impl FanApp {
         true
     }
 
-    /// Closes the question. `stop` does what the user was about to do, which ends the suite.
+    /// Closes the question. `stop` does what the user was about to do, which ends the run.
     /// True when that is closing the window.
     pub(super) fn answer_leave(&mut self, stop: bool) -> bool {
         let Some(mut question) = self.question.take() else {
@@ -122,16 +127,22 @@ impl FanApp {
         question.sheet.close(&mut self.focus);
         if stop {
             match question.leave {
-                Leave::Back => self.leave_tuning(),
-                Leave::Page(page) => self.go_to_page(page),
-                Leave::Import(import) => self.accept_import(import.config),
+                Leave::Back => self.leave_tune_fans(),
+                Leave::Import(import) => {
+                    self.stop_tune_fans();
+                    self.accept_import(import.config);
+                }
+                Leave::Apply => {
+                    self.stop_tune_fans();
+                    self.do_apply();
+                }
                 Leave::Close => return true,
             }
         }
         false
     }
 
-    /// The suite ended by itself, so there is nothing left to ask about. An import the user
+    /// The run ended by itself, so there is nothing left to ask about. An import the user
     /// already accepted returns to its review instead of being lost.
     pub(super) fn drop_question(&mut self) {
         let Some(mut question) = self.question.take() else {

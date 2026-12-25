@@ -31,12 +31,24 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     } else {
         format!("{count} headers · {used_count} driven by mdfan")
     };
-    let edge = if app.organizing { l.organize.x } else { l.start_stop.x };
-    let title = if app.start_stop { "Start / Stop" } else { "Fans" };
+    let measuring = app.start_stop && app.measure.open;
+    let edge = [l.use_measured, l.measure, l.measure_all].into_iter().find(|r| r.w > 0.0)
+        .map_or(if app.organizing { l.organize.x } else { l.start_stop.x }, |r| r.x);
+    let title = if measuring { "Measure fans" } else if app.start_stop { "Start / Stop" } else { "Fans" };
+    let sub = if measuring { app.measure_summary() } else { sub };
     ui::heading(p, &pal, l.left, l.head.y + 28.0, title, &sub, edge - 10.0);
     if !app.organizing {
-        button::draw(p, &pal, l.start_stop, if app.start_stop { "Done" } else { "Start / Stop" },
+        button::draw(p, &pal, l.start_stop, if measuring && app.measuring() { "Back" } else if app.start_stop { "Done" } else { "Start / Stop" },
             Kind::Secondary, app.button_look(T::StartStop, l, window_focused));
+    }
+    for (target, rect, label, kind) in [
+        (T::UseMeasured, l.use_measured, "Use measured", Kind::Primary),
+        (T::Measure, l.measure, if app.measuring() { "Running…" } else { "Measure" }, Kind::Secondary),
+        (T::MeasureAll, l.measure_all, if app.measuring() { "Stop" } else { "Measure all" }, Kind::Secondary),
+    ] {
+        if rect.w > 0.0 {
+            button::draw(p, &pal, rect, label, kind, app.button_look(target, l, window_focused));
+        }
     }
     if !app.start_stop {
         button::draw(p, &pal, l.organize, if app.organizing { "Done" } else { "Organize" },
@@ -46,6 +58,10 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
     let cols = l.f_cols;
     ui::card(p, &pal, l.f_card);
     let head_cy = l.f_card.y + 22.0;
+    if measuring {
+        super::measure::draw(app, p, l, window_focused);
+        return;
+    }
     if app.start_stop {
         super::start_stop::draw(app, p, l, caret_on, window_focused);
         return;
@@ -174,7 +190,7 @@ pub(super) fn draw(app: &mut FanApp, p: &mut Painter, l: &Layout, caret_on: bool
                 .status
                 .as_ref()
                 .filter(|_| controlling)
-                .map_or(0, |s| s.channels[i].identify);
+                .map_or(0, |s| s.channels[i].identify_seconds());
             let pending = app.identify_sent[i].is_some();
             let active = seconds > 0 || pending;
             let label = logic::identify_label(seconds, pending);

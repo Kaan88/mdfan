@@ -44,6 +44,12 @@ pub trait StatusSource {
         engine::post(command)
     }
 
+    /// The turn to hold fans, for as long as a measurement of this window runs. `Err` says who
+    /// has it. The demo's engine is its own, so there is nobody to wait for.
+    fn turn(&self) -> Result<Option<fanctl_core::hold::Exclusive>, String> {
+        fanctl_core::hold::Exclusive::take().map(Some)
+    }
+
     /// The engine's durable hand-back record (`HKLM\SOFTWARE\mdfan` `PendingHeaders`): the mask
     /// of headers that may still be under manual control, 0 when none. Read only; any user may
     /// read it. The demo has its own.

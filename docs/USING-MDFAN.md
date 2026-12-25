@@ -16,59 +16,36 @@ The engine reads and writes user configuration and logs on limited-token workers
 
 A valid switch also cancels Identify. An empty file or an incomplete save missing its channel list is refused. Use `channel = []` for an explicitly empty assignment list. For hand editing, save the whole document via atomic replacement and reload it in the window before making further edits. [TOML reference](CONFIG.md)
 
-## AI tuning
+## Tune fans
 
-> AI tuning is hidden for now, so **Configurations** has no button for it. This section describes how it works when shown.
+**Configurations → Tune fans** measures what each fan does for the temperatures while the PC works, and builds **Silent**, **Balanced** and **Cool** configurations from that. Nothing is uploaded and no AI is involved.
 
-Open **Configurations → AI tuning** with a saved configuration the engine has confirmed. Choose **Run suite** once and leave the PC otherwise idle. The window starts and stops each workload automatically. It can be minimized. The top line shows which load is running and about how long is left, counting only the loads that will run. Escape, Back, another page, closing the window and using a Fan Control import ask first: **Keep running** is the default, and the suite keeps recording while the question is open. **Cancel suite** stops at once. Switching configurations from the tray also ends the run, and so does signing out or shutting down, without a question. If the window is in the background when the suite finishes or stops with an error, its taskbar button flashes. Use a normally launched window; workloads refuse elevation.
+1. [Measure the fans](#measuring-fans) first. Tune fans then slows each one as far as it still turns. A fan that was not measured is not slowed below 30%.
+2. Choose the loads and the temperature limit, then **Start**. The page says about how long it takes: roughly an hour for each load with five separate fans. CPU render and GPU render are chosen at first. Rust build and Combined add an hour each. Leave the PC otherwise idle.
+3. Compare the three results and choose **Save** for the ones you want to try. Each becomes a new configuration. The active one stays as it is until you **Switch**.
 
-| Phase | What runs |
+![Tune fans before a run (demo data)](../crates/fanctl/screenshots/tune-fans.png)
+
+| Load | What runs |
 |---|---|
-| Idle | No generated load. Background apps can affect this baseline. |
-| Rust build | Repeated optimized object compilation of a fixed generated Rust library, using the stable x64 MSVC rustup toolchain when installed. No project checkout, package downloads or build scripts. |
-| CPU render | Blender Cycles on CPU, or a built-in parallel Mandelbrot render with no delay between frames if Blender is absent. |
-| GPU render | Blender Cycles on one CUDA device: a textured 1080p scene with frames sized to keep the card busy for about three seconds each. Requires a GPU reading and exactly one NVIDIA device reported by NVML. |
-| Combined | The same scene with both CPU and CUDA enabled, in frames of about 15 seconds. Its **Work** count is therefore coarse, most of all in short measurements. This measures rendering under mixed load. |
+| Rust build | Compiles the same generated code over and over. Needs the stable x64 MSVC Rust toolchain. |
+| CPU render | Blender on all CPU cores, or a built-in renderer without Blender. |
+| GPU render | Blender on the GPU. Needs Blender, a GPU temperature reading and exactly one NVIDIA card. |
+| Combined | Blender on the CPU and the GPU at once, with the same needs. |
 
-mdfan looks for Blender 4.2 or newer in its standard Program Files folder and uses a factory scene in background mode. It uses temporary working folders. Before a run, the window names the chosen loads it will skip because Rust, Blender or a GPU reading is missing. It looks again when you open AI tuning or Options, change the workloads or start a run. Some problems, such as several NVIDIA devices, show only once Blender starts. Missing tools and failed workloads appear as skipped. Windows is kept from sleeping while a suite runs; the display can still turn off. With the default options the full sequence takes about 22 minutes: 60 seconds of warm-up and three minutes of measurement per phase, with 30 seconds between phases. **Work** counts completed compilations, CPU frames, or fixed blocks of 16 samples per pixel for GPU render and Combined, during measurement. Compare it only between runs of the same load. **Duty** averages the commands across assigned headers. **P95** is the temperature at or below which 95% of the observed samples fell. The window samples roughly once per second and can miss brief peaks. **Quiet**, **Audible** and **Loud** are optional noise ratings by ear. Choose the same rating again to clear it.
+mdfan finds Blender 4.2 or newer in its standard Program Files folder. A load that cannot run here says why and is left out. Loads run without administrator rights and refuse to start in a window that has them.
 
-**Options** chooses the suite. The choices are saved for this Windows user and are locked while a suite runs. Hold **−** or **+** to repeat it.
+**What a run does.** Under each load, all fans mdfan controls first run at full speed until the temperatures settle. Then one group of fans at a time is slowed in up to four steps, and mdfan notes where the CPU and the GPU settle at each. Fans in a group are slowed together. A pump stays at 50% or more. The fans run at fixed speeds through [holds](#holding-a-fan), so the engine's rules for a hold apply all the time.
 
-The time presets set only the warm-up, measurement and cooldown. Workloads and stop limits stay as they are. No preset is highlighted when the times match none of them.
+**Temperature limit.** A group is not slowed further once the CPU or the GPU reaches it, 90 °C unless you change it. This is a limit for the measurement only. At 100 °C the engine ends the run and brings the fans to full speed.
 
-| Preset | Warm-up | Measurement | Cooldown | All five phases |
-|---|---|---|---|---|
-| Quick | 30 s | 1 min 30 s | 15 s | About 11 min |
-| Standard | 1 min | 3 min | 30 s | About 22 min |
-| Thorough | 2 min | 5 min | 1 min | About 39 min |
+**During a run** you can use other pages or minimize the window. Back, closing the window, applying edits and using a Fan Control import ask first, and **Keep running** is the default. **Stop** ends the run at once. It also ends when you pause the engine, switch configurations from the tray or restart the engine, and when a temperature reading is lost. The fans go back to their curves and the load ends with the run, also when the window is closed or crashes. Windows is kept from sleeping meanwhile. If the window is in the background when a run ends by itself, its taskbar button flashes.
 
-Quick suits a first look. Large coolers may not reach a steady temperature in that time, so prefer Standard or Thorough for comparing configurations.
+**The results** show, for each configuration, the temperatures and the average fan speed to expect under each load, then which fans help the CPU, the GPU or neither, and why each curve is the way it is. They are predictions from one group of fans at a time, so check a saved configuration under your own load. A fan that helps neither is kept slow until it gets hot. Silent may stop a case fan while the PC is cool if the fan was measured, can start again from rest and has a minimum duty of 0%.
 
-| Option | Default | Range |
-|---|---|---|
-| Rust build, CPU render, GPU render, Combined | On | At least one stays on. Idle always runs as the baseline. |
-| Warm-up | 1 min | 0 to 10 min |
-| Measurement | 3 min | 1 to 15 min |
-| Cooldown | 30 s | 0 to 5 min |
-| CPU stop limit | Off (hardware protection only) | 70 to 105 °C, starting at 95 °C when switched on |
-| GPU stop limit | Off (hardware protection only) | 60 to 95 °C, starting at 85 °C when switched on |
+![Tune fans results with three configurations to save (demo data)](../crates/fanctl/screenshots/tune-fans-results.png)
 
-A load that reaches a stop limit is marked **Stopped at your limit** and gives no result. The suite then cools down and continues:
-
-- The next load starts once the cooldown is over and the reading is below your limit, or at least 5 °C below it if the previous load was stopped.
-- mdfan waits up to 5 minutes for that after the cooldown. It then starts the load if the reading is below the limit at all. Otherwise the remaining loads are marked **Not started: at your limit** and the suite ends.
-- Reaching a limit during Idle ends the suite.
-
-No temperature stops a load unless you set a stop limit. Current CPUs and GPUs throttle themselves near their own limits, and many CPUs are designed to reach 95 °C or more under a full render. A component held at its limit does not get hotter while its throughput falls, so compare **Work** as well as temperatures there. Keep the hardware's own protections enabled. Short measurements can finish without a completed frame on slow hardware, which appears as skipped.
-
-The suite requires a CPU reading even when no curve uses it. It starts only with complete readings: CPU, GPU, derived sensors and RPM where a fan reports it. A derived sensor showing 100 °C that its sources do not explain counts as missing, because the engine uses that value for missing data. While a suite runs, samples without complete readings are dropped. It stops if the gap lasts longer than about 3 seconds, or two missed readings at slow poll intervals, or if too few samples remain. A brief NVIDIA fan control or file sensor warning is treated the same way. Stale readings, an engine restart, a configuration change, a stall or any other engine warning stop the suite at once. The benchmark leaves fan control with the running configuration.
-
-**Run again** keeps the finished results until the new suite completes. Cancelling, leaving, an error or a repeat without enough successful loads brings them back with their noise ratings.
-
-1. After idle and at least one load succeed, choose **Copy AI prompt**. If no curve point can be lowered, or none can change at all, the window and the prompt say so and give the reason. Review the text before sharing it with your chosen assistant. It includes the board model, physical and configured header roles, sensor definitions, fan settings, aggregated temperatures, RPM, duty and activity counts. User-defined names are replaced with IDs or physical header labels. No API key or upload is involved.
-2. Copy the AI's whole reply and choose **Preview reply**. mdfan finds the JSON block in it and refuses a reply that has none or more than one. Copying only the block works too. The limit is 64 KB. Compare **Silent**, **Balanced** and **Cool** side by side. Each change names the fans it affects by your own names; these names are not part of the prompt. An empty alternative means keep the current settings. Ratings are subjective; the app has no microphone or sound-level data.
-3. **Save copy** creates an inactive configuration. Use **Back** twice and **Switch** to test the selected copy. The original remains available for rollback. The proposals can change up to four existing Graph or Linear duty points by at most five percentage points each. Pump and dual-purpose headers, GPU fan curves, inputs to composed curves, zero floors and fans that may stop are excluded. A stop threshold below the header's minimum duty has no effect, so it does not exclude the curve. Points at or above 75 °C can only be raised, and so can a point whose next point is above 75 °C. 0% and 100% points stay fixed. The active configuration, fan assignments, response settings and limits are never edited by the reply.
-4. Keep this window open. Run the suite on the copy under similar ambient conditions. It must use the same workloads and times as the previous run; stop limits may differ. If they do not match, choose **Use previous options**. mdfan also says before running if a tool the previous run used is unavailable. **Previous** shows the source measurements. The next prompt includes both runs and the edits, and requires the same successful workloads. Prefer repeatable improvements at similar throughput. If temperatures rise too much or the difference is within ordinary variation, switch back or keep the better measured copy. Saved configurations persist; measurement history is limited to the current window and its last 12 other rounds.
+Finished loads are kept per board in `cooling-map.json` in the configuration folder. **Show results** builds the configurations from them again without a new run, also after a restart or a change of the active configuration. Measure again after changing fans, the cooler or the case.
 
 ## Fans and Find my fans
 
@@ -108,17 +85,69 @@ Each row corresponds to a physical header. Assign a profile to enable control, e
 
 In **Fans → Start / Stop**, set each assigned header independently, including fans in a group. Select **Done** and **Apply** to save.
 
-- **Start** sets the lowest duty during spin-up when output rises from zero. Set it to zero to disable the boost.
+- **Start** sets the lowest duty during spin-up when output rises from zero. A fan that [stands still](#stall-alerts) while its curve asks for less than Start gets it again. Set it to zero to disable the boost.
 - **Duration** holds that starting floor for up to 10,000 ms, checked at each poll. Zero keeps the original one-poll behavior. A higher curve request takes effect immediately.
 - **Stop** requests zero below the specified duty. The channel minimum and pump protection still apply. Whether the fan stops at 0% depends on the fan and board.
 
 Applying a curve edit while a fan is running does not restart the boost or the stall grace period. An active boost keeps its original deadline. Changing Start or Duration cancels the current boost; the new settings apply on the next start.
 
-If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion.
+If a fan starts and then slows to zero, check the lowest duty at which it keeps spinning. Set Stop high enough to avoid the unreliable range. If it runs steadily there but struggles to start from rest, adjust Start and Duration. Verify sustained RPM after spin-up. A single positive sample can be brief motion. **Measure** finds both duties for you.
+
+## Measuring fans
+
+**Fans → Start / Stop → Measure** finds what each fan does: its top speed, the lowest duty at which it keeps turning and the duty that starts it from rest. The engine must be controlling the fans, and the header needs a profile and a speed signal.
+
+![Measure view with two measured fans and one being measured (demo data)](../crates/fanctl/screenshots/fans-measure.png)
+
+- **Measure** on a row measures that fan. **Measure all** takes every fan that can be measured, one after another. **Stop** ends the run and returns the fan to its curve.
+- A run takes about two minutes. It [holds](#holding-a-fan) the fan at full speed, then lowers the duty ten points at a time and notes the settled speed at each. When a duty stops the fan, the run finds the lowest duty it keeps turning at to one percent, restarting it at full speed after each stop. Then it lets the fan come to rest and raises the duty five points at a time until it turns again. A duty at which the speed does not settle does not count as steady. If there are any just above where the fan stops, the run also finds the highest duty that stops it, which takes up to two minutes more. A speed reading that comes and goes ends the run, because the fan may be turning where it reads zero.
+- A pump is never run below 50%, so it gets no **Starts at**. Neither does a fan that still turns at 0%.
+- Keep the PC idle: the fan's curve is off during its run. The engine's rules for a hold apply. It ends the run on Pause, sleep and exit, when a temperature reading is lost and when one reaches 100 °C. The view then shows the engine's reason, and earlier results stay.
+- The window keeps measuring while you use other pages and stops when it closes. Overview marks the fan **held**. Identify is unavailable during a run.
+
+Results are stored per board in `calibration.json` in the configuration folder and serve every configuration. Measure a fan again after replacing it or changing its control mode in the BIOS.
+
+Back on Start / Stop, **Use measured** appears when a measurement differs from the fields. For each fan with a profile it sets Start to the duty that started the fan and Duration to the time it took. A Minimum above 0% that would let the fan stall is raised to the lowest duty it kept turning at. With a Minimum of 0% the fan may rest: Stop is raised to one percent above the highest duty that stopped it, so it is switched off only where it stood still and gets its Start when the curve asks for more. These are pending edits: **Apply** saves them.
+
+From a terminal, `fanctl-poc calibrate` runs the same measurement without the window. See [Commands](#commands-for-scripts-and-ai-agents).
 
 ## Stall alerts
 
-A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. The zero-RPM timer excludes the configured spin-up interval. Five seconds of valid positive speed or a successful zero-duty command clear an active alert. A lower nonzero command by itself does not clear the warning. Pausing resets monitoring, and the header under Identify is excluded during its test. The alert calls for checking the fan, connection and measured speed. The detector itself makes no corrective duty change.
+A controlled, tach-enabled header gets a 15-second grace period. A zero-RPM sample counts only in confirmed manual mode with sufficient commanded duty both before and after the sample. After that, a commanded duty of at least 30% and valid readings of zero RPM for at least ten seconds raise a tray notification and a log entry. Overview names affected fans, Fans marks the rows **stalled**, and a pump gets a distinct warning. Missing RPM samples interrupt the zero-RPM timer. The zero-RPM timer excludes the configured spin-up interval, except when a fan that stands still gets its Start again. Five seconds of valid positive speed or a successful zero-duty command clear an active alert. A lower nonzero command by itself does not clear the warning. Pausing resets monitoring, and the header under Identify is excluded meanwhile. So is a fan under a [hold](#holding-a-fan) below full speed, which may stop it on purpose. A pump and a fan held at full speed stay watched. The alert calls for checking the fan, connection and measured speed. The alert itself changes no duty. Separately, a fan with a Start duty that has read 0 RPM for five seconds, although its curve asks for a lower speed than Start, gets its Start and Duration again, at most every 30 seconds. With a Minimum of 0% it waits while the curve asks for 0% or less than Stop, as the fan is to stop anyway. This only ever raises the duty, needs a speed signal and leaves a fan under a hold alone. `engine.log` notes it.
+
+## Holding a fan
+
+A hold makes the engine run one header at a fixed duty in place of its curve. [Measure](#measuring-fans) and [Tune fans](#tune-fans) work through holds, and Overview marks a fan under one **held**. To try one, run `fanctl-poc hold <index> <percent>` in a terminal while the engine controls the fans. `fanctl-poc engine` lists the header indices, and `--for <seconds>` sets the length, 30 seconds by default and ten minutes at most. The command needs no administrator rights. It only asks the engine, prints the header's duty, speed and both temperatures at each engine tick, and ends the hold when its time is up or on Ctrl+C. Only one mdfan program can measure or hold fans at a time.
+
+The engine keeps a hold within its own rules, whatever asks for it:
+
+- It holds only a header that has a profile, and only while it controls the fans.
+- A pump stays at 50% or more. The header's own minimum, Start and Stop settings do not apply to a hold.
+- A hold lasts ten seconds unless it is renewed, so it ends by itself when the program that asked for it is closed.
+- Pause, Fan Control, sleep and exit end every hold as the fans go back to the BIOS. If the BIOS cannot take back a fan that was held, the engine runs it at full speed until it can, unless Fan Control is running or the PC goes to sleep. A header that loses its profile loses its hold.
+- Every hold ends when the CPU temperature reading is missing, when the GPU's is missing and the engine had one before, or when either reads 100 °C. After 100 °C, the engine refuses holds and runs previously held headers at full speed whenever it controls them. This lasts until fresh readings show the CPU and any previously seen GPU below 90 °C. A hold also ends when its own header's curve goes to full duty because the curve's temperature input is missing or at 100 °C. The engine's status message then says "Holds ended" with the reason, and its log has a line "hold on <header> ended" for each fan.
+
+The curve keeps working unseen during a hold and takes over when it ends. If the fan then reads 0 RPM, the engine first runs it at full duty for two seconds, or for its Duration when that is longer, unless the curve wants it stopped. While it still reads 0 RPM it gets up to eight seconds more. A fan without a speed reading gets the same restart when it was stopped before the hold or the hold ran it slower than before. A fan held below full speed raises no stall alert. A pump does, and so does any fan held at full speed. Identify on a held header runs as usual and returns to the hold.
+
+## Commands for scripts and AI agents
+
+`fanctl-poc.exe` in the installation folder can do the same work without the window, so a script or an AI agent can measure, try and check on its own. None of these commands needs administrator rights or touches hardware: they ask the running engine, which keeps its rules for a hold, or read and write files in the configuration folder. None of them changes which configuration is active.
+
+| Command | What it does |
+|---|---|
+| `engine` | What the running engine reports: its state, the temperatures and every header with its index |
+| `hold <index> <percent> [--for <seconds>]` | [Holds](#holding-a-fan) a fan and reports what happens |
+| `calibrate <index>` or `calibrate all` | [Measures](#measuring-fans) fans and stores the results |
+| `map <load name> [--limit <°C>]` | Measures the fans under a load, as [Tune fans](#tune-fans) does. Start the load yourself and keep it even until the end; the command never starts one. This also covers loads Tune fans does not have, such as a game or a stress test |
+| `maps` | The stored measurements under load and what each group of fans does |
+| `presets [--save]` | Builds Silent, Balanced and Cool from what is stored. `--save` adds them as new configurations |
+| `validate <file.toml>` | Checks a configuration for this board and lists every problem |
+
+Add `--json` to get one JSON document on standard output, with progress on standard error. It has `schema`, `command`, `ok` and, on failure, `error`. The exit code is 0 only when `ok` is true. `fanctl-poc --help` lists the limits of each argument.
+
+`hold` reports the requested `percent` and the `expected_duty` after the pump minimum. For `hold` and `map`, `released: true` means the engine confirmed curve duty or BIOS control for every header the command held.
+
+Tune fans and `map` share their stored results, so **Show results** in the window includes loads measured from a terminal.
 
 ## Managing curves and sensors
 
@@ -222,7 +251,7 @@ A second launch of the window waits up to three seconds for the existing window 
 
 The engine checks the board identity before opening hardware and verifies chip name and capacity. On the first eligible control tick, assigned fans that need a never-seen GPU reading immediately receive full duty. Other profiles start from their own inputs. During control, a failed reading uses its last good value for up to three seconds. On the next tick after that grace expires, or immediately for a source with no good reading, every assigned fan depending on that source receives full duty. Recovery starts once the source has delivered fresh readings without a gap for three seconds, then follows the profile's normal downward response. The default needs no GPU reading. The GPU worker restricts DLL dependency lookup to System32 and opens NVML from its full System32 path. Before loading `PawnIOLib.dll` the controller checks, without starting any other program, that the DLL and every folder above it have a trusted owner, grant no write, delete or permission rights to other accounts and contain no reparse point. If the DLL fails that check, nothing is controlled and Overview shows **The engine could not read the hardware** with "PawnIO could not be loaded: … can be changed by non-administrators, so mdfan will not load it (…). Reinstall PawnIO into its default Program Files folder". If the check itself cannot run, the message says instead that the permissions "could not be checked". `fanctl-poc` applies the same check. Programs the elevated engine starts itself (schtasks, Windows PowerShell for task registration, Explorer to open the window) start with a cleared environment built from the system: the Windows, system and program folders Windows reports, `ComSpec`, a `PATH` of System32 folders only and, for PowerShell, only its own module folder. Nothing comes from the user's environment. A driver without that NVML installation reports an unavailable GPU.
 
-The engine arms its polling timers before taking any header. A timer failure triggers hand-back and a failed exit. During control, the engine saves each header under the same bus lock as its first write. A firmware takeover starts a new save on reacquisition; the earlier save, and with it the hand-back that clears the header's record, stays until the new save succeeds. If a write fails, the engine immediately attempts to restore the header and clears the cached duty. An unconfirmed restore retains the saved state for retry. It tries to restore automatic mode when an assignment is removed, on Pause, Fan Control detection, tray Exit, a handled panic, uninstall and Windows session end. A paused engine retries failed hand-backs at roughly five-second intervals. It checks for `FanControl.exe` every hardware poll, before a manual write, and again after acquiring the bus lock right before it takes a header. Fan Control can still start after that last check. An incomplete process scan also pauses control. Both cases require a successful scan showing Fan Control absent before automatic resume. A manual pause lasts until resumed. If headers recorded by an earlier process are still unconfirmed when you resume, the engine leaves the pause, makes no manual write, keeps checking and takes control once they are confirmed. Use **Pause** on Overview or **Pause control** in the tray menu to pause again meanwhile. When Overview shows **Header recovery needed**, only the tray offers it. The same works while the engine starts normally: it then takes no fan until you resume. Pause mdfan before launching Fan Control to avoid a handover race. On suspend the engine releases its headers, CPU and pump headers first, retrying failures until one 1.5-second deadline before it acknowledges. A header that still cannot be given back keeps its save and recovery record through sleep and wake, and the status names it. On wake it rebuilds the response and sensor windows and checks for Fan Control before reacquiring. A user pause survives sleep. Repairing a configuration during suspend leaves the headers with firmware until wake.
+The engine arms its polling timers before taking any header. A timer failure triggers hand-back and a failed exit. During control, the engine saves each header under the same bus lock as its first write. A firmware takeover starts a new save on reacquisition; the earlier save, and with it the hand-back that clears the header's record, stays until the new save succeeds. If a write fails, the engine immediately attempts to restore the header and clears the cached duty. An unconfirmed restore retains the saved state for retry. It tries to restore automatic mode when an assignment is removed, on Pause, Fan Control detection, tray Exit, a handled panic, uninstall and Windows session end. A paused engine retries failed hand-backs at roughly five-second intervals. It checks for `FanControl.exe` every hardware poll, before a manual write, and again after acquiring the bus lock right before that write. Fan Control can still start after that last check. An incomplete process scan also pauses control. Both cases require a successful scan showing Fan Control absent before automatic resume. A manual pause lasts until resumed. If headers recorded by an earlier process are still unconfirmed when you resume, the engine leaves the pause, makes no manual write, keeps checking and takes control once they are confirmed. Use **Pause** on Overview or **Pause control** in the tray menu to pause again meanwhile. When Overview shows **Header recovery needed**, only the tray offers it. The same works while the engine starts normally: it then takes no fan until you resume. Pause mdfan before launching Fan Control to avoid a handover race. On suspend the engine releases its headers, CPU and pump headers first, retrying failures until one 1.5-second deadline before it acknowledges. A header that still cannot be given back keeps its save and recovery record through sleep and wake, and the status names it. On wake it rebuilds the response and sensor windows and checks for Fan Control before reacquiring. A user pause survives sleep. Repairing a configuration during suspend leaves the headers with firmware until wake.
 
 **If a fan stays at one duty after exit**, inspect the engine log and use the [recovery steps](../README.md#give-the-fans-back-to-the-bios). Forced termination and failed restore operations can leave manual mode active. The window and engine check the security owner and write permissions on status and history mappings. Overview reports unconfirmed ownership when telemetry is stale or missing. Paused and configuration-unavailable messages claim BIOS control only for headers whose latest mode read is automatic and name the others. A write or hand-back failure is shown even while a refused configuration is also reported. A failed write clears the applied-duty display and raises an error. If its rollback, or a hand-back, also fails, the header shows **Unconfirmed** instead of the mode and PWM sampled before that transaction until the next successful mode read. Stall detection uses RPM sampled in manual mode with sufficient duty before and after the sample. Only missing inputs used by assigned profiles raise a failsafe warning.
 

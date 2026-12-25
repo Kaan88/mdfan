@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fanctl_core::board::BoardIdentity;
 use fanctl_core::configurations::Name;
-use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, SHOW_UPDATE_ARG, SHOW_UPDATE_PROPERTY, WINDOW_EXE};
+use fanctl_core::control::{CONFIG_EDITS_PROPERTY, ENGINE_WINDOW_CLASS, MSG_EXIT, MSG_HOLD, MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, SHOW_UPDATE_ARG, SHOW_UPDATE_PROPERTY, WINDOW_EXE, hold_duty};
 use fanctl_core::status::{EngineState, StatusBlock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
@@ -344,6 +344,7 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
             request(Request::Identify(wparam));
 
         }
+        MSG_HOLD => request(Request::Hold(wparam, hold_duty(lparam))),
         MSG_PAUSE => request(Request::Pause),
         MSG_RESUME => request(Request::Resume),
         MSG_EXIT => quit("stopped by the uninstaller", Stop::Deliberate),
@@ -389,6 +390,19 @@ fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LR
     Some(0)
 }
 
+/// The control tick's watchdog: a due tick runs even if its `WM_TIMER` is late, and so does one
+/// that ends a hold before the next poll.
+fn run_due_tick(hwnd: HWND) {
+    if IN_TICK.get() || SHUT_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = Instant::now();
+    if SCHEDULE.with_borrow(|schedule| schedule.is_due(now)) || DAEMON.with_borrow(|daemon| daemon.as_ref().is_some_and(|daemon| daemon.hold_due(now))) {
+        TIMER_MS.set(0);
+        on_tick(hwnd);
+    }
+}
+
 /// Check the selector independently of the hardware poll interval (which can be five seconds).
 fn on_config_tick(hwnd: HWND) {
     if win::stop_requested() {
@@ -430,11 +444,7 @@ fn on_config_tick(hwnd: HWND) {
             }
         }
     }
-    // The control tick's watchdog: a due tick runs here even if its WM_TIMER is late.
-    if SCHEDULE.with_borrow(|schedule| schedule.is_due(Instant::now())) {
-        TIMER_MS.set(0);
-        on_tick(hwnd);
-    }
+    run_due_tick(hwnd);
     // Last, as in a tick: it may call the shell.
     poll_updates();
 }
@@ -610,7 +620,7 @@ pub fn run() -> ExitCode {
     let taskbar_created = win::register_message("TaskbarCreated");
     TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
     // Not MSG_EXIT: only an elevated process may stop the engine that way.
-    win::allow_messages(hwnd, &[MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, taskbar_created]);
+    win::allow_messages(hwnd, &[MSG_IDENTIFY, MSG_PAUSE, MSG_RESUME, MSG_HOLD, taskbar_created]);
 
     let mut tray = Tray::new(hwnd);
     tray.add("mdfan · starting");
@@ -619,7 +629,9 @@ pub fn run() -> ExitCode {
 
     let outcome = std::panic::catch_unwind(|| {
         start(hwnd);
-        win::message_loop();
+        // Windows makes a timer message only when no other one waits, and any program may post
+        // some to this window. However many it posts, a control tick that is due runs.
+        win::message_loop(|| run_due_tick(hwnd));
     });
     win::kill_timer(hwnd, TICK_TIMER);
     win::kill_timer(hwnd, CONFIG_TIMER);

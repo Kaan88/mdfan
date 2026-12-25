@@ -473,7 +473,7 @@ impl Run {
             (Phase::Kick, Seen::Unsteady) if elapsed < 2 * SETTLE_MAX_MS => Next::Hold(self.duty),
             // Only the highest duty that stops it is still looked for: this one does not, however
             // it turns there.
-            (Phase::Narrow, Seen::Steady(_) | Seen::Unsettled | Seen::Unsteady) if self.steady_found() => {
+            (Phase::Narrow, Seen::Steady(_) | Seen::Unsettled) if self.steady_found() => {
                 self.unsettled = Some(self.duty);
                 self.narrow(false)
             }
@@ -836,6 +836,14 @@ pub(crate) mod tests {
                 assert!(fan.table.iter().all(|(duty, _)| *duty > to) && fan.valid(BOARD), "{fan:?}");
             }
         }
+        // A reading that comes and goes below that is no more to go by than anywhere else.
+        let mut reads = 0;
+        let why = run_over(&mut Sim::new(12, 37), |run, sim, block| match run.duty() {
+            20 if sim.turning => { reads += 1; block.channels[2].rpm = if reads % 2 == 0 { 150 } else { 350 }; }
+            15 => { reads += 1; block.channels[2].rpm = if reads % 2 == 0 { 0 } else { 300 }; }
+            _ => {}
+        }).unwrap_err();
+        assert_eq!(why, "SYS_FAN1 cannot be measured: its speed reading comes and goes at 15%.");
         // At a duty further up it says nothing about where the fan stops.
         let fan = wander(60, 60).unwrap();
         assert_eq!((fan.min_duty, fan.stopped_at), (18, Some(17)), "{fan:?}");

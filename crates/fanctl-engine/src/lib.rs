@@ -548,6 +548,11 @@ impl Engine {
         raises
     }
 
+    /// Whether this header still has a Start to come, at the next duty that needs one.
+    pub fn start_due(&self, index: usize) -> bool {
+        self.channels.get(index).and_then(Option::as_ref).is_some_and(|channel| channel.needs_start)
+    }
+
     /// Whether this physical header is inside an explicitly timed spin-up window.
     /// Use the same monotonic clock as tick. Legacy one-tick pulses have no grace.
     pub fn starting(&self, index: usize, now_secs: f64) -> bool {

@@ -731,9 +731,11 @@ impl<B: Board> Daemon<B> {
             let signal = headers.get(channel).is_some_and(|header| header.has_speed_signal(configured));
             let speed = snapshot.filter(|_| signal).and_then(|snapshot| snapshot.channels[channel].rpm);
             let (unsure, why) = match self.held[channel] {
-                // Its profile was removed: this tick's writes give it back and note what it is owed,
-                // also after a hold that is over by now.
-                Some(_) if !command.controlled => continue,
+                // Its profile was removed: this tick's writes give it back, unless Identify runs on it.
+                Some(_) if !command.controlled => {
+                    self.drop_hold(channel);
+                    continue;
+                }
                 Some(Held::Full { mut wait, hot: before }) => {
                     let started = match &mut wait {
                         Some((look, last)) if now >= *look => {
@@ -1060,8 +1062,7 @@ impl<B: Board> Daemon<B> {
             let command = self.commands[channel];
             let identifying = self.identify.as_ref().is_some_and(|run| run.channel == channel);
             if !command.controlled && !identifying {
-                // Its profile was removed while taken: back to the BIOS. A hold goes with it.
-                self.drop_hold(channel);
+                // Its profile was removed while taken: back to the BIOS.
                 if self.is_taken(channel) {
                     self.release(channel, now);
                 }
@@ -1159,6 +1160,10 @@ impl<B: Board> Daemon<B> {
             // The curve takes a driven fan to turn. One that stands still, for whatever reason,
             // needs its Start again: this can only raise its duty.
             watch.starting &= rpm.is_none_or(|rpm| rpm == 0);
+            // A Start waits while the curve asks for 0%: both times count from when it is given.
+            if watch.starting && self.engine.start_due(channel) {
+                (watch.started_at, watch.still) = (Some(now), None);
+            }
             let still = rpm == Some(0) && duty > 0 && !starting && self.held[channel].is_none() && identifying != Some(channel);
             if watch.wants_start(now, still) && self.engine.start_again(channel) {
                 let before = watch.started_at.replace(now);
@@ -3572,6 +3577,28 @@ mod tests {
     }
 
     #[test]
+    fn identify_does_not_keep_the_hold_of_a_header_without_a_profile() {
+        let (mut run, _) = steady();
+        hold(&mut run, 2, Some(0));
+        run.tick();
+        let mut without = Config::example();
+        without.channels.retain(|channel| channel.index != 2);
+        run.daemon.apply_config(Ok((without, 7, Name::default())));
+        let now = run.now();
+        run.daemon.request(Request::Identify(2), now);
+        hold(&mut run, 2, None);
+        run.tick();
+        assert_eq!(run.daemon.last_raw[2], Some(255), "identify runs");
+        assert!(!run.daemon.hold_due(run.now()), "nothing is left to end");
+        // The fan is still owed its full speed when it cannot be given back.
+        run.board().fail_restores = true;
+        run.ops();
+        run.ticks(8);
+        let raws = writes(&mut run, 2);
+        assert!(!raws.is_empty() && raws.iter().all(|raw| *raw == 255), "{raws:?}");
+    }
+
+    #[test]
     fn a_missing_reading_does_not_pass_for_a_fan_that_turns() {
         let (mut run, curve) = steady();
         hold(&mut run, 2, Some(0));
@@ -3668,6 +3695,25 @@ mod tests {
             run.ticks(30);
             let raws = writes(&mut run, 2);
             assert!(raws.last() == Some(&0) && !raws.contains(&percent_to_raw(40)), "after {falls_after}: {raws:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_that_had_to_wait_is_not_followed_by_another_at_once() {
+        // The curve turns to 0% just after the Start is due and back before it gets there.
+        for falls_after in 0..12 {
+            let mut run = Run::with_config(on_trigger(0, 35, 1), warm());
+            run.board().cpu = Some(60.0);
+            run.ticks(20);
+            run.board().stopped = 1 << 2;
+            run.ticks(falls_after);
+            run.board().cpu = Some(40.0);
+            run.ticks(29);
+            run.board().cpu = Some(60.0);
+            writes(&mut run, 2);
+            let given: Vec<usize> = (0..70).filter(|_| { run.tick(); writes(&mut run, 2).contains(&percent_to_raw(40)) }).collect();
+            assert!((2..=3).contains(&given.len()), "after {falls_after}: {given:?}");
+            assert!(given.windows(2).all(|pair| pair[1] - pair[0] >= 30), "after {falls_after}: {given:?}");
         }
     }
 

@@ -174,8 +174,6 @@ impl Bench {
 pub(crate) fn tune_fans_shots(mut render: impl FnMut(&mut FanApp, &str)) {
     let mut bench = Bench::at("shots", crate::logic::unix_now_ms());
     render(&mut bench.app, "tune-fans");
-    bench.go(FansAction::Load(0));
-    bench.go(FansAction::Load(3));
     bench.go(FansAction::Start);
     bench.ticks(400);
     render(&mut bench.app, "tune-fans-running");
@@ -195,8 +193,9 @@ pub(crate) fn tune_fans_shots(mut render: impl FnMut(&mut FanApp, &str)) {
 fn a_whole_run_maps_every_load_and_offers_three_configurations_to_save() {
     let mut bench = Bench::new("whole");
     bench.draw();
-    // Two loads are enough.
-    bench.go(FansAction::Load(0));
+    // One load for the CPU and one for the GPU, until the user chooses others.
+    bench.go(FansAction::Load(3));
+    assert_eq!(bench.app.chosen_loads().collect::<Vec<_>>(), [1, 2, 3]);
     bench.go(FansAction::Load(3));
     let loads: Vec<usize> = bench.app.chosen_loads().collect();
     assert_eq!(loads, [1, 2]);

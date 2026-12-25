@@ -336,7 +336,7 @@ mod tests {
         assert!(unelevated());
         let mut failed = Vec::new();
         let mut tasks = find_tools()
-            .plan(true, &Tuning::default())
+            .plan(true, &Tuning { rust_build: true, combined: true, ..Tuning::default() })
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();

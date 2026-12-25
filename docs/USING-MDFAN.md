@@ -21,7 +21,7 @@ A valid switch also cancels Identify. An empty file or an incomplete save missin
 **Configurations → Tune fans** measures what each fan does for the temperatures while the PC works, and builds **Silent**, **Balanced** and **Cool** configurations from that. Nothing is uploaded and no AI is involved.
 
 1. [Measure the fans](#measuring-fans) first. Tune fans then slows each one as far as it still turns. A fan that was not measured is not slowed below 30%.
-2. Choose the loads and the temperature limit, then **Start**. The page says about how long it takes: roughly an hour for each load with five separate fans. Choose fewer loads for a shorter run, and leave the PC otherwise idle.
+2. Choose the loads and the temperature limit, then **Start**. The page says about how long it takes: roughly an hour for each load with five separate fans. CPU render and GPU render are chosen at first. Rust build and Combined add an hour each. Leave the PC otherwise idle.
 3. Compare the three results and choose **Save** for the ones you want to try. Each becomes a new configuration. The active one stays as it is until you **Switch**.
 
 ![Tune fans before a run (demo data)](../crates/fanctl/screenshots/tune-fans.png)

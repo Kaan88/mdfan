@@ -32,13 +32,13 @@ pub struct Preferences {
     /// The version that check found, empty for none, and the one the tray announced last.
     available_update: String,
     announced_update: String,
-    /// A TOML table, so it stays after every plain value.
-    #[serde(deserialize_with = "tuning_or_default")]
+    /// A TOML table, so it stays after every plain value. Not `tuning`, where 0.4.0 and 0.5.0
+    /// kept the choices for AI tuning: they were made for runs of minutes, not hours.
+    #[serde(rename = "tune_fans", deserialize_with = "tuning_or_default")]
     pub tuning: Tuning,
 }
 
-/// What Tune fans runs. A file from before it also has the options of AI tuning in this table,
-/// which are left out.
+/// What Tune fans runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Tuning {
@@ -55,11 +55,12 @@ pub const STEP_LIMITS: (u16, u16) = (70, 99);
 
 impl Default for Tuning {
     fn default() -> Self {
+        // One load that heats the CPU and one that heats the GPU. Each takes about an hour.
         Self {
-            rust_build: true,
+            rust_build: false,
             cpu_render: true,
             gpu_render: true,
-            combined: true,
+            combined: false,
             step_limit_c: fanctl_core::cooling_map::DEFAULT_LIMIT_C as u16,
         }
     }
@@ -302,7 +303,7 @@ mod tests {
             last_tray_check: 1_700_000_001,
             available_update: "1.2.3".into(),
             announced_update: "1.2.2".into(),
-            tuning: Tuning { combined: false, step_limit_c: 85, ..Tuning::default() },
+            tuning: Tuning { combined: true, step_limit_c: 85, ..Tuning::default() },
         };
         let text = toml::to_string(&prefs).unwrap();
         // Backslashes in the window place are written as a literal string.
@@ -312,7 +313,7 @@ mod tests {
              place = 'x=10.00;y=20.00;w=800.00;h=600.00;max=0;scale=1.0000;mon=\\\\.\\DISPLAY1'\nshown_update_failure = \"a1\"\n\
              shown_pawnio_report = \"b2\"\nshown_relaunch_failure = \"c3\"\n\
              last_tray_check = 1700000001\navailable_update = \"1.2.3\"\nannounced_update = \"1.2.2\"\n\n\
-             [tuning]\nrust_build = true\ncpu_render = true\ngpu_render = true\ncombined = false\n\
+             [tune_fans]\nrust_build = false\ncpu_render = true\ngpu_render = true\ncombined = true\n\
              step_limit_c = 85\n"
         );
         let back: Preferences = toml::from_str(&text).unwrap();
@@ -323,15 +324,14 @@ mod tests {
     fn tuning_options_have_defaults_and_hand_edits_stay_in_range() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window.toml");
-        // A file from 0.4.0 has no table.
         fs::write(&path, "backdrop = \"mica\"\n").unwrap();
-        assert_eq!(Preferences::load(&path).tuning, Tuning::default());
-        // One from 0.5.0 has the times and stop limits of AI tuning, whatever they are.
-        let text = "backdrop = \"mica\"\n[tuning]\nrust_build = true\ncpu_render = false\ngpu_render = true\ncombined = false\n\
+        assert_eq!(Preferences::load(&path).tuning.loads(), [false, true, true, false]);
+        // The choices a 0.5.0 file has for AI tuning do not count here.
+        let text = "backdrop = \"mica\"\n[tuning]\nrust_build = true\ncpu_render = true\ngpu_render = true\ncombined = true\n\
              warmup_seconds = 70000\nmeasure_seconds = 180\ncooldown_seconds = 30\ncpu_limit_c = 95\ngpu_limit_c = 0\n";
         fs::write(&path, text).unwrap();
-        assert_eq!(Preferences::load(&path).tuning.loads(), [true, false, true, false]);
-        fs::write(&path, "[tuning]\nrust_build = false\ncpu_render = false\ngpu_render = false\ncombined = false\nstep_limit_c = 20\n").unwrap();
+        assert_eq!((Preferences::load(&path).tuning, Preferences::load(&path).backdrop), (Tuning::default(), Backdrop::Mica));
+        fs::write(&path, "[tune_fans]\nrust_build = false\ncpu_render = false\ngpu_render = false\ncombined = false\nstep_limit_c = 20\n").unwrap();
         let tuning = Preferences::load(&path).tuning;
         assert_eq!((tuning.loads(), tuning.step_limit_c), ([false, true, false, false], STEP_LIMITS.0));
         assert_eq!(tuning.toggled(1), None, "one load stays");
@@ -343,11 +343,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window.toml");
         for bad in [
-            "[tuning]\nstep_limit_c = 70000\n",
-            "[tuning]\nstep_limit_c = -1\n",
-            "[tuning]\nstep_limit_c = 99999999999999999999\n",
-            "[tuning]\nrust_build = \"no\"\n",
-            "tuning = 3\n",
+            "[tune_fans]\nstep_limit_c = 70000\n",
+            "[tune_fans]\nstep_limit_c = -1\n",
+            "[tune_fans]\nstep_limit_c = 99999999999999999999\n",
+            "[tune_fans]\nrust_build = \"no\"\n",
+            "tune_fans = 3\n",
         ] {
             fs::write(&path, format!("backdrop = \"mica\"\nautomatic_updates = false\nshown_update_failure = \"a1\"\n{bad}")).unwrap();
             let prefs = Preferences::load(&path);

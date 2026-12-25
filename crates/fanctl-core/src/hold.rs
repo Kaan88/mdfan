@@ -65,12 +65,13 @@ pub(crate) struct Feed {
     tick: Option<u64>,
     unix_ms: u64,
     ms: u64,
+    missed: bool,
     origin: RunOrigin,
 }
 
 impl Feed {
     pub fn new(origin: RunOrigin) -> Self {
-        Self { tick: None, unix_ms: 0, ms: 0, origin }
+        Self { tick: None, unix_ms: 0, ms: 0, missed: false, origin }
     }
 
     /// Takes one block. False for a tick already seen.
@@ -78,12 +79,19 @@ impl Feed {
         if self.tick == Some(block.tick) {
             return false;
         }
-        if self.tick.is_some() {
+        if let Some(last) = self.tick {
             self.ms += block.unix_ms.saturating_sub(self.unix_ms).min(TICK_MAX_MS);
+            self.missed = block.tick != last.wrapping_add(1);
         }
         self.tick = Some(block.tick);
         self.unix_ms = block.unix_ms;
         true
+    }
+
+    /// Whether the engine ticked unseen just before the last block: it can poll faster than
+    /// the status is read.
+    pub fn missed(&self) -> bool {
+        self.missed
     }
 
     /// The run's own time in milliseconds, from 0.

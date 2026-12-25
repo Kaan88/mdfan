@@ -147,6 +147,10 @@ pub struct Run {
     duty: u8,
     /// The duty [`Phase::Start`] goes on from when the fan had to rest again.
     from: Option<u8>,
+    /// The fan may have turned before this starting duty was on, and the last duty that was
+    /// tried again from rest for that.
+    doubt: bool,
+    retried: Option<u8>,
     feed: Feed,
     /// When this duty was first waited for, and when the status first showed it applied.
     asked_ms: Option<u64>,
@@ -177,6 +181,8 @@ impl Run {
             phase: Phase::Down,
             duty: 100,
             from: None,
+            doubt: false,
+            retried: None,
             feed: Feed::new(origin),
             asked_ms: None,
             applied_ms: None,
@@ -321,6 +327,8 @@ impl Run {
         let Some(applied) = self.applied_ms else {
             // The engine reads the speed before it writes the duty: this one belongs to the last.
             self.applied_ms = Some(now);
+            // A tick missed on the way here can hide a failed write that let the BIOS start it.
+            self.doubt = channel.rpm > 0 || self.feed.missed();
             return Next::Hold(self.duty);
         };
         if channel.rpm_valid != 1 {
@@ -342,6 +350,11 @@ impl Run {
         match (self.phase, self.seen(elapsed)) {
             (Phase::Start, _) => {
                 if self.tail(2).is_some_and(|tail| tail.iter().all(|rpm| *rpm > 0)) {
+                    if self.doubt && self.retried != Some(self.duty) {
+                        self.retried = Some(self.duty);
+                        self.from = Some(self.duty);
+                        return self.go(Phase::Rest, 0);
+                    }
                     self.done(Some((self.duty, elapsed)))
                 } else if elapsed >= START_MS && self.count >= 2 && (channel.rpm == 0 || elapsed >= 2 * START_MS) {
                     // A fan that has just begun to turn gets one more reading.
@@ -442,15 +455,19 @@ impl Calibrations {
         self.fans.iter().find(|fan| usize::from(fan.index) == index)
     }
 
-    /// Stores `fan` in place of an earlier calibration of its header, among the calibrations as
-    /// they are now: another program may have stored one meanwhile. A file that cannot be read
-    /// is left alone.
-    pub fn store(root: &Path, board: &BoardDescription, fan: Fan) -> io::Result<Self> {
+    /// Stores what `change` makes of the calibrations as they are now: another program may have
+    /// stored one meanwhile. A file that cannot be read is left alone.
+    pub fn update(root: &Path, board: &BoardDescription, change: impl FnOnce(&mut Self)) -> io::Result<Self> {
         let _lock = crate::configurations::lock_measurements(root)?;
         let mut stored = Self::load(root, board)?;
-        stored.set(fan);
+        change(&mut stored);
         stored.save(root)?;
         Ok(stored)
+    }
+
+    /// Stores `fan` in place of an earlier calibration of its header.
+    pub fn store(root: &Path, board: &BoardDescription, fan: Fan) -> io::Result<Self> {
+        Self::update(root, board, |stored| stored.set(fan))
     }
 
     /// Puts `fan` in place of an earlier calibration of its header.
@@ -679,6 +696,31 @@ pub(crate) mod tests {
         }).unwrap();
         assert!(failed_write);
         assert_eq!(fan.start_duty, Some(45));
+    }
+
+    #[test]
+    fn a_failed_start_write_between_two_readings_does_not_pass_for_a_start() {
+        // The engine polls twice as often as the window reads: the run sees every second tick.
+        for fails in [false, true] {
+            let mut sim = Sim { poll_ms: 500, ..Sim::new(33, 43) };
+            let mut run = planned_run(2, header(2), None).unwrap();
+            let mut failed = false;
+            let fan = loop {
+                sim.step(run.duty());
+                if fails && !failed && run.phase == Phase::Start {
+                    failed = true;
+                    // This write failed: the BIOS spins the fan up until the next one.
+                    sim.duty = 100;
+                }
+                let block = sim.step(run.duty());
+                match run.tick(&block) {
+                    Next::Hold(_) => assert!(sim.tick < 2000, "the run never ended"),
+                    Next::Done(fan) => break fan,
+                    over => panic!("{over:?}"),
+                }
+            };
+            assert_eq!((fan.min_duty, fan.start_duty, failed), (35, Some(45), fails), "{:?}", sim.asked);
+        }
     }
 
     #[test]

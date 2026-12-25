@@ -90,17 +90,12 @@ pub(super) enum Row<'a> {
     NotMeasured,
 }
 
-impl Measure {
-    /// Shows what the file could not take beside what it has, until the file has a newer one.
-    fn keep_unsaved(&mut self, board: &str) {
-        let stored = &mut self.stored;
-        self.unsaved.retain(|(name, fan)| {
-            let kept = *name != board || stored.fan(usize::from(fan.index)).is_none_or(|other| other.unix_s <= fan.unix_s);
-            if kept && *name == board {
-                stored.set(fan.clone());
-            }
-            kept
-        });
+/// Puts the results of `board` that were never stored beside `stored`, unless it has a newer one.
+fn add_unsaved(stored: &mut Calibrations, unsaved: &[(&'static str, Fan)], board: &str) {
+    for (_, fan) in unsaved.iter().filter(|(name, _)| *name == board) {
+        if stored.fan(usize::from(fan.index)).is_none_or(|other| other.unix_s <= fan.unix_s) {
+            stored.set(fan.clone());
+        }
     }
 }
 
@@ -125,7 +120,7 @@ impl FanApp {
                     self.measure.note = Some(format!("The stored measurements could not be read: {error}"));
                     Calibrations::new(board)
                 });
-                self.measure.keep_unsaved(board.name);
+                add_unsaved(&mut self.measure.stored, &self.measure.unsaved, board.name);
             }
             None if self.measure.board == Some(board.name) => {}
             None => self.measure.stored = Calibrations::new(board),
@@ -152,20 +147,21 @@ impl FanApp {
         };
         let measure = &mut self.measure;
         measure.unsaved.retain(|(name, other)| (*name, other.index) != (board.name, fan.index));
-        measure.unsaved.push((board.name, fan));
-        for (name, fan) in std::mem::take(&mut measure.unsaved) {
-            if name == board.name {
-                match Calibrations::store(&root, board, fan.clone()) {
-                    Ok(stored) => {
-                        measure.stored = stored;
-                        continue;
-                    }
-                    Err(error) => measure.note = Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}")),
-                }
+        let stored = Calibrations::update(&root, board, |stored| {
+            add_unsaved(stored, &measure.unsaved, board.name);
+            stored.set(fan.clone());
+        });
+        match stored {
+            Ok(stored) => {
+                measure.stored = stored;
+                measure.unsaved.retain(|(name, _)| *name != board.name);
             }
-            measure.unsaved.push((name, fan));
+            Err(error) => {
+                measure.stored.set(fan.clone());
+                measure.unsaved.push((board.name, fan));
+                measure.note = Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}"));
+            }
         }
-        measure.keep_unsaved(board.name);
     }
 
     /// Why header `i` cannot be measured at all; `None` when it can, once the engine controls
@@ -717,6 +713,31 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         bench.app.load_measured();
         assert_eq!(bench.app.measure_row(2), Row::NotMeasured);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_measurement_that_was_never_stored_does_not_replace_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("mdfan-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(fanctl_core::calibration::FILE);
+        std::fs::write(&file, "not json").unwrap();
+        let mut bench = Bench::new();
+        bench.app.measure.root = Some(dir.clone());
+        bench.app.measure_action(T::MeasureFan(2), bench.now());
+        bench.run_to_end();
+        let unsaved = bench.app.calibrations().fan(2).unwrap().clone();
+        // The view stays open while a terminal measures the same fan again.
+        std::fs::remove_file(&file).unwrap();
+        let newer = Fan { unix_s: unsaved.unix_s + 1, ..unsaved };
+        Calibrations::store(&dir, BOARD, newer.clone()).unwrap();
+        bench.app.measure_action(T::MeasureFan(0), bench.now());
+        bench.run_to_end();
+        let stored = Calibrations::load(&dir, BOARD).unwrap();
+        assert!(stored.fan(0).is_some());
+        assert_eq!(stored.fan(2), Some(&newer));
+        assert_eq!(bench.app.calibrations(), &stored, "the view shows what the file has");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

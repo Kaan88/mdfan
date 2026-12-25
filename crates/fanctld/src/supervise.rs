@@ -196,6 +196,9 @@ pub fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
     fn name(which: &str) -> String {
         format!("Local\\mdfan-supervise-{}-{which}", std::process::id())
     }
@@ -279,6 +282,8 @@ mod tests {
             ("RD", -1073741819, Outcome::Done),
         ] {
             let mut cmd = Command::new(crate::win::system_dir().unwrap().join("cmd.exe"));
+            // The engine has no console, not even in its tests: cmd would open a window of its own.
+            cmd.creation_flags(CREATE_NO_WINDOW);
             cmd.args([
                 "/d",
                 "/c",

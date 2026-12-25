@@ -761,3 +761,27 @@ fn small_cpu_rises_count_even_when_case_fans_help_the_gpu_more() {
         assert_eq!(curve_at(config, 2, 45.), 30.0);
     }
 }
+
+#[test]
+fn a_load_beyond_the_end_of_a_curve_does_not_speed_up_a_cooler_one() {
+    // The curve follows the hotter of both and ends at 88 °C, below the CPU load.
+    let mut maps = maps(vec![
+        ("CPU render", vec![group("Case", &[2], &[(100, 89., 40.), (70, 92.5, 40.), (30, 94.5, 40.)])]),
+        ("GPU render", vec![group("Case", &[2], &[(100, 50., 81.), (40, 50., 85.), (30, 50., 86.)])]),
+    ]);
+    for mut load in maps.loads().to_vec() {
+        load.limit_c = 95.0;
+        maps.set(load);
+    }
+    let presets = generate(BOARD, &Config::example(), &Calibrations::new(BOARD), &maps).unwrap();
+    check(&Config::example(), &Calibrations::new(BOARD), &maps, &presets);
+    let duty = curve_at(&presets[0].config, 2, 85.0);
+    assert!(duty <= 45.0, "{duty}% at 85 °C, where 40% was enough");
+}
+
+#[test]
+fn the_note_points_to_measure_on_start_stop() {
+    let maps = maps(vec![("Render", vec![group("Case", &[2], &[(100, 70., 40.), (30, 73., 40.)])])]);
+    let presets = generate(BOARD, &Config::example(), &Calibrations::new(BOARD), &maps).unwrap();
+    assert!(presets[0].notes.iter().any(|note| note.contains("At least one of these fans was not measured in Fans → Start / Stop → Measure.")));
+}

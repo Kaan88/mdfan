@@ -10,17 +10,18 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use fanctl_core::board::BoardDescription;
-use fanctl_core::config::CHANNEL_COUNT;
+use fanctl_core::board::{BoardDescription, Header, HeaderRole};
+use fanctl_core::config::{CHANNEL_COUNT, Channel};
 use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, HOLD_SECONDS, MSG_HOLD};
 use fanctl_core::hold::{Exclusive, Renewal, applied, ended, refusal};
 use fanctl_core::section_security::latest_status;
-use fanctl_core::status::StatusBlock;
+use fanctl_core::status::{ChannelStatus, StatusBlock};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::CTRL_C_PRESSED;
+use crate::engine::running;
 use crate::report::{Answer, Out, degrees, tenth};
 
 /// Default `--for` duration of `hold` (seconds).
@@ -34,6 +35,8 @@ const TAKEN_WITHIN: Duration = Duration::from_secs(HOLD_SECONDS as u64);
 const FOLLOW_END: Duration = Duration::from_secs(12);
 /// No status for this long: the engine is gone.
 const STATUS_WITHIN: Duration = Duration::from_secs(8);
+/// How long a command waits for its first status from the engine.
+pub const FIRST_STATUS: Duration = STATUS_WITHIN;
 /// A status that stays the same for this long, three of the longest poll intervals: the engine
 /// hangs, or it is gone and the window still keeps its last status readable.
 const TICK_WITHIN: Duration = Duration::from_secs(15);
@@ -46,7 +49,7 @@ pub struct Session {
     window: HWND,
     want: [Option<u8>; CHANNEL_COUNT],
     renewals: [Renewal; CHANNEL_COUNT],
-    tick: Option<u64>,
+    tick: Option<(u32, u64)>,
     status_at: Instant,
     tick_at: Instant,
 }
@@ -123,8 +126,9 @@ impl Session {
             match latest_status() {
                 Some(block) => {
                     self.status_at = now;
-                    if self.tick != Some(block.tick) {
-                        self.tick = Some(block.tick);
+                    let tick = (block.pid, block.tick);
+                    if self.tick != Some(tick) {
+                        self.tick = Some(tick);
                         self.tick_at = now;
                         return Ok(Some(block));
                     }
@@ -141,19 +145,23 @@ impl Session {
         }
     }
 
-    /// After ending holds: waits until the engine reports none of `indices` held any more, a
-    /// restart at full duty included. Calls `each` with every tick seen. False when it took
-    /// too long.
-    pub fn released(&mut self, indices: &[usize], mut each: impl FnMut(&StatusBlock)) -> bool {
+    /// Waits until each header is back on its curve or confirmed on BIOS control. Calls
+    /// `each` with every tick and returns the block that confirmed the hand-back, if any.
+    pub fn released(&mut self, indices: &[usize], mut each: impl FnMut(&StatusBlock)) -> Option<StatusBlock> {
         let until = Instant::now() + FOLLOW_END;
         while let Ok(Some(block)) = self.next_tick(Some(until)) {
             each(&block);
-            if indices.iter().all(|&index| !block.channels[index].held() && !block.channels[index].after_hold()) {
-                return true;
+            if indices.iter().all(|&index| returned(&block.channels[index])) {
+                return Some(block);
             }
         }
-        false
+        None
     }
+}
+
+fn returned(channel: &ChannelStatus) -> bool {
+    !channel.held() && !channel.after_hold() && channel.identify_seconds() == 0
+        && (channel.applied_duty.is_finite() || channel.manual == 0)
 }
 
 impl Drop for Session {
@@ -210,7 +218,9 @@ pub fn line(seconds: u64, header: &str, block: &StatusBlock, index: usize) -> St
         (_, seconds) if seconds > 0 => "identify",
         (true, _) => "held",
         _ if channel.after_hold() => "restart",
-        _ => "curve",
+        _ if channel.applied_duty.is_finite() => "curve",
+        _ if channel.manual == 0 => "BIOS",
+        _ => "unknown",
     };
     let rpm = if channel.rpm_valid == 1 { channel.rpm.to_string() } else { "-".into() };
     format!(
@@ -236,7 +246,7 @@ fn reading(block: &StatusBlock, index: usize) -> Value {
 
 /// What to say when the engine was asked to end a hold and does not show that it did.
 pub fn unconfirmed(header: &str) -> String {
-    format!("the engine does not confirm that {header} is back on its curve. A hold that is not renewed ends within {HOLD_SECONDS} s by itself.")
+    format!("the engine did not confirm curve or BIOS control for {header}. A hold that is not renewed ends within {HOLD_SECONDS} s by itself.")
 }
 
 /// `hold`: post, renew, report, end.
@@ -244,9 +254,18 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     let HoldRequest { index, percent, seconds } = request;
     let header = board.headers[index];
     let mut session = Session::open()?;
+    let config = if header.role == HeaderRole::FanOrPump && percent < header.min_duty() {
+        let block = session.next_tick(Some(Instant::now() + FIRST_STATUS))?
+            .ok_or("the engine published no status in time.")?;
+        Some(running(board, &block)?.1)
+    } else {
+        None
+    };
+    let channel = config.as_ref().and_then(|config| config.channels.iter().find(|channel| usize::from(channel.index) == index));
+    let expected = expected_duty(header, channel, percent);
     out.line(format!("Asking the mdfan engine to hold {} (index {index}) at {percent}% for {seconds} s. Ctrl+C ends it.", header.name));
-    if percent < header.min_duty() {
-        out.line(format!("{} can drive a pump: the engine keeps a pump at {}% or more.", header.name, header.min_duty()));
+    if expected > percent {
+        out.line(format!("The engine applies the pump minimum of {expected}%."));
     }
     session.set(index, Some(percent))?;
     let started = Instant::now();
@@ -262,7 +281,7 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
             };
         };
         out.line(line(started.elapsed().as_secs(), header.name, &block, index));
-        if applied(&block, index, percent) {
+        if applied(&block, index, expected) {
             last_held = Some(reading(&block, index));
             if !taken {
                 taken = true;
@@ -280,17 +299,21 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     if taken && outcome.is_ok() {
         // Ctrl+C ended the hold, not the wish to see it end.
         CTRL_C_PRESSED.store(false, Ordering::Relaxed);
-        let over = asked.is_ok() && session.released(&[index], |block| out.line(line(started.elapsed().as_secs(), header.name, block, index)));
-        if over {
-            out.line(format!("{} is back on its curve.", header.name));
+        let over = asked.ok().and_then(|()| session.released(&[index], |block| {
+            out.line(line(started.elapsed().as_secs(), header.name, block, index));
+        }));
+        if let Some(block) = &over {
+            let control = if block.channels[index].applied_duty.is_finite() { "its curve" } else { "BIOS control" };
+            out.line(format!("{} is back on {control}.", header.name));
         } else {
             outcome = Err(unconfirmed(header.name));
         }
-        released = Some(over);
+        released = Some(over.is_some());
     }
     let data = json!({
         "header": { "index": index, "name": header.name },
         "percent": percent,
+        "expected_duty": expected,
         "seconds": seconds,
         "held": taken,
         "interrupted": interrupted,
@@ -306,6 +329,10 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     })
 }
 
+fn expected_duty(header: Header, channel: Option<&Channel>, percent: u8) -> u8 {
+    percent.max(header.configured(channel).min_duty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +342,38 @@ mod tests {
     fn parse(args: &[&str]) -> Result<HoldRequest, String> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         parse_hold_args(&args, TEST_BOARD)
+    }
+
+    #[test]
+    fn hold_takes_the_pump_floor_and_honors_case_fan_only() {
+        let board = fanctl_core::board::lookup("Gigabyte Technology Co., Ltd.", "B650 GAMING X AX V2").unwrap();
+        let mut config = fanctl_core::config::Config::generic_for(board);
+        for (case_fan, duty) in [(false, 50), (true, 20)] {
+            config.channels[3].case_fan = case_fan;
+            let header = board.headers[3];
+            let channel = Some(&config.channels[3]);
+            let mut block = StatusBlock::default();
+            block.channels[3].identify = HELD;
+            block.channels[3].applied_duty = f32::from(duty);
+            assert_eq!(expected_duty(header, channel, 20), duty);
+            assert!(applied(&block, 3, expected_duty(header, channel, 20)));
+        }
+    }
+
+    #[test]
+    fn release_needs_an_applied_curve_or_confirmed_bios_control() {
+        let mut channel = StatusBlock::default().channels[2];
+        assert!(returned(&channel), "confirmed BIOS control");
+        channel.manual = 2;
+        assert!(!returned(&channel), "the write and hand-back were unconfirmed");
+        channel.manual = 1;
+        assert!(!returned(&channel), "manual mode but no known duty");
+        channel.applied_duty = 0.0;
+        assert!(returned(&channel), "a curve can ask the fan to stop");
+        for flags in [HELD, AFTER_HOLD, 3] {
+            channel.identify = flags;
+            assert!(!returned(&channel), "an override is still running");
+        }
     }
 
     #[test]

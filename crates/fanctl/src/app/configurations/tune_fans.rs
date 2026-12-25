@@ -213,6 +213,9 @@ pub(super) struct TuneFans {
     /// What the last look on disk found.
     tools: Tools,
     maps: Maps,
+    /// Maps the file could not take, with their board: kept until the next one that can be
+    /// stored takes them along.
+    unsaved: Vec<(&'static str, LoadMap)>,
     /// The board `maps` belongs to.
     board: Option<&'static str>,
     active: Option<Active>,
@@ -238,6 +241,15 @@ impl TuneFans {
     fn tell(&mut self, text: impl Into<String>, trouble: bool) {
         self.note = Some((text.into(), trouble));
         self.scroll = 0.0;
+    }
+}
+
+/// Puts the maps of `board` that were never stored beside `maps`, unless it has a newer one.
+fn add_unsaved(maps: &mut Maps, unsaved: &[(&'static str, LoadMap)], board: &str) {
+    for (_, map) in unsaved.iter().filter(|(name, _)| *name == board) {
+        if maps.get(&map.load).is_none_or(|other| other.unix_s <= map.unix_s) {
+            maps.set(map.clone());
+        }
     }
 }
 
@@ -435,23 +447,35 @@ impl FanApp {
             None if known => {}
             None => fans.maps = Maps::new(board),
         }
+        add_unsaved(&mut fans.maps, &fans.unsaved, board.name);
     }
 
     /// Keeps the map of a finished load, beside what another program may have stored
     /// meanwhile; why it could not be stored.
     fn store_map(&mut self, map: LoadMap) -> Option<String> {
-        let (root, board) = (self.measure.root.clone(), self.description());
+        let place = self.measure.root.clone().zip(self.description());
         let fans = self.fans_mut()?;
-        let error = match root.zip(board).map(|(root, board)| Maps::update(&root, board, |maps| maps.set(map.clone()))) {
-            Some(Ok(maps)) => {
-                fans.maps = maps;
-                return None;
-            }
-            Some(Err(error)) => Some(error),
-            None => None,
+        let Some((root, board)) = place else {
+            fans.maps.set(map);
+            return None;
         };
-        fans.maps.set(map);
-        error.map(|error| format!("The measurement could not be stored, so it lasts until mdfan closes: {error}"))
+        fans.unsaved.retain(|(name, other)| *name != board.name || other.load != map.load);
+        let stored = Maps::update(&root, board, |maps| {
+            add_unsaved(maps, &fans.unsaved, board.name);
+            maps.set(map.clone());
+        });
+        match stored {
+            Ok(maps) => {
+                fans.maps = maps;
+                fans.unsaved.retain(|(name, _)| *name != board.name);
+                None
+            }
+            Err(error) => {
+                fans.maps.set(map.clone());
+                fans.unsaved.push((board.name, map));
+                Some(format!("The measurement could not be stored, so it lasts until mdfan closes: {error}"))
+            }
+        }
     }
 
     /// The active configuration as its file has it: the editor's copy also lists the headers

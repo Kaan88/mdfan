@@ -16,9 +16,8 @@ use fanctl_core::configurations::Configurations;
 use fanctl_core::cooling_map::{DEFAULT_LIMIT_C, GroupMap, LoadMap, Maps, Next, Plan, REFERENCE, Run};
 use serde_json::{Value, json};
 
-use crate::calibrate::FIRST_STATUS;
 use crate::engine::running;
-use crate::hold::Session;
+use crate::hold::{FIRST_STATUS, Session};
 use crate::report::{Answer, Out, degrees, tenth};
 use crate::{CTRL_C_PRESSED, RESTORE_DONE};
 
@@ -95,9 +94,6 @@ fn ask(session: &mut Session, holds: &[Option<u8>; CHANNEL_COUNT], held: &mut [b
 fn drive(session: &mut Session, run: &mut Run, held: &mut [bool; CHANNEL_COUNT], out: Out) -> End {
     let started = Instant::now();
     let mut said: Option<(String, Instant)> = None;
-    if let Err(why) = ask(session, &run.holds(), held) {
-        return End::Failed(why);
-    }
     loop {
         let block = match session.next_tick(None) {
             Ok(Some(block)) => block,
@@ -195,9 +191,9 @@ pub fn run_map(board: &BoardDescription, request: &MapRequest, out: Out) -> Resu
     // Ctrl+C ended the run, not the wish to see the holds end.
     CTRL_C_PRESSED.store(false, Ordering::Relaxed);
     let indices: Vec<usize> = (0..CHANNEL_COUNT).filter(|&index| held[index]).collect();
-    let released = asked && session.released(&indices, |_| {});
+    let released = asked && session.released(&indices, |_| {}).is_some();
     if !released {
-        let why = "the engine does not confirm the end of every hold. It ends them by itself within seconds.";
+        let why = "the engine did not confirm curve or BIOS control for every held header.";
         error = Some(error.map_or_else(|| why.to_string(), |error| format!("{error} {why}")));
     }
     for group in map.iter().flat_map(|map| &map.groups) {

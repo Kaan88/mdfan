@@ -177,7 +177,7 @@ pub enum T {
     /// Measure every fan that can be measured; Stop while one runs.
     MeasureAll,
     MeasureFan(u8),
-    /// Fills Start and Stop from the stored measurements.
+    /// Fills the fields of Start / Stop from the stored measurements.
     UseMeasured,
     NoTach(u8),
     Identify(u8),

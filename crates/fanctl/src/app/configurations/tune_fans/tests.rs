@@ -386,10 +386,27 @@ fn a_map_that_cannot_be_stored_is_news_and_leaves_the_file() {
     let mut bench = Bench::new("store");
     let path = bench.root.join(fanctl_core::cooling_map::FILE);
     std::fs::write(&path, "not json").unwrap();
-    let map = LoadMap { load: "CPU load".into(), unix_s: 5, limit_c: 90.0, groups: vec![] };
+    let readings = vec![fanctl_core::cooling_map::Reading { duty: 100, cpu: 70.0, gpu: None, rpm: None, settled: true, seconds: 90 }];
+    let group = fanctl_core::cooling_map::GroupMap { name: "Rear".into(), headers: vec![2], readings, limited: false };
+    let map = LoadMap { load: "CPU load".into(), unix_s: 5, limit_c: 90.0, groups: vec![group] };
     assert!(bench.app.store_map(map.clone()).unwrap().contains("lasts until mdfan closes"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     assert_eq!(bench.app.fans().unwrap().maps.get("CPU load"), Some(&map));
+    // Opening the page again keeps it, and the next map that can be stored takes it along.
+    bench.app.load_maps();
+    assert_eq!(bench.app.fans().unwrap().maps.get("CPU load"), Some(&map));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(bench.app.store_map(LoadMap { load: "GPU load".into(), ..map.clone() }), None);
+    let stored = Maps::load(&bench.root, bench.app.description().unwrap()).unwrap();
+    assert_eq!(stored.loads().iter().map(|map| map.load.as_str()).collect::<Vec<_>>(), ["CPU load", "GPU load"]);
+    // A newer one of the same load in the file wins over one that was never stored.
+    std::fs::write(&path, "not json").unwrap();
+    assert!(bench.app.store_map(LoadMap { unix_s: 6, ..map.clone() }).is_some());
+    std::fs::remove_file(&path).unwrap();
+    let newer = LoadMap { unix_s: 7, ..map };
+    Maps::update(&bench.root, bench.app.description().unwrap(), |maps| maps.set(newer.clone())).unwrap();
+    bench.app.load_maps();
+    assert_eq!(bench.app.fans().unwrap().maps.get("CPU load"), Some(&newer));
 }
 
 #[test]

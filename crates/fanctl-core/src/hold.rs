@@ -31,19 +31,48 @@ impl Renewal {
 }
 
 /// The most time one tick counts for. The status carries the wall clock, which can be set.
-const TICK_MAX_MS: u64 = 15_000;
+const TICK_MAX_MS: u64 = 5_000;
+
+/// The engine and configuration a measurement was planned from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunOrigin {
+    pid: u32,
+    revision: u32,
+}
+
+impl From<&StatusBlock> for RunOrigin {
+    fn from(block: &StatusBlock) -> Self {
+        Self { pid: block.pid, revision: block.config_revision }
+    }
+}
+
+impl RunOrigin {
+    pub fn changed(self, block: &StatusBlock) -> Option<&'static str> {
+        if self.pid != block.pid {
+            Some("the engine was restarted.")
+        } else if self.revision != block.config_revision {
+            Some("the engine took a changed configuration.")
+        } else {
+            None
+        }
+    }
+}
 
 /// What a measuring run follows of the status: every engine tick once, on a clock that never
 /// jumps, and one engine with one configuration from start to end.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Feed {
     tick: Option<u64>,
     unix_ms: u64,
     ms: u64,
-    engine: Option<(u32, u32)>,
+    origin: RunOrigin,
 }
 
 impl Feed {
+    pub fn new(origin: RunOrigin) -> Self {
+        Self { tick: None, unix_ms: 0, ms: 0, origin }
+    }
+
     /// Takes one block. False for a tick already seen.
     pub fn take(&mut self, block: &StatusBlock) -> bool {
         if self.tick == Some(block.tick) {
@@ -68,16 +97,8 @@ impl Feed {
     }
 
     /// Why what was read so far no longer belongs to what is read now.
-    pub fn changed(&mut self, block: &StatusBlock) -> Option<&'static str> {
-        let now = (block.pid, block.config_revision);
-        let began = *self.engine.get_or_insert(now);
-        if began.0 != now.0 {
-            Some("the engine was restarted.")
-        } else if began.1 != now.1 {
-            Some("the engine took a changed configuration.")
-        } else {
-            None
-        }
+    pub fn changed(&self, block: &StatusBlock) -> Option<&'static str> {
+        self.origin.changed(block)
     }
 }
 
@@ -125,8 +146,8 @@ impl Exclusive {
     }
 }
 
-/// Whether the status shows the engine holding `index` at `duty` percent. A pump header is
-/// applied at its minimum when less was asked.
+/// Whether the status shows the engine holding `index` at the expected duty, including any
+/// pump minimum.
 pub fn applied(block: &StatusBlock, index: usize, duty: u8) -> bool {
     let channel = &block.channels[index];
     channel.held() && channel.identify_seconds() == 0 && (channel.applied_duty - f32::from(duty)).abs() < 0.6
@@ -175,8 +196,8 @@ mod tests {
 
     #[test]
     fn a_feed_takes_each_tick_once_on_a_clock_that_never_jumps() {
-        let mut feed = Feed::default();
         let at = |tick, unix_ms| StatusBlock { tick, unix_ms, pid: 7, config_revision: 3, ..StatusBlock::default() };
+        let mut feed = Feed::new(RunOrigin::from(&at(1, 5_000_000)));
         assert!(feed.take(&at(1, 5_000_000)));
         assert!(!feed.take(&at(1, 5_000_000)));
         assert!(feed.take(&at(2, 5_001_000)));
@@ -202,6 +223,14 @@ mod tests {
         assert!(Exclusive::named(&name).is_err(), "a refusal leaves nothing behind that takes the turn");
         drop(turn);
         assert!(Exclusive::named(&name).is_ok());
+    }
+
+    #[test]
+    fn one_clock_jump_counts_for_at_most_one_poll() {
+        let mut feed = Feed::new(RunOrigin::from(&StatusBlock::default()));
+        feed.take(&StatusBlock { tick: 1, unix_ms: 10_000, ..StatusBlock::default() });
+        feed.take(&StatusBlock { tick: 2, unix_ms: 3_610_000, ..StatusBlock::default() });
+        assert_eq!(feed.ms(), 5_000);
     }
 
     #[test]

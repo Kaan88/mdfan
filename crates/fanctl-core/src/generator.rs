@@ -21,7 +21,7 @@ use crate::config::{
     BUILTIN_SOURCES, Channel, Config, Curve, CustomSensor, Function, FunctionKind, MAX_NAME_LEN, MixFunction, Profile, SOURCE_CPU_PACKAGE,
     SOURCE_GPU_CORE, SensorKind,
 };
-use crate::cooling_map::{DEFAULT_LIMIT_C, GroupMap, Maps, REFERENCE, TOLERANCE_C};
+use crate::cooling_map::{DEFAULT_LIMIT_C, GroupMap, Maps, REFERENCE, Reading, TOLERANCE_C};
 
 /// What a generated configuration favors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,7 +73,7 @@ pub struct Preset {
     pub config: Config,
     /// What was decided for each group of fans and why, one line each, for the user to read.
     pub notes: Vec<String>,
-    /// One entry per measured load.
+    /// One entry per measured load that covers at least one generated profile.
     pub expected: Vec<Expected>,
 }
 
@@ -90,6 +90,8 @@ const WARM_GPU_C: f32 = 55.0;
 const LIMIT_MARGIN_C: f32 = 5.0;
 /// Under a load too hot for Silent's target, what it allows above the fans' best, in °C.
 const SILENT_SLACK_C: f32 = 4.0;
+/// The duty search can leave this fraction of a degree above its target.
+const TARGET_TOLERANCE_C: f32 = 0.05;
 /// Balanced allows this share of the rise from Cool to Silent. The first speed above the
 /// lowest helps most, so a third of the rise is well below the knee and close to its result.
 const BALANCED_SHARE: f32 = 1.0 / 3.0;
@@ -127,13 +129,13 @@ struct Aim {
     quiet_c: f32,
     /// The duty at idle where neither the fan nor a measured load says otherwise.
     idle_duty: u8,
-    /// Where a curve is at full duty, in °C, following the CPU, the GPU or the hotter of both.
-    full_c: [f32; 3],
+    /// Where a curve reaches full duty, in °C, for the CPU and GPU respectively.
+    full_c: [f32; 2],
 }
 
-const SILENT: Aim = Aim { cpu_c: 82.0, gpu_c: 78.0, quiet_c: 55.0, idle_duty: 0, full_c: [95.0, 88.0, 92.0] };
-const BALANCED: Aim = Aim { cpu_c: 60.0, gpu_c: 60.0, quiet_c: 50.0, idle_duty: 20, full_c: [92.0, 85.0, 89.0] };
-const COOL: Aim = Aim { cpu_c: 50.0, gpu_c: 50.0, quiet_c: 40.0, idle_duty: 30, full_c: [88.0, 82.0, 86.0] };
+const SILENT: Aim = Aim { cpu_c: 82.0, gpu_c: 78.0, quiet_c: 55.0, idle_duty: 0, full_c: [95.0, 88.0] };
+const BALANCED: Aim = Aim { cpu_c: 60.0, gpu_c: 60.0, quiet_c: 50.0, idle_duty: 20, full_c: [92.0, 85.0] };
+const COOL: Aim = Aim { cpu_c: 50.0, gpu_c: 50.0, quiet_c: 40.0, idle_duty: 30, full_c: [88.0, 82.0] };
 
 /// The temperature a group's curve reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,8 +167,7 @@ impl Input {
     fn full_c(self, aim: &Aim) -> f32 {
         aim.full_c[match self {
             Input::Cpu => 0,
-            Input::Gpu => 1,
-            Input::Both => 2,
+            Input::Gpu | Input::Both => 1,
         }]
     }
 
@@ -186,27 +187,22 @@ enum Role {
     Pump,
 }
 
-/// What a group's readings under one load say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Finding {
-    /// Lower duties were read.
-    Measured,
-    /// Too hot for any lower duty, even at the reference.
-    Hot,
-    /// Only the reference was read, for no known reason.
-    Unknown,
-}
-
 /// One group's answer to one load, as rises over its own reference at every whole duty. Below
 /// the lowest tested duty the rise stays what it was there: a lower bound, not a guess.
 struct Answer {
-    finding: Finding,
     reference_cpu: f32,
     reference_gpu: Option<f32>,
     cpu: Vec<f32>,
     gpu: Vec<f32>,
+    cpu_peak: Option<(f32, u8)>,
+    gpu_peak: Option<(f32, u8)>,
     lowest: u8,
-    knee: u8,
+    tested: Vec<u8>,
+    limited: bool,
+    /// The last readings for sensors likely to have reached the limit.
+    hot_cpu: Option<f32>,
+    hot_gpu: Option<f32>,
+    unsettled: bool,
 }
 
 /// The value of a table of whole duties at any duty.
@@ -219,39 +215,55 @@ fn at(table: &[f32], duty: f32) -> f32 {
 
 impl Answer {
     /// `None` for readings without a usable reference.
-    fn new(map: &GroupMap) -> Option<Self> {
+    fn new(map: &GroupMap, limit_c: f32, has_gpu: bool) -> Option<Self> {
         let finite = |value: Option<f32>| value.filter(|value| value.is_finite());
         let first = map.readings.first()?;
         let reference_cpu = finite(map.cpu_at(REFERENCE)).or(finite(Some(first.cpu)))?;
-        let reference_gpu = finite(map.gpu_at(REFERENCE)).or(finite(first.gpu));
-        let lowest = map.readings.iter().filter(|reading| reading.cpu.is_finite()).map(|reading| reading.duty).min()?.min(REFERENCE);
+        let reference_gpu = has_gpu.then(|| finite(map.gpu_at(REFERENCE)).or(finite(first.gpu))).flatten();
+        let last = map.readings.iter().filter(|reading| reading.cpu.is_finite()).min_by_key(|reading| reading.duty)?;
+        let lowest = last.duty.min(REFERENCE);
         let rises = |reference: Option<f32>, read: &dyn Fn(u8) -> Option<f32>| {
             let mut table = vec![0.0_f32; usize::from(REFERENCE) + 1];
-            let mut rise = 0.0;
+            let mut rise = 0.0_f32;
             for duty in (0..REFERENCE).rev() {
                 if duty >= lowest
                     && let (Some(value), Some(reference)) = (finite(read(duty)), reference)
                 {
-                    rise = (value - reference).max(0.0);
+                    // One cooler reading cannot undo a rise already measured at a higher duty.
+                    rise = rise.max(value - reference);
                 }
                 table[usize::from(duty)] = rise;
             }
             table
         };
-        let effect = map.effect().filter(|_| lowest < REFERENCE);
-        let finding = match effect {
-            Some(_) => Finding::Measured,
-            None if map.limited => Finding::Hot,
-            None => Finding::Unknown,
+        let peak = |reference: Option<f32>, read: fn(&Reading) -> Option<f32>| {
+            let reference = reference?;
+            map.readings.iter().filter(|reading| reading.duty < REFERENCE).filter_map(|reading| {
+                let rise = finite(read(reading))? - reference;
+                (rise > 0.0).then_some((rise, reading.duty))
+            }).max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
         };
+        let near_limit = limit_c - TOLERANCE_C;
+        // An aborted step can leave no reading. Use the sensors near the limit, or the hotter
+        // one if neither had reached it in the last reading. Ignore a GPU that is gone now.
+        let last_gpu = finite(last.gpu);
+        let neither_near = last.cpu < near_limit && last_gpu.is_none_or(|gpu| gpu < near_limit);
+        let hot_cpu = (map.limited && (last.cpu >= near_limit
+            || (neither_near && last_gpu.is_none_or(|gpu| last.cpu >= gpu)))).then_some(last.cpu);
+        let hot_gpu = last_gpu.filter(|gpu| has_gpu && map.limited && (*gpu >= near_limit || (neither_near && *gpu > last.cpu)));
         Some(Self {
-            finding,
             reference_cpu,
             reference_gpu,
             cpu: rises(Some(reference_cpu), &|duty| map.cpu_at(duty)),
             gpu: rises(reference_gpu, &|duty| map.gpu_at(duty)),
-            lowest: if effect.is_some() { lowest } else { REFERENCE },
-            knee: effect.map_or(REFERENCE, |effect| effect.knee.clamp(lowest, REFERENCE)),
+            cpu_peak: peak(Some(reference_cpu), |reading| Some(reading.cpu)),
+            gpu_peak: peak(reference_gpu, |reading| reading.gpu),
+            lowest,
+            tested: map.readings.iter().map(|reading| reading.duty).filter(|duty| *duty <= REFERENCE).collect(),
+            limited: map.limited,
+            hot_cpu,
+            hot_gpu,
+            unsettled: map.readings.iter().any(|reading| !reading.settled),
         })
     }
 
@@ -261,6 +273,54 @@ impl Answer {
 
     fn gpu_rise(&self) -> f32 {
         self.gpu[usize::from(self.lowest)]
+    }
+
+    fn warm_cpu(&self) -> bool {
+        self.reference_cpu >= WARM_CPU_C
+    }
+
+    fn warm_gpu(&self) -> bool {
+        self.reference_gpu.is_some_and(|gpu| gpu >= WARM_GPU_C)
+    }
+
+    /// A curve must react to the sensor that was near the limit.
+    fn hot(&self, input: Input) -> Option<f32> {
+        match input {
+            Input::Cpu => self.hot_cpu,
+            Input::Gpu => self.hot_gpu,
+            Input::Both => self.hot_cpu.into_iter().chain(self.hot_gpu).reduce(f32::max),
+        }
+    }
+
+    fn warm_rises(&self) -> (f32, f32) {
+        let (cpu, gpu) = (self.cpu_rise(), self.gpu_rise());
+        (
+            if self.reference_cpu + cpu >= WARM_CPU_C { cpu } else { 0.0 },
+            if self.reference_gpu.is_some_and(|temp| temp + gpu >= WARM_GPU_C) { gpu } else { 0.0 },
+        )
+    }
+
+    /// Only heat this curve follows can earn a higher duty under this load.
+    fn helps(&self, input: Input) -> (bool, bool) {
+        let (cpu, gpu) = self.warm_rises();
+        (input != Input::Gpu && matters(cpu, gpu), input != Input::Cpu && matters(gpu, cpu))
+    }
+
+    fn small_rises(&self, input: Input) -> (f32, f32) {
+        let (cpu, gpu) = self.warm_rises();
+        let (clear_cpu, clear_gpu) = self.helps(input);
+        (
+            if input != Input::Gpu && !clear_cpu && cpu > TOLERANCE_C { cpu } else { 0.0 },
+            if input != Input::Cpu && !clear_gpu && gpu > TOLERANCE_C { gpu } else { 0.0 },
+        )
+    }
+
+    /// Stop at the last tested duty that held the temperatures we are trying to lower.
+    fn knee(&self, helps: (bool, bool)) -> u8 {
+        self.tested.iter().copied().filter(|duty| {
+            let d = usize::from(*duty);
+            (!helps.0 || self.cpu[d] <= TOLERANCE_C) && (!helps.1 || self.gpu[d] <= TOLERANCE_C)
+        }).min().unwrap_or(REFERENCE)
     }
 }
 
@@ -286,12 +346,6 @@ struct Unit {
     calibrated: bool,
     /// Every fan of it may stop at idle.
     may_stop: bool,
-    /// It could stop, but a minimum duty the user set keeps it turning.
-    held_by_minimum: bool,
-    /// It lowers a temperature under some load.
-    useful: bool,
-    /// The input that no load tested, if it is followed for that reason.
-    untested: Option<&'static str>,
     /// Per load. `None` where the load has no reading of it.
     answers: Vec<Option<Answer>>,
 }
@@ -309,7 +363,7 @@ fn floor(role: Role, minimum: u8, channel: &Channel, fan: Option<&Fan>) -> u8 {
 }
 
 fn can_stop(role: Role, fan: Option<&Fan>) -> bool {
-    role == Role::Case && fan.is_some_and(|fan| fan.stops && fan.start_duty.is_some() && fan.min_duty > 0)
+    role == Role::Case && fan.is_some_and(|fan| fan.stops && fan.start_duty.is_some() && (1..=100).contains(&fan.min_duty))
 }
 
 fn channel(config: &Config, index: u8) -> Option<&Channel> {
@@ -352,20 +406,25 @@ fn own_name(config: &Config, headers: &[u8]) -> Option<String> {
 /// The groups of the maps that can get a profile, and the names of those that cannot. Loads
 /// may have been measured with other fan groups: the configuration's own come first, and no
 /// fan is in two.
-fn units(board: &BoardDescription, config: &Config, calibrations: &Calibrations, maps: &Maps) -> (Vec<Unit>, Vec<String>) {
-    let mut found: Vec<(Vec<u8>, &str)> = Vec::new();
-    for group in maps.loads().iter().flat_map(|map| &map.groups) {
-        let headers = sorted(&group.headers);
-        if !found.iter().any(|(other, _)| *other == headers) {
-            found.push((headers, &group.name));
-        }
-    }
+fn units(board: &BoardDescription, config: &Config, calibrations: &Calibrations, maps: &Maps, has_gpu: bool) -> (Vec<Unit>, Vec<String>) {
+    let group_key = |group: &GroupMap| (sorted(&group.headers), group.name.clone());
+    let mut found: Vec<_> = maps.loads().iter().flat_map(|map| &map.groups).map(group_key).collect();
+    found.sort();
+    found.dedup_by(|a, b| a.0 == b.0);
+    let mut candidates: Vec<_> = found.iter().map(|(headers, _)| {
+        maps.loads().iter().map(|map| {
+            map.groups.iter().filter(|group| sorted(&group.headers) == *headers)
+                .filter_map(|group| Answer::new(group, limit_c(map.limit_c), has_gpu).map(|answer| (&group.name, answer)))
+                .min_by(|a, b| a.0.cmp(b.0)).map(|(_, answer)| answer)
+        }).collect::<Vec<_>>()
+    }).collect();
     let mut taken = BTreeSet::new();
     let mut kept = vec![false; found.len()];
     for own in [true, false] {
         for (place, (headers, _)) in found.iter().enumerate() {
             if own_name(config, headers).is_some() == own
                 && assignable(board, config, headers)
+                && candidates[place].iter().any(Option::is_some)
                 && headers.iter().all(|index| !taken.contains(index))
             {
                 taken.extend(headers.iter().copied());
@@ -375,25 +434,21 @@ fn units(board: &BoardDescription, config: &Config, calibrations: &Calibrations,
     }
     let mut units = Vec::new();
     let mut left = Vec::new();
-    for ((headers, name), kept) in found.into_iter().zip(kept) {
+    for (place, ((headers, name), kept)) in found.into_iter().zip(kept).enumerate() {
         if !kept {
-            left.push(name.to_string());
+            if headers.iter().any(|index| !taken.contains(index)) {
+                left.push(name);
+            }
             continue;
         }
-        let answers = maps.loads().iter().map(|map| {
-            map.groups.iter().find(|group| sorted(&group.headers) == headers).and_then(Answer::new)
-        });
         let mut unit = Unit {
-            name: own_name(config, &headers).unwrap_or_else(|| name.to_string()),
+            name: own_name(config, &headers).unwrap_or(name),
             role: Role::Case,
             input: Input::Cpu,
             floor: 0,
             calibrated: true,
             may_stop: true,
-            held_by_minimum: true,
-            useful: false,
-            untested: None,
-            answers: answers.collect(),
+            answers: std::mem::take(&mut candidates[place]),
             headers,
         };
         for &index in &unit.headers {
@@ -404,9 +459,7 @@ fn units(board: &BoardDescription, config: &Config, calibrations: &Calibrations,
             unit.floor = unit.floor.max(floor(role, minimum, channel, fan));
             unit.calibrated &= fan.is_some();
             unit.may_stop &= stops && channel.min_duty == 0;
-            unit.held_by_minimum &= stops;
         }
-        unit.held_by_minimum &= !unit.may_stop;
         units.push(unit);
     }
     (units, left)
@@ -420,73 +473,52 @@ fn mean(values: impl Iterator<Item = f32>) -> Option<f32> {
 /// The loads, in the order of the maps. `None` for one without a usable reading.
 fn loads<'a>(maps: &'a Maps, units: &[Unit]) -> Vec<Option<Load<'a>>> {
     maps.loads().iter().enumerate().map(|(l, map)| {
-        let covered = |group: &GroupMap| units.iter().any(|unit| unit.headers == sorted(&group.headers));
-        let others: Vec<Answer> = map.groups.iter().filter(|group| !covered(group)).filter_map(Answer::new).collect();
         let answers = || units.iter().filter_map(|unit| unit.answers[l].as_ref());
-        let cpu = mean(answers().map(|answer| answer.reference_cpu)).or_else(|| mean(others.iter().map(|answer| answer.reference_cpu)))?;
-        let gpu = mean(answers().filter_map(|answer| answer.reference_gpu)).or_else(|| mean(others.iter().filter_map(|answer| answer.reference_gpu)));
         Some(Load {
             name: &map.load,
-            cpu,
-            gpu,
-            limit_c: if map.limit_c.is_finite() { map.limit_c } else { DEFAULT_LIMIT_C },
-            partial: map.groups.iter().any(|group| !covered(group)),
+            cpu: mean(answers().map(|answer| answer.reference_cpu))?,
+            gpu: mean(answers().filter_map(|answer| answer.reference_gpu)),
+            limit_c: limit_c(map.limit_c),
+            partial: map.groups.iter().any(|group| !units.iter().any(|unit| unit.headers == sorted(&group.headers))),
         })
     }).collect()
 }
 
-/// Which temperatures a too hot load was too hot for: at its limit, or else the hotter one.
-fn hot_sources(load: &Load) -> (bool, bool) {
-    let limit = load.limit_c - TOLERANCE_C;
-    let gpu = load.gpu.unwrap_or(f32::NEG_INFINITY);
-    match (load.cpu >= limit, gpu >= limit) {
-        (false, false) => (load.cpu >= gpu, load.cpu < gpu),
-        hot => hot,
-    }
+fn limit_c(limit: f32) -> f32 {
+    if limit.is_finite() { limit } else { DEFAULT_LIMIT_C }
+}
+
+fn matters(rise: f32, other: f32) -> bool {
+    rise >= CLEAR_RISE_C || (other >= CLEAR_RISE_C && rise > SMALL_RISE_C && rise * 3.0 >= other)
 }
 
 /// Decides what the unit follows. A CPU fan and a pump always follow the CPU. Case fans follow
 /// what they were seen to cool, and also what no load has tested.
-fn decide_input(unit: &mut Unit, loads: &[Option<Load>], has_gpu: bool) {
+fn decide_input(unit: &mut Unit, has_gpu: bool) {
     let (mut cpu, mut gpu) = (0.0_f32, 0.0_f32);
     let (mut cpu_tested, mut gpu_tested) = (false, false);
     let (mut cpu_hot, mut gpu_hot) = (false, false);
-    for (answer, load) in unit.answers.iter().zip(loads) {
-        let (Some(answer), Some(load)) = (answer, load) else { continue };
-        match answer.finding {
-            Finding::Measured => {
-                cpu = cpu.max(answer.cpu_rise());
-                gpu = gpu.max(answer.gpu_rise());
-                cpu_tested |= load.cpu >= WARM_CPU_C;
-                gpu_tested |= load.gpu.is_some_and(|gpu| gpu >= WARM_GPU_C);
-            }
-            Finding::Hot => {
-                let hot = hot_sources(load);
-                cpu_hot |= hot.0;
-                gpu_hot |= hot.1;
-            }
-            Finding::Unknown => {}
+    for answer in unit.answers.iter().flatten() {
+        if answer.lowest < REFERENCE {
+            let (cpu_rise, gpu_rise) = answer.warm_rises();
+            cpu = cpu.max(cpu_rise);
+            gpu = gpu.max(gpu_rise);
+            cpu_tested |= answer.warm_cpu();
+            gpu_tested |= answer.warm_gpu();
         }
+        cpu_hot |= answer.hot_cpu.is_some();
+        gpu_hot |= answer.hot_gpu.is_some();
     }
-    let matters = |rise: f32, other: f32| rise >= CLEAR_RISE_C || (rise > SMALL_RISE_C && rise * 3.0 >= other);
     let (cools_cpu, cools_gpu) = (matters(cpu, gpu), matters(gpu, cpu));
-    unit.useful = cools_cpu || cools_gpu;
     if unit.role == Role::Case {
-        let cpu_untested = !cpu_tested && !cpu_hot && !cools_cpu;
-        let gpu_untested = !gpu_tested && !gpu_hot && !cools_gpu && has_gpu;
         // Fans that cool neither still have to answer to whichever gets hot.
-        let either = !unit.useful;
+        let either = !(cools_cpu || cools_gpu || cpu_hot || gpu_hot);
         unit.input = Input::new(
-            cools_cpu || cpu_hot || cpu_untested || either,
-            has_gpu && (cools_gpu || gpu_hot || gpu_untested || either),
+            cools_cpu || cpu_hot || !cpu_tested || either,
+            has_gpu && (cools_gpu || gpu_hot || !gpu_tested || either),
         );
-        unit.untested = match (cpu_untested, gpu_untested) {
-            (false, true) => Some("GPU"),
-            (true, false) if has_gpu => Some("CPU"),
-            _ => None,
-        };
     } else {
-        unit.input = Input::new(true, has_gpu && (gpu >= CLEAR_RISE_C || gpu_hot));
+        unit.input = Input::new(true, has_gpu && gpu >= CLEAR_RISE_C);
     }
 }
 
@@ -506,53 +538,35 @@ fn temperatures(units: &[Unit], load: &Load, l: usize, duty: impl Fn(usize) -> f
 /// Raises duties, never above `top`, until the temperatures are at the targets or no speed
 /// helps any more. The noise of a fan grows faster than its speed, so each step goes where it
 /// takes off the most for the cube of the duty: a few fans at medium speed before one at full.
-fn raise(units: &[Unit], load: &Load, l: usize, duties: &mut [u8], top: &[u8], target: (f32, f32)) {
-    let excess = |duties: &[u8]| {
-        let (cpu, gpu) = temperatures(units, load, l, |u| f32::from(duties[u]));
-        (cpu - target.0).max(0.0) + gpu.map_or(0.0, |gpu| (gpu - target.1).max(0.0))
-    };
+fn raise(units: &[Unit], load: &Load, l: usize, duties: &mut [u8], top: &[u8], helps: &[(bool, bool)], target: (f32, f32)) {
     let noise = |u: usize, duty: u8| units[u].headers.len() as f32 * (f32::from(duty) / 100.0).powi(3);
     loop {
-        let now = excess(duties);
-        if now <= 0.05 {
+        let (cpu, gpu) = temperatures(units, load, l, |u| f32::from(duties[u]));
+        let excess = ((cpu - target.0).max(0.0), gpu.map_or(0.0, |gpu| (gpu - target.1).max(0.0)));
+        if excess.0 + excess.1 <= TARGET_TOLERANCE_C {
             return;
         }
         let mut best: Option<(f32, usize, u8)> = None;
-        for u in 0..units.len() {
+        for (u, unit) in units.iter().enumerate() {
+            let Some(answer) = &unit.answers[l] else { continue };
+            let (cpu, gpu) = helps[u];
             let from = duties[u];
-            for duty in from.saturating_add(1)..=top[u] {
-                duties[u] = duty;
-                let gain = now - excess(duties);
+            for duty in (from..top[u]).map(|duty| duty + 1) {
+                let saved = |table: &[f32], excess: f32| (table[usize::from(from)] - table[usize::from(duty)]).min(excess);
+                let gain = if cpu { saved(&answer.cpu, excess.0) } else { 0.0 }
+                    + if gpu { saved(&answer.gpu, excess.1) } else { 0.0 };
                 let worth = gain / (noise(u, duty) - noise(u, from));
                 if gain > 0.01 && best.is_none_or(|(other, ..)| worth > other) {
                     best = Some((worth, u, duty));
                 }
             }
-            duties[u] = from;
         }
         let Some((_, u, duty)) = best else { return };
         duties[u] = duty;
     }
 }
 
-/// The duty of each unit under load `l`, per style. Silent's are never above Balanced's, nor
-/// those above Cool's.
-fn choose(units: &[Unit], load: &Load, l: usize) -> [Vec<u8>; 3] {
-    let range = |unit: &Unit| match &unit.answers[l] {
-        Some(answer) if answer.finding == Finding::Measured => {
-            let lowest = answer.lowest.max(unit.floor);
-            (lowest, answer.knee.max(lowest))
-        }
-        _ => (REFERENCE, REFERENCE),
-    };
-    let (lowest, knee): (Vec<u8>, Vec<u8>) = units.iter().map(range).unzip();
-    let settled = |duties: &[u8]| temperatures(units, load, l, |u| f32::from(duties[u]));
-    let within = |duties: &[u8], aim: &Aim| {
-        let (cpu, gpu) = settled(duties);
-        cpu <= aim.cpu_c && gpu.is_none_or(|gpu| gpu <= aim.gpu_c)
-    };
-
-    let mut silent = lowest.clone();
+fn silent_targets(load: &Load) -> (f32, f32) {
     let target = |wanted: f32, best: f32| {
         let wanted = wanted.min(load.limit_c - LIMIT_MARGIN_C);
         if best + SILENT_SLACK_C <= wanted {
@@ -561,10 +575,47 @@ fn choose(units: &[Unit], load: &Load, l: usize) -> [Vec<u8>; 3] {
             (best + SILENT_SLACK_C).min(load.limit_c - HOT_MARGIN_C).max(best + TOLERANCE_C)
         }
     };
-    let targets = (target(SILENT.cpu_c, load.cpu), target(SILENT.gpu_c, load.gpu.unwrap_or(0.0)));
-    raise(units, load, l, &mut silent, &knee, targets);
+    (target(SILENT.cpu_c, load.cpu), target(SILENT.gpu_c, load.gpu.unwrap_or(0.0)))
+}
 
-    let cool = if within(&lowest, &COOL) { silent.clone() } else { knee };
+fn knees(units: &[Unit], l: usize, floor: &[u8], helps: &[(bool, bool)]) -> Vec<u8> {
+    units.iter().zip(floor).zip(helps).map(|((unit, &floor), &helps)| {
+        unit.answers[l].as_ref().map_or(floor, |answer| answer.knee(helps).max(floor))
+    }).collect()
+}
+
+/// The duty of each unit under load `l`, per style. Silent's are never above Balanced's, nor
+/// those above Cool's.
+fn choose(units: &[Unit], load: &Load, l: usize) -> [Vec<u8>; 3] {
+    let settled = |duties: &[u8]| temperatures(units, load, l, |u| f32::from(duties[u]));
+    let clear: Vec<_> = units.iter().map(|unit| unit.answers[l].as_ref().map_or((false, false), |answer| answer.helps(unit.input))).collect();
+    let lowest: Vec<u8> = units.iter().zip(&clear).map(|(unit, &(cpu, gpu))| {
+        let Some(answer) = &unit.answers[l] else { return unit.floor };
+        if cpu || gpu || answer.hot(unit.input).is_some() { unit.floor.max(answer.lowest) } else { unit.floor }
+    }).collect();
+    let smaller: Vec<_> = units.iter().map(|unit| unit.answers[l].as_ref().map_or((0.0, 0.0), |answer| answer.small_rises(unit.input))).collect();
+    let top = knees(units, l, &lowest, &clear);
+    let small: Vec<_> = smaller.iter().map(|&(cpu, gpu)| (cpu > 0.0, gpu > 0.0)).collect();
+    let small_top = knees(units, l, &lowest, &small);
+    let mut silent = lowest.clone();
+    let targets = silent_targets(load);
+    raise(units, load, l, &mut silent, &top, &clear, targets);
+    raise(units, load, l, &mut silent, &small_top, &small, targets);
+
+    let mut cool = silent.clone();
+    let target_cool = (COOL.cpu_c, COOL.gpu_c);
+    raise(units, load, l, &mut cool, &top, &clear, target_cool);
+    // Small readings can matter together even when none of them would justify extra speed alone.
+    let (cpu_sum, gpu_sum) = smaller.iter().fold((0.0, 0.0), |(cpu, gpu), &(a, b)| (cpu + a, gpu + b));
+    let (cpu, gpu) = settled(&cool);
+    let (cpu_target, gpu_target) = targets;
+    let (help_cpu, help_gpu) = (
+        cpu_sum >= CLEAR_RISE_C || cpu > cpu_target + TARGET_TOLERANCE_C,
+        gpu_sum >= CLEAR_RISE_C || gpu.is_some_and(|gpu| gpu > gpu_target + TARGET_TOLERANCE_C),
+    );
+    let small: Vec<_> = small.into_iter().map(|(cpu, gpu)| (cpu && help_cpu, gpu && help_gpu)).collect();
+    let small_top = knees(units, l, &lowest, &small);
+    raise(units, load, l, &mut cool, &small_top, &small, target_cool);
 
     let mut balanced = silent.clone();
     let ((warm_cpu, warm_gpu), (cool_cpu, cool_gpu)) = (settled(&silent), settled(&cool));
@@ -573,30 +624,72 @@ fn choose(units: &[Unit], load: &Load, l: usize) -> [Vec<u8>; 3] {
         between(warm_cpu, cool_cpu, BALANCED.cpu_c),
         between(warm_gpu.unwrap_or(0.0), cool_gpu.unwrap_or(0.0), BALANCED.gpu_c),
     );
-    raise(units, load, l, &mut balanced, &cool, targets);
+    let by_cool = |top: &[u8]| top.iter().zip(&cool).map(|(&top, &cool)| top.min(cool)).collect::<Vec<_>>();
+    raise(units, load, l, &mut balanced, &by_cool(&top), &clear, targets);
+    raise(units, load, l, &mut balanced, &by_cool(&small_top), &small, targets);
     [silent, balanced, cool]
 }
 
+/// A case fan may help with heat it would otherwise ignore. Add the source only where the
+/// fans already watching it leave a shortfall, using the same evidence as duty selection.
+fn include_small_inputs(units: &mut [Unit], loads: &[Option<Load>]) {
+    let mut add = vec![false; units.len()];
+    for (l, load) in loads.iter().enumerate() {
+        let Some(load) = load else { continue };
+        let missing: Vec<_> = units.iter().map(|unit| {
+            if unit.role != Role::Case { return (0.0, 0.0); }
+            let Some(answer) = &unit.answers[l] else { return (0.0, 0.0) };
+            let (cpu, gpu) = answer.warm_rises();
+            (
+                if unit.input == Input::Gpu && cpu > TOLERANCE_C { cpu } else { 0.0 },
+                if unit.input == Input::Cpu && gpu > TOLERANCE_C { gpu } else { 0.0 },
+            )
+        }).collect();
+        let (cpu_sum, gpu_sum) = missing.iter().fold((0.0, 0.0), |(cpu, gpu), &(a, b)| (cpu + a, gpu + b));
+        if cpu_sum == 0.0 && gpu_sum == 0.0 { continue; }
+
+        let [silent, _, cool] = choose(units, load, l);
+        let (cpu, gpu) = temperatures(units, load, l, |u| f32::from(silent[u]));
+        let (cool_cpu, cool_gpu) = temperatures(units, load, l, |u| f32::from(cool[u]));
+        let targets = silent_targets(load);
+        let need_cpu = cpu > targets.0 + TARGET_TOLERANCE_C
+            || (cpu_sum >= CLEAR_RISE_C && cool_cpu > COOL.cpu_c + TARGET_TOLERANCE_C);
+        let need_gpu = gpu.is_some_and(|gpu| gpu > targets.1 + TARGET_TOLERANCE_C)
+            || (gpu_sum >= CLEAR_RISE_C && cool_gpu.is_some_and(|gpu| gpu > COOL.gpu_c + TARGET_TOLERANCE_C));
+        for (add, (cpu, gpu)) in add.iter_mut().zip(missing) {
+            *add |= (need_cpu && cpu > 0.0) || (need_gpu && gpu > 0.0);
+        }
+    }
+    for (unit, add) in units.iter_mut().zip(add) {
+        if add {
+            unit.input = Input::Both;
+        }
+    }
+}
+
 /// A curve as the engine runs it.
+#[derive(Clone)]
 struct Shape {
     points: Vec<(f32, u8)>,
     /// Duties below this stop the fans; 0 when they never stop.
     stop: u8,
-    /// The hottest measured point below full duty.
-    last: Option<(f32, u8)>,
 }
 
 impl Shape {
-    fn duty_at(&self, temp: f32) -> f32 {
+    fn curve_at(&self, temp: f32) -> f32 {
         let above = self.points.iter().position(|(at, _)| *at >= temp);
-        let duty = match above {
+        match above {
             Some(0) => f32::from(self.points[0].1),
             Some(i) => {
                 let ((t0, d0), (t1, d1)) = (self.points[i - 1], self.points[i]);
                 f32::from(d0) + (f32::from(d1) - f32::from(d0)) * (temp - t0) / (t1 - t0)
             }
             None => 100.0,
-        };
+        }
+    }
+
+    fn duty_at(&self, temp: f32) -> f32 {
+        let duty = self.curve_at(temp);
         if duty < f32::from(self.stop) { 0.0 } else { duty }
     }
 
@@ -612,6 +705,26 @@ impl Shape {
     fn start_c(&self) -> Option<f32> {
         (self.stop > 0).then(|| self.points.iter().find(|point| point.1 >= self.stop).map(|point| point.0)).flatten()
     }
+
+    /// The styles may settle at different temperatures. Keep their finished curves ordered
+    /// even when those measured points land at different places along the temperature axis.
+    fn keep_above(&mut self, quieter: &Self) {
+        let mut temps: Vec<_> = self.points.iter().chain(&quieter.points).map(|point| point.0).collect();
+        temps.sort_by(f32::total_cmp);
+        temps.dedup();
+        if temps.iter().all(|&temp| self.curve_at(temp) >= quieter.curve_at(temp)) {
+            return;
+        }
+        let mut points = Vec::new();
+        for temp in temps {
+            let duty = self.curve_at(temp).max(quieter.curve_at(temp)).ceil() as u8;
+            points.push((temp, duty));
+            if duty == REFERENCE {
+                break;
+            }
+        }
+        self.points = points;
+    }
 }
 
 /// Builds the unit's curve for a style from the duty chosen under each load.
@@ -619,31 +732,52 @@ fn shape(unit: &Unit, u: usize, style: Style, loads: &[Option<Load>], chosen: &[
     let aim = style.aim();
     let s = style as usize;
     let mut anchors: Vec<(f32, u8)> = Vec::new();
-    let mut hot: Option<f32> = None;
+    let mut limit = LAST_C;
     for (l, load) in loads.iter().enumerate() {
         let (Some(load), Some(chosen), Some(answer)) = (load, &chosen[l], &unit.answers[l]) else { continue };
-        match answer.finding {
-            Finding::Measured => {
-                let (cpu, gpu) = temperatures(units, load, l, |other| f32::from(chosen[s][other]));
-                if let Some(temp) = unit.input.read(cpu, gpu) {
-                    anchors.push((temp.floor(), chosen[s][u]));
-                }
+        let hot = answer.hot(unit.input);
+        if let Some(hot) = hot {
+            let full = if answer.lowest == REFERENCE { hot - HOT_MARGIN_C } else { load.limit_c };
+            limit = limit.min(full.min(load.limit_c).floor().max(30.0));
+        }
+        let warm = (unit.input != Input::Gpu && answer.warm_cpu()) || (unit.input != Input::Cpu && answer.warm_gpu());
+        let duty = chosen[s][u];
+        let (helps_cpu, helps_gpu) = answer.helps(unit.input);
+        let (small_cpu, small_gpu) = answer.small_rises(unit.input);
+        let helps_cpu = helps_cpu || (duty > unit.floor && small_cpu > 0.0);
+        let helps_gpu = helps_gpu || (duty > unit.floor && small_gpu > 0.0);
+        if answer.lowest < REFERENCE && (warm || helps_cpu || helps_gpu || hot.is_some()) {
+            let (cpu, gpu) = temperatures(units, load, l, |other| f32::from(chosen[s][other]));
+            if let Some(temp) = unit.input.read(cpu, gpu) {
+                // A strong drop can leave the sensor cool at the chosen duty. Keep that duty
+                // for where the load starts to get warm, so the curve stays quiet at idle.
+                let temp = match (helps_cpu, helps_gpu) {
+                    (true, false) if hot.is_none() => temp.max(WARM_CPU_C),
+                    (_, true) if hot.is_none() => temp.max(WARM_GPU_C),
+                    _ => temp,
+                };
+                anchors.push((temp.floor(), duty));
             }
-            Finding::Hot => {
-                if let Some(temp) = unit.input.read(load.cpu, load.gpu) {
-                    hot = Some(hot.map_or(temp, |other| other.min(temp)));
-                }
-            }
-            Finding::Unknown => {}
+        }
+    }
+    let mut full = unit.input.full_c(aim);
+    if let Some(temp) = anchors.iter().map(|point| point.0).reduce(f32::max) {
+        full = full.max(temp + RAMP_C);
+    }
+    // A shared max sensor cannot tell a hot CPU from a hot GPU, so use the GPU's ceiling.
+    if unit.input == Input::Both {
+        limit = limit.min(aim.full_c[1]);
+    }
+    full = full.min(limit);
+
+    // A load beyond the full-speed point still tells us how slow the fan can stay before
+    // the final ramp. Keep that reading on the cool side of the ramp.
+    for (temp, duty) in &mut anchors {
+        if *temp >= full && *duty < REFERENCE {
+            *temp = full - RAMP_C;
         }
     }
     anchors.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-
-    let mut full = unit.input.full_c(aim);
-    if let Some(&(temp, _)) = anchors.last() {
-        full = full.max(temp + RAMP_C);
-    }
-    full = full.min(hot.map_or(LAST_C, |temp| (temp - HOT_MARGIN_C).floor().max(30.0))).min(LAST_C);
 
     // A hotter load never gets less duty than a cooler one.
     let mut points: Vec<(f32, u8)> = Vec::new();
@@ -675,12 +809,13 @@ fn shape(unit: &Unit, u: usize, style: Style, loads: &[Option<Load>], chosen: &[
         curve.extend([(start - RAMP_C, 0), (start, idle)]);
     }
     if first.1 > idle {
-        curve.push((aim.quiet_c.min(first.0 - 2.0 * RAMP_C).floor(), idle));
+        let quiet = aim.quiet_c.max(if unit.input == Input::Cpu { 50.0 } else { 45.0 });
+        curve.push((quiet.min(first.0 - 2.0 * RAMP_C).floor(), idle));
     }
     curve.extend(points);
     // Speed that did nothing under any load is kept for the emergency.
-    if !unit.useful && let Some((_, duty)) = last {
-        curve.push((full - 2.0 * RAMP_C, duty));
+    if last.is_some_and(|(_, duty)| duty == idle) {
+        curve.push((full - 2.0 * RAMP_C, idle));
     }
     curve.push((full, 100));
 
@@ -697,7 +832,7 @@ fn shape(unit: &Unit, u: usize, style: Style, loads: &[Option<Load>], chosen: &[
         }
         points.push((temp, duty));
     }
-    Shape { points, stop: if stops { idle } else { 0 }, last }
+    Shape { points, stop: if stops { idle } else { 0 } }
 }
 
 fn duties(units: &[Unit], shapes: &[Shape], cpu: f32, gpu: Option<f32>) -> Vec<f32> {
@@ -732,6 +867,46 @@ fn settle(units: &[Unit], shapes: &[Shape], load: &Load, l: usize) -> (f32, Opti
     });
     let cpu = cpu_with(gpu);
     (cpu, gpu, duties(units, shapes, cpu, gpu))
+}
+
+fn mean_duty(units: &[Unit], duties: &[f32]) -> f32 {
+    let fans: usize = units.iter().map(|unit| unit.headers.len()).sum();
+    let total: f32 = units.iter().zip(duties).map(|(unit, duty)| unit.headers.len() as f32 * duty).sum();
+    total / fans as f32
+}
+
+fn order_styles(shapes: &mut [Vec<Shape>; 3], units: &[Unit], loads: &[Option<Load>]) {
+    for s in 1..shapes.len() {
+        let (slower, faster) = shapes.split_at_mut(s);
+        for (shape, quieter) in faster[0].iter_mut().zip(&slower[s - 1]) {
+            shape.keep_above(quieter);
+        }
+    }
+
+    // A faster curve can cool a load enough to slow other fans. When that reverses the
+    // average duty, share the faster style's curves where the quieter ones do not fit.
+    for s in (1..shapes.len()).rev() {
+        let (slower, faster) = shapes.split_at_mut(s);
+        let faster = &faster[0];
+        let quieter = &mut slower[s - 1];
+        let measured: Vec<_> = loads.iter().enumerate().filter_map(|(l, load)| {
+            let load = load.as_ref()?;
+            Some((l, load, mean_duty(units, &settle(units, faster, load, l).2)))
+        }).collect();
+        let ordered = |shapes: &[Shape]| measured.iter().all(|&(l, load, faster)| {
+            mean_duty(units, &settle(units, shapes, load, l).2) <= faster
+        });
+        if !ordered(quieter) {
+            let mut shared = faster.clone();
+            for (u, shape) in quieter.iter().enumerate() {
+                shared[u] = shape.clone();
+                if !ordered(&shared) {
+                    shared[u] = faster[u].clone();
+                }
+            }
+            *quieter = shared;
+        }
+    }
 }
 
 /// The response for a role and style. A CPU fan and a pump answer sooner than case fans, whose
@@ -797,10 +972,10 @@ fn sensor(config: &mut Config, name: &str, kind: SensorKind) -> String {
     name
 }
 
-/// What the unit's profile reads. A CPU fan reads the CPU itself, and its response skips
-/// spikes. Case fans read averages: their air follows the heat of the last seconds.
+/// The CPU fan can react to package heat directly. Case airflow and coolant respond to the
+/// heat of the last few seconds.
 fn input_sensor(config: &mut Config, role: Role, input: Input) -> String {
-    let (cpu, gpu) = if role == Role::Case {
+    let (cpu, gpu) = if role != Role::Cpu {
         let average = |source: &str, time_window_seconds| SensorKind::TimeAverage { source: source.into(), time_window_seconds };
         let cpu = (input != Input::Gpu).then(|| sensor(config, "CPU Avg", average(SOURCE_CPU_PACKAGE, CPU_WINDOW_S)));
         let gpu = (input != Input::Cpu).then(|| sensor(config, "GPU Avg", average(SOURCE_GPU_CORE, GPU_WINDOW_S)));
@@ -810,7 +985,7 @@ fn input_sensor(config: &mut Config, role: Role, input: Input) -> String {
     };
     match (cpu, gpu) {
         (Some(cpu), Some(gpu)) => {
-            let name = if role == Role::Case { "Case Temp" } else { "CPU or GPU" };
+            let name = if role == Role::Cpu { "CPU or GPU" } else { "Case Temp" };
             sensor(config, name, SensorKind::Mix { mix_function: MixFunction::Max, sources: vec![cpu, gpu] })
         }
         (cpu, gpu) => cpu.or(gpu).unwrap_or_else(|| SOURCE_CPU_PACKAGE.into()),
@@ -841,14 +1016,15 @@ fn assign(config: &mut Config, headers: &[u8], profile: Option<&str>) {
 fn apply(board: &BoardDescription, config: &Config, calibrations: &Calibrations, units: &[Unit], shapes: &[Shape], style: Style) -> Config {
     let mut new = config.clone();
     let mapped = || units.iter().flat_map(|unit| unit.headers.iter().copied());
-    let replaced: BTreeSet<String> =
+    let mut replaced: BTreeSet<String> =
         mapped().filter_map(|index| channel(config, index).and_then(|channel| config.profile_for(channel)).cloned()).collect();
     for unit in units {
         assign(&mut new, &unit.headers, None);
     }
     // One of them may have been the last to name another.
     while let Some(place) = new.profiles.iter().position(|profile| replaced.contains(&profile.name) && !in_use(&new, &profile.name)) {
-        new.profiles.remove(place);
+        let removed = new.profiles.remove(place);
+        replaced.extend(removed.curve.inputs().map(str::to_string));
     }
     for (unit, shape) in units.iter().zip(shapes) {
         let sensor = input_sensor(&mut new, unit.role, unit.input);
@@ -871,7 +1047,7 @@ fn apply(board: &BoardDescription, config: &Config, calibrations: &Calibrations,
                 channel.start_duration_ms = channel.start_duration_ms.max(START_MS);
             }
             if shape.stop > 0 {
-                channel.stop_duty = fan.map_or(shape.stop, |fan| fan.min_duty);
+                channel.stop_duty = shape.stop;
             } else {
                 channel.stop_duty = 0;
                 channel.min_duty = floor(role, minimum, channel, fan);
@@ -881,65 +1057,37 @@ fn apply(board: &BoardDescription, config: &Config, calibrations: &Calibrations,
     new
 }
 
-/// The largest rise of one temperature: how much, at which duty and under which load.
-fn largest<'a>(unit: &Unit, loads: &[Option<Load<'a>>], rise: impl Fn(&Answer) -> f32) -> Option<(f32, u8, &'a str)> {
-    unit.answers.iter().zip(loads).filter_map(|(answer, load)| {
-        let (answer, load) = (answer.as_ref()?, load.as_ref()?);
-        (answer.finding == Finding::Measured).then(|| (rise(answer), answer.lowest, load.name))
-    }).reduce(|best, next| if next.0 > best.0 { next } else { best })
-}
-
-/// The sentence for one group: what it does, and the readings behind it.
-fn note(unit: &Unit, shape: &Shape, style: Style, loads: &[Option<Load>]) -> String {
+/// The new curve and the readings behind it.
+fn note(unit: &Unit, shape: &Shape, loads: &[Option<Load>]) -> String {
     let idle = shape.idle();
     let mut text = match shape.start_c() {
         Some(start) => format!("{}: off while cool, {}% from {start:.0} °C", unit.name, shape.stop),
         None => format!("{}: {idle}% while cool", unit.name),
     };
-    if let Some((temp, duty)) = shape.last.filter(|(_, duty)| *duty > idle.max(shape.stop)) {
-        text += &format!(", {duty}% at {temp:.0} °C");
-    }
-    text += &format!(" and 100% from {:.0} °C, following {}", shape.full_c(), unit.input.words());
-
-    let cpu = largest(unit, loads, Answer::cpu_rise);
-    let gpu = largest(unit, loads, Answer::gpu_rise);
-    if unit.useful {
-        let mut rises = Vec::new();
-        for (what, rise) in [("CPU", cpu), ("GPU", gpu)] {
-            if let Some((rise, duty, load)) = rise.filter(|(rise, ..)| *rise > SMALL_RISE_C) {
-                rises.push(format!("the {what} ran {rise:.1} °C hotter at {duty}% than at full speed under {load}"));
-            }
+    text += &format!(" and 100% from {:.0} °C, following {}.", shape.full_c(), unit.input.words());
+    let answers = || unit.answers.iter().zip(loads).filter_map(|(answer, load)| Some((answer.as_ref()?, load.as_ref()?)));
+    for (what, follows, peak) in [
+        ("CPU", unit.input != Input::Gpu, (|a: &Answer| a.cpu_peak) as fn(&Answer) -> _),
+        ("GPU", unit.input != Input::Cpu, |a: &Answer| a.gpu_peak),
+    ] {
+        if !follows { continue; }
+        let largest = answers().filter_map(|(answer, load)| peak(answer).map(|(rise, duty)| (rise, duty, load.name)))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((rise, duty, load)) = largest {
+            text += &format!(" Under {load}, the {what} was {rise:.1} °C hotter at {duty}% than at full speed.");
         }
-        text += &format!(", because {}", rises.join(" and "));
-        let knee = unit.answers.iter().flatten().filter(|answer| answer.finding == Finding::Measured).map(|answer| answer.knee).max();
-        if let Some(knee) = knee.filter(|knee| *knee < REFERENCE) {
-            text += &format!(", and more than {knee}% did not help");
+    }
+    for (answer, load) in answers().filter(|(answer, _)| answer.limited) {
+        if answer.lowest == REFERENCE {
+            text += &format!(" Under {}, the sweep ended at the temperature limit with every fan at full speed.", load.name);
+        } else {
+            text += &format!(" Under {}, the sweep reached the temperature limit. The lowest recorded duty was {}%.", load.name, answer.lowest);
         }
-    } else if let Some((rise, duty, _)) = cpu {
-        let most = rise.max(gpu.map_or(0.0, |gpu| gpu.0));
-        text += &format!(", because at {duty}% no temperature rose by more than {most:.1} °C");
-    } else {
-        text += ", because no lower speed could be measured";
-    }
-    // The coolest of the loads the fans cannot hold is the one that sets full duty.
-    let held = unit.answers.iter().zip(loads).filter_map(|(answer, load)| {
-        let load = load.as_ref()?;
-        let temp = unit.input.read(load.cpu, load.gpu)?;
-        (answer.as_ref()?.finding == Finding::Hot).then_some((temp, load.name))
-    }).reduce(|best, next| if next.0 < best.0 { next } else { best });
-    if let Some((temp, load)) = held {
-        text += &format!("; under {load} it was {temp:.0} °C even with every fan at full speed");
-    }
-    if let Some(what) = unit.untested {
-        text += &format!("; no measured load heated the {what}, so it follows that too");
     }
     if !unit.calibrated {
-        text += &format!("; not calibrated, so never below {}%", unit.floor);
+        text += " Calibration was missing for at least one fan.";
     }
-    if style == Style::Silent && unit.held_by_minimum {
-        text += "; it could stop while cool if its minimum duty were 0%";
-    }
-    text + "."
+    text
 }
 
 /// The three configurations, in the order of [`Style::ALL`]. `config` is the configuration
@@ -953,51 +1101,55 @@ pub fn generate(
     if maps.loads().iter().all(|map| map.groups.is_empty()) {
         return Err("There is no cooling map to build from. Measure one first.".into());
     }
-    let (mut units, left) = units(board, config, calibrations, maps);
-    units.retain(|unit| unit.answers.iter().any(Option::is_some));
+    // A GPU that is gone now would keep its fans at full duty.
+    let newest = maps.loads().iter().map(|map| map.unix_s).max();
+    let has_gpu = maps.loads().iter().filter(|map| Some(map.unix_s) == newest)
+        .flat_map(|map| &map.groups).flat_map(|group| &group.readings).any(|reading| reading.gpu.is_some_and(f32::is_finite));
+    let (mut units, left) = units(board, config, calibrations, maps, has_gpu);
     if units.is_empty() {
         return Err("The cooling map does not fit the fans of this configuration. Measure it again.".into());
     }
-    // A GPU that is gone now would keep its fans at full duty.
-    let newest = maps.loads().iter().max_by_key(|map| map.unix_s);
-    let has_gpu = newest.is_some_and(|map| {
-        map.groups.iter().flat_map(|group| &group.readings).any(|reading| reading.gpu.is_some_and(f32::is_finite))
-    });
     let loads = loads(maps, &units);
     for unit in &mut units {
-        decide_input(unit, &loads, has_gpu);
+        decide_input(unit, has_gpu);
     }
+    include_small_inputs(&mut units, &loads);
     let chosen: Vec<Option<[Vec<u8>; 3]>> =
         loads.iter().enumerate().map(|(l, load)| load.as_ref().map(|load| choose(&units, load, l))).collect();
 
-    Style::ALL.into_iter().map(|style| {
-        let shapes: Vec<Shape> =
-            units.iter().enumerate().map(|(u, unit)| shape(unit, u, style, &loads, &chosen, &units)).collect();
+    let mut shapes = Style::ALL.map(|style| {
+        units.iter().enumerate().map(|(u, unit)| shape(unit, u, style, &loads, &chosen, &units)).collect()
+    });
+    order_styles(&mut shapes, &units, &loads);
+    Style::ALL.into_iter().zip(shapes).map(|(style, shapes)| {
         let new = apply(board, config, calibrations, &units, &shapes, style);
+        for (kind, count) in [("profiles", new.profiles.len()), ("sensors", new.sensors.len())] {
+            if count > 128 {
+                return Err(format!("{} would need {count} {kind}. The limit is 128.", style.name()));
+            }
+        }
         new.validate_for_board(Some(board))
             .map_err(|errors| format!("The {} configuration would not be valid: {}", style.name(), errors.join("; ")))?;
 
-        let mut notes: Vec<String> = units.iter().zip(&shapes).map(|(unit, shape)| note(unit, shape, style, &loads)).collect();
+        let mut notes: Vec<String> = units.iter().zip(&shapes).map(|(unit, shape)| note(unit, shape, &loads)).collect();
         for name in &left {
             notes.push(format!("{name}: keeps its profile, because its fans are grouped differently now or left to the BIOS."));
         }
-        let fans: usize = units.iter().map(|unit| unit.headers.len()).sum();
         let mut expected = Vec::new();
         for (l, load) in loads.iter().enumerate() {
             let Some(load) = load else { continue };
             let (cpu, gpu, duties) = settle(&units, &shapes, load, l);
-            let beyond = units.iter().zip(&duties).any(|(unit, duty)| {
-                duty + 0.5 < unit.answers[l].as_ref().map_or(f32::from(REFERENCE), |answer| f32::from(answer.lowest))
-            });
-            if beyond || load.partial {
-                let gpu = gpu.map_or(String::new(), |gpu| format!(" and {gpu:.0} °C for the GPU"));
-                notes.push(format!(
-                    "{}: expect at least {cpu:.0} °C for the CPU{gpu}, only a lower bound, because some fans would run at speeds that were not measured under this load.",
-                    load.name
-                ));
+            let answers = || units.iter().filter_map(|unit| unit.answers[l].as_ref());
+            if answers().any(|answer| answer.unsettled) {
+                notes.push(format!("Under {}, some temperatures did not settle before the step ended.", load.name));
             }
-            let total: f32 = units.iter().zip(&duties).map(|(unit, duty)| unit.headers.len() as f32 * duty).sum();
-            expected.push(Expected { load: load.name.to_string(), cpu, gpu, duty: total / fans as f32 });
+            if load.partial || answers().count() < units.len() {
+                notes.push(format!("Under {}, the estimate omits fans with no matching measurements.", load.name));
+            }
+            if units.iter().zip(&duties).any(|(unit, duty)| unit.answers[l].as_ref().is_some_and(|answer| duty + 0.5 < f32::from(answer.lowest))) {
+                notes.push(format!("Under {}, some fans would run below their lowest tested speed.", load.name));
+            }
+            expected.push(Expected { load: load.name.to_string(), cpu, gpu, duty: mean_duty(&units, &duties) });
         }
         Ok(Preset { style, config: new, notes, expected })
     }).collect()

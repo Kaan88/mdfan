@@ -1899,6 +1899,51 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_silent_graph_starts_when_its_accepted_target_reaches_stop_duty() {
+        use fanctl_core::board::MSI_MPG_Z790_CARBON_WIFI as BOARD;
+        use fanctl_core::calibration::{Calibrations, Fan};
+        use fanctl_core::cooling_map::{GroupMap, LoadMap, Maps, Reading};
+        use fanctl_core::generator;
+
+        let mut calibrations = Calibrations::new(BOARD);
+        calibrations.set(Fan {
+            index: 2, header: BOARD.headers[2].name.into(), max_rpm: 1500, min_duty: 35, min_rpm: 500,
+            stops: true, start_duty: Some(40), start_ms: 2000, table: vec![(100, 1500), (35, 500)], unix_s: 0,
+        });
+        let mut maps = Maps::new(BOARD);
+        maps.set(LoadMap {
+            load: "Render".into(), unix_s: 1, limit_c: 90., groups: vec![GroupMap {
+                name: "Case".into(), headers: vec![2], limited: false,
+                readings: [(100, 65.), (70, 66.), (35, 82.)].map(|(duty, cpu)| Reading {
+                    duty, cpu, gpu: None, rpm: None, settled: true, seconds: 90,
+                }).to_vec(),
+            }],
+        });
+        for period_ms in [500, 1000, 5000] {
+            let mut config = Config::example();
+            config.channels[2].min_duty = 0;
+            config.poll_interval_ms = period_ms;
+            let presets = generator::generate(BOARD, &config, &calibrations, &maps).unwrap();
+            let mut engine = Engine::with_headers(&presets[0].config, Some(BOARD.headers));
+            let period = f64::from(period_ms) / 1000.;
+            let mut started = false;
+            for ms in (0..=120_000).step_by(period_ms as usize) {
+                let cpu = if ms < 30_000 { 35. } else { 70. };
+                let channel = engine.tick(f64::from(ms) / 1000., &Inputs { cpu_package: Some(cpu), gpu_core: None }).channels[2];
+                if started {
+                    assert!(channel.applied_duty.unwrap() >= 35, "poll period {period} s");
+                } else if channel.target_duty.is_some_and(|duty| duty >= 35.) {
+                    assert_eq!(channel.applied_duty, Some(40), "poll period {period} s");
+                    started = true;
+                } else {
+                    assert_eq!(channel.applied_duty, Some(0), "poll period {period} s");
+                }
+            }
+            assert!(started, "poll period {period} s");
+        }
+    }
+
+    #[test]
     fn a_graph_at_the_critical_temperature_says_so_and_keeps_its_response() {
         let mut cfg = typed(Curve::Graph, &[(20., 30), (90., 100)]);
         cfg.profiles[0].function = standard_function(5, 3., false);

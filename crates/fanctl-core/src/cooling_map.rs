@@ -1018,7 +1018,7 @@ mod tests {
 
     fn fan(index: u8, min_duty: u8) -> Fan {
         Fan {
-            index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 600, stops: true,
+            index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 600, stopped_at: Some(min_duty - 1),
             start_duty: Some(min_duty), start_ms: 2_000, table: vec![(100, 1500), (min_duty, 600)], unix_s: 0,
         }
     }

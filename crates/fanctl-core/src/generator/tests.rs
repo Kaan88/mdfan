@@ -27,7 +27,7 @@ fn maps(loads: Vec<(&str, Vec<GroupMap>)>) -> Maps {
 
 fn fan(index: u8, min_duty: u8, stops: bool) -> Fan {
     Fan {
-        index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 500, stops,
+        index, header: BOARD.headers[usize::from(index)].name.into(), max_rpm: 1500, min_duty, min_rpm: 500, stopped_at: stops.then(|| min_duty - 1),
         start_duty: stops.then_some(min_duty + 5), start_ms: if stops { 2_040 } else { 0 }, table: vec![(100, 1500), (min_duty, 500)], unix_s: 0,
     }
 }
@@ -100,7 +100,7 @@ fn check(config: &Config, calibrations: &Calibrations, maps: &Maps, presets: &[P
             let known = calibrations.fan(usize::from(index));
             if after.stop_duty > 0 {
                 let known = known.expect("an unknown fan is stopped");
-                assert!(style == Style::Silent && kind == Role::Case && known.stops && before.min_duty == 0, "{what}");
+                assert!(style == Style::Silent && kind == Role::Case && known.stops() && before.min_duty == 0, "{what}");
                 assert!(after.stop_duty >= known.min_duty && after.start_duty >= known.start_duty.unwrap(), "{what}");
                 let start = points.iter().find(|point| point.1 >= after.stop_duty).unwrap().0;
                 assert!((LOWEST_START_C..=START_C).contains(&start), "starts at {start}. {what}");

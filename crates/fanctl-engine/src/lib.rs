@@ -526,13 +526,19 @@ impl Engine {
         *self = next;
     }
 
-    /// The next tick starts this header's fan as from rest: it stands still although it is
-    /// driven, or its starting write failed. False when that would not raise its duty.
+    /// This header's fan may be at rest, whatever it was commanded: the next duty above 0% gets
+    /// its Start. For a header taken from the BIOS, and after a write that failed.
+    pub fn restart(&mut self, index: usize) {
+        if let Some(Some(channel)) = self.channels.get_mut(index) { channel.commanded_on = false; }
+    }
+
+    /// [`restart`](Self::restart) for a fan that stands still although it is driven. False, and
+    /// nothing changes, when it is driven at its Start or above already.
     pub fn start_again(&mut self, index: usize) -> bool {
-        let Some(channel) = self.channels.get_mut(index).and_then(Option::as_mut) else { return false };
-        if channel.last_written.is_none_or(|duty| duty == 0 || duty > channel.start_duty) { return false; }
-        channel.commanded_on = false;
-        true
+        let raises = self.channels.get(index).and_then(Option::as_ref)
+            .is_some_and(|channel| channel.last_written.is_some_and(|duty| duty > 0 && duty < channel.start_duty));
+        if raises { self.restart(index); }
+        raises
     }
 
     /// Whether this physical header is inside an explicitly timed spin-up window.
@@ -630,7 +636,7 @@ impl Engine {
                 // Imported control rates belong to the destination, after combining demands.
                 // After a startup pulse, rate-limit from the pre-pulse demand; when starting
                 // from a full stop into >= stop_duty, do not trap the fan below stop_duty.
-                let base = channel.after_start.take().or(channel.last_written);
+                let base = channel.after_start.take().map(|duty| Self::limited(channel, duty)).or(channel.last_written);
                 let f = &profile.config.function;
                 let stepped = if let Some(last) = base
                     && !matches!(profile.config.curve, Curve::Linear)
@@ -649,13 +655,18 @@ impl Engine {
         &self.output
     }
 
+    /// The demand after Stop and the floor, without a startup pulse.
+    fn limited(channel: &ChannelState, duty: u8) -> u8 {
+        let requested = if duty < channel.stop_duty { 0 } else { duty };
+        requested.max(channel.min_duty)
+    }
+
     fn apply_limits(channel: &mut ChannelState, duty: u8, now_secs: f64) -> u8 {
         // The function's step decision, then stop_duty, then the channel's min_duty floor and
         // pump floor, then any startup pulse from a full stop. NOTE(port): CoolerControl has no
         // min-duty floor in the engine (device-side clamping); the function state tracks the
         // pre-floor duty, so these behave like write-time clamps, not like function inputs.
-        let requested = if duty < channel.stop_duty { 0 } else { duty };
-        let mut floored = requested.max(channel.min_duty);
+        let mut floored = Self::limited(channel, duty);
         let starting = !channel.commanded_on && floored > 0;
         channel.commanded_on = floored > 0;
         if starting {
@@ -968,6 +979,31 @@ mod tests {
         assert_eq!(series(&cfg, &[30.; 4]), [50, 50, 20, 20]);
         cfg.channels[0].min_duty = 60;
         assert_eq!(series(&cfg, &[30.; 3]), [60, 60, 60]);
+    }
+
+    #[test]
+    fn a_start_given_again_never_leaves_a_step_limited_fan_behind() {
+        // Low duty 10% under a Minimum of 30%, then five points more per poll of five seconds.
+        for duration_ms in [0, 2_000, 10_000] {
+            let mut cfg = typed(Curve::Trigger { response: 0, response_down: None }, &[(40., 10), (70., 100)]);
+            let f = &mut cfg.profiles[0].function;
+            (f.step_size_max, f.step_size_min_decreasing, f.step_size_max_decreasing) = (5, 1, 100);
+            let channel = &mut cfg.channels[0];
+            (channel.min_duty, channel.start_duty, channel.start_duration_ms) = (30, 40, duration_ms);
+            let run = |again: Option<usize>| {
+                let mut engine = Engine::new(&cfg);
+                (0..24).map(|i| {
+                    if again == Some(i) { assert!(engine.start_again(0)); }
+                    let temp = if i < 6 { 30. } else { 80. };
+                    engine.tick(5. * i as f64, &Inputs { cpu_package: Some(temp), gpu_core: None }).channels[0].applied_duty.unwrap()
+                }).collect::<Vec<_>>()
+            };
+            let plain = run(None);
+            for at in 4..7 {
+                let again = run(Some(at));
+                assert!(again.iter().zip(&plain).all(|(again, plain)| again >= plain), "{duration_ms} ms, at {at}:\n{again:?}\n{plain:?}");
+            }
+        }
     }
 
     #[test]
@@ -1917,7 +1953,7 @@ mod tests {
         let mut calibrations = Calibrations::new(BOARD);
         calibrations.set(Fan {
             index: 2, header: BOARD.headers[2].name.into(), max_rpm: 1500, min_duty: 35, min_rpm: 500,
-            stops: true, start_duty: Some(40), start_ms: 2000, table: vec![(100, 1500), (35, 500)], unix_s: 0,
+            stopped_at: Some(34), start_duty: Some(40), start_ms: 2000, table: vec![(100, 1500), (35, 500)], unix_s: 0,
         });
         let mut maps = Maps::new(BOARD);
         maps.set(LoadMap {

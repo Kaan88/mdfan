@@ -75,7 +75,8 @@ pub fn fan_json(fan: &Fan) -> Value {
         "max_rpm": fan.max_rpm,
         "min_duty": fan.min_duty,
         "min_rpm": fan.min_rpm,
-        "stops": fan.stops,
+        "stops": fan.stops(),
+        "stopped_at": fan.stopped_at,
         "start_duty": fan.start_duty,
         "start_ms": fan.start_ms,
         "table": fan.table.iter().map(|(duty, rpm)| json!({ "duty": duty, "rpm": rpm })).collect::<Vec<_>>(),
@@ -234,12 +235,12 @@ mod tests {
 
     #[test]
     fn a_summary_names_what_was_found() {
-        let fan = Fan { index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty: 30, min_rpm: 610, stops: true, start_duty: Some(40), start_ms: 2_040,
+        let fan = Fan { index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty: 30, min_rpm: 610, stopped_at: Some(29), start_duty: Some(40), start_ms: 2_040,
             table: vec![(100, 1500), (30, 610)], unix_s: 0 };
         assert_eq!(summary(&fan), "SYS_FAN1: top speed 1500 rpm, runs from 30% (610 rpm), starts at 40% within 2.0 s.");
-        let pump = Fan { header: "PUMP_FAN".into(), min_duty: 50, stops: false, start_duty: None, start_ms: 0, ..fan.clone() };
+        let pump = Fan { header: "PUMP_FAN".into(), min_duty: 50, stopped_at: None, start_duty: None, start_ms: 0, ..fan.clone() };
         assert!(summary(&pump).ends_with("runs from 50% (610 rpm), never run slower."));
-        let always = Fan { min_duty: 0, stops: false, start_duty: None, start_ms: 0, ..fan };
+        let always = Fan { min_duty: 0, stopped_at: None, start_duty: None, start_ms: 0, ..fan };
         assert!(summary(&always).ends_with("turns at 0%."));
     }
 }

@@ -342,7 +342,7 @@ mod render {
                 let mut demo_m = DemoStatus::new(Config::example());
                 prime(&mut measure, &mut demo_m, 12, now);
                 let measured = |index: u8, header: &str, max_rpm: u16, min: (u8, u16), start: Option<u8>| fanctl_core::calibration::Fan {
-                    index, header: header.into(), max_rpm, min_duty: min.0, min_rpm: min.1, stops: start.is_some(), start_duty: start,
+                    index, header: header.into(), max_rpm, min_duty: min.0, min_rpm: min.1, stopped_at: start.map(|_| min.0 - 1), start_duty: start,
                     start_ms: if start.is_some() { 2_000 } else { 0 }, table: vec![(100, max_rpm), (min.0, min.1)], unix_s: 0,
                 };
                 measure.measure_view_for_test(

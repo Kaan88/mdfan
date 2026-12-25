@@ -363,7 +363,7 @@ fn floor(role: Role, minimum: u8, channel: &Channel, fan: Option<&Fan>) -> u8 {
 }
 
 fn can_stop(role: Role, fan: Option<&Fan>) -> bool {
-    role == Role::Case && fan.is_some_and(|fan| fan.stops && fan.start_duty.is_some() && (1..=100).contains(&fan.min_duty))
+    role == Role::Case && fan.is_some_and(|fan| fan.stops() && fan.start_duty.is_some() && (1..=100).contains(&fan.min_duty))
 }
 
 fn channel(config: &Config, index: u8) -> Option<&Channel> {

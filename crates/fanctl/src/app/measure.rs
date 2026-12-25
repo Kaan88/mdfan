@@ -62,15 +62,16 @@ const DURATION_STEP_MS: u32 = 100;
 /// The header's settings with what its fan's measurement says; `None` when that changes
 /// nothing. Start is the duty that starts the fan from rest, for as long as it took to turn.
 /// A Minimum above 0% is to keep the fan turning, so it is raised to where the fan does. With one
-/// of 0% the fan may rest, and Stop is raised to the same duty: one percent less stopped the fan,
-/// so no turning fan is switched off, and only one that was switched off gets its Start again.
+/// of 0% the fan may rest: Stop is raised to just above the highest duty that stopped it, so no
+/// turning fan is switched off, and one that rests gets its Start. That is the lowest steady duty
+/// too, unless the speed did not settle in between: a fan that stalls there is started again.
 /// A fan that was never stopped (a pump, or one that turns at 0%) has nothing to start or stop.
 pub(super) fn with_measured(fan: &Fan, channel: &Channel) -> Option<Channel> {
-    let start_duty = fan.start_duty.filter(|_| fan.stops)?;
+    let start_duty = fan.start_duty.filter(|_| fan.stops())?;
     let next = Channel {
         start_duty: start_duty.max(fan.min_duty),
         start_duration_ms: fan.start_ms.min(DURATION_MAX_MS).next_multiple_of(DURATION_STEP_MS),
-        stop_duty: if channel.min_duty == 0 { channel.stop_duty.max(fan.min_duty) } else { channel.stop_duty },
+        stop_duty: if channel.min_duty == 0 { channel.stop_duty.max(fan.stopped_at? + 1) } else { channel.stop_duty },
         min_duty: if channel.min_duty == 0 { 0 } else { channel.min_duty.max(fan.min_duty) },
         ..channel.clone()
     };
@@ -626,7 +627,7 @@ mod tests {
     }
 
     fn measured(min_duty: u8, start_duty: u8, start_ms: u32) -> Fan {
-        Fan { index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty, min_rpm: 500, stops: true, start_duty: Some(start_duty), start_ms,
+        Fan { index: 2, header: "SYS_FAN1".into(), max_rpm: 1500, min_duty, min_rpm: 500, stopped_at: Some(min_duty - 1), start_duty: Some(start_duty), start_ms,
             table: vec![(100, 1500), (min_duty, 500)], unix_s: 0 }
     }
 
@@ -707,7 +708,12 @@ mod tests {
             assert_eq!(with_measured(&fan, &Channel { stop_duty: set, ..channel.clone() }).unwrap().stop_duty, stop);
         }
         // With a Minimum the fan never rests, so Stop stays as it is.
-        assert_eq!(with_measured(&fan, &Channel { min_duty: 20, ..channel }).unwrap().stop_duty, 0);
+        assert_eq!(with_measured(&fan, &Channel { min_duty: 20, ..channel.clone() }).unwrap().stop_duty, 0);
+        // One that hunts from 18% to 23% turns there: it is not switched off, and a Minimum keeps
+        // it above that.
+        let hunts = Fan { stopped_at: Some(17), ..measured(24, 35, 2_000) };
+        assert_eq!(with_measured(&hunts, &channel).unwrap().stop_duty, 18);
+        assert_eq!(with_measured(&hunts, &Channel { min_duty: 18, ..channel }).unwrap().min_duty, 24);
     }
 
     #[test]
@@ -792,7 +798,7 @@ mod tests {
         bench.run_to_end();
         // The demo's SYS_FAN1 stops below 22% and starts from rest at 32%.
         let Row::Measured(fan) = bench.app.measure_row(2) else { panic!("{:?}", bench.app.measure_row(2)) };
-        assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (22, true, Some(32)));
+        assert_eq!((fan.min_duty, fan.stops(), fan.start_duty), (22, true, Some(32)));
         assert!(fan.max_rpm > 1700 && fan.min_rpm > 700, "{fan:?}");
         assert_eq!(bench.app.measure_note(), (HELP.to_owned(), false));
         bench.tick();
@@ -843,7 +849,7 @@ mod tests {
         }
         assert_eq!(lowest, 50.0);
         let Row::Measured(fan) = bench.app.measure_row(1) else { panic!("{:?}", bench.app.measure_row(1)) };
-        assert_eq!((fan.min_duty, fan.stops, fan.start_duty), (50, false, None));
+        assert_eq!((fan.min_duty, fan.stops(), fan.start_duty), (50, false, None));
         assert_eq!(with_measured(fan, &bench.app.edit.channels[1]), None);
         assert_eq!(bench.app.measured_changes(), []);
     }

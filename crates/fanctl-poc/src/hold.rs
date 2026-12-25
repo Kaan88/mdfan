@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use fanctl_core::board::{BoardDescription, Header, HeaderRole};
 use fanctl_core::config::{CHANNEL_COUNT, Channel};
 use fanctl_core::control::{ENGINE_WINDOW_CLASS, HOLD_END, HOLD_SECONDS, MSG_HOLD};
-use fanctl_core::hold::{Exclusive, Renewal, applied, ended, refusal};
+use fanctl_core::hold::{Exclusive, Renewal, RunOrigin, applied, ended, refusal};
 use fanctl_core::section_security::latest_status;
-use fanctl_core::status::{ChannelStatus, StatusBlock};
+use fanctl_core::status::StatusBlock;
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
@@ -151,7 +151,7 @@ impl Session {
         let until = Instant::now() + FOLLOW_END;
         while let Ok(Some(block)) = self.next_tick(Some(until)) {
             each(&block);
-            if indices.iter().all(|&index| returned(&block.channels[index])) {
+            if indices.iter().all(|&index| returned(&block, index)) {
                 return Some(block);
             }
         }
@@ -159,8 +159,10 @@ impl Session {
     }
 }
 
-fn returned(channel: &ChannelStatus) -> bool {
-    !channel.held() && !channel.after_hold() && channel.identify_seconds() == 0
+/// An engine that has not opened the hardware reports no header, so it confirms none.
+fn returned(block: &StatusBlock, index: usize) -> bool {
+    let channel = &block.channels[index];
+    index < block.channel_count() && !channel.held() && !channel.after_hold() && channel.identify_seconds() == 0
         && (channel.applied_duty.is_finite() || channel.manual == 0)
 }
 
@@ -257,11 +259,11 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
     let config = if header.role == HeaderRole::FanOrPump && percent < header.min_duty() {
         let block = session.next_tick(Some(Instant::now() + FIRST_STATUS))?
             .ok_or("the engine published no status in time.")?;
-        Some(running(board, &block)?.1)
+        Some((RunOrigin::from(&block), running(board, &block)?.1))
     } else {
         None
     };
-    let channel = config.as_ref().and_then(|config| config.channels.iter().find(|channel| usize::from(channel.index) == index));
+    let channel = config.as_ref().and_then(|(_, config)| config.channels.iter().find(|channel| usize::from(channel.index) == index));
     let expected = expected_duty(header, channel, percent);
     out.line(format!("Asking the mdfan engine to hold {} (index {index}) at {percent}% for {seconds} s. Ctrl+C ends it.", header.name));
     if expected > percent {
@@ -281,6 +283,10 @@ pub fn run_hold(board: &BoardDescription, request: HoldRequest, out: Out) -> Res
             };
         };
         out.line(line(started.elapsed().as_secs(), header.name, &block, index));
+        // Whether the header drives a pump, and so the duty to expect, came from the configuration.
+        if let Some(why) = config.as_ref().and_then(|(origin, _)| origin.changed(&block)) {
+            break Err(format!("the hold was ended: {why}"));
+        }
         if applied(&block, index, expected) {
             last_held = Some(reading(&block, index));
             if !taken {
@@ -362,17 +368,19 @@ mod tests {
 
     #[test]
     fn release_needs_an_applied_curve_or_confirmed_bios_control() {
-        let mut channel = StatusBlock::default().channels[2];
-        assert!(returned(&channel), "confirmed BIOS control");
-        channel.manual = 2;
-        assert!(!returned(&channel), "the write and hand-back were unconfirmed");
-        channel.manual = 1;
-        assert!(!returned(&channel), "manual mode but no known duty");
-        channel.applied_duty = 0.0;
-        assert!(returned(&channel), "a curve can ask the fan to stop");
+        let mut block = StatusBlock::default();
+        assert!(!returned(&block, 2), "an engine started since has not opened the hardware");
+        block.set_board("board", CHANNEL_COUNT);
+        assert!(returned(&block, 2), "confirmed BIOS control");
+        block.channels[2].manual = 2;
+        assert!(!returned(&block, 2), "the write and hand-back were unconfirmed");
+        block.channels[2].manual = 1;
+        assert!(!returned(&block, 2), "manual mode but no known duty");
+        block.channels[2].applied_duty = 0.0;
+        assert!(returned(&block, 2), "a curve can ask the fan to stop");
         for flags in [HELD, AFTER_HOLD, 3] {
-            channel.identify = flags;
-            assert!(!returned(&channel), "an override is still running");
+            block.channels[2].identify = flags;
+            assert!(!returned(&block, 2), "an override is still running");
         }
     }
 

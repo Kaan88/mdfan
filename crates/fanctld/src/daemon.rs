@@ -65,6 +65,11 @@ const HOLD_MAX_C: f32 = fanctl_engine::CRITICAL_TEMP as f32;
 /// the GPU read less than this.
 const HOLD_COOL_C: f32 = 90.0;
 
+/// Whether the CPU or the GPU reads [`HOLD_MAX_C`] or more.
+fn at_limit(inputs: &Inputs) -> bool {
+    [inputs.cpu_package, inputs.gpu_core].into_iter().flatten().any(|temp| temp >= HOLD_MAX_C)
+}
+
 struct Identify {
     channel: usize,
     deadline: Instant,
@@ -328,7 +333,7 @@ pub struct Daemon<B: Board> {
     held: [Option<Held>; CHANNEL_COUNT],
     /// The GPU has had a reading: a hold needs one from then on, as it always needs the CPU's.
     gpu_seen: bool,
-    /// A temperature at [`HOLD_MAX_C`] ended the holds and is not below [`HOLD_COOL_C`] yet.
+    /// A temperature was at [`HOLD_MAX_C`] and is not below [`HOLD_COOL_C`] yet.
     hold_hot: bool,
     /// Headers that still owe full duty after an overheat, once the engine takes them back.
     hot_handback: [bool; CHANNEL_COUNT],
@@ -677,15 +682,13 @@ impl<B: Board> Daemon<B> {
     /// limit every held header runs at full duty, whatever its curve asks for: an average or a
     /// slow response may not have seen it yet.
     fn end_holds(&mut self, now: Instant, inputs: &Inputs, headers: &[Header], snapshot: Option<&Snapshot>) {
-        let temps = || [inputs.cpu_package, inputs.gpu_core].into_iter().flatten();
-        let blind = self.hold_blind();
         if self.held.iter().all(Option::is_none) && !self.resting.contains(&true) {
             return;
         }
-        let hot = temps().any(|temp| temp >= HOLD_MAX_C);
+        let hot = at_limit(inputs);
         let all = if hot {
             Some("a temperature reached 100 °C")
-        } else if blind {
+        } else if self.hold_blind() {
             Some("a temperature reading is missing")
         } else {
             None
@@ -698,12 +701,12 @@ impl<B: Board> Daemon<B> {
             let speed = headers.get(channel).filter(|header| header.has_speed_signal(configured))
                 .and(snapshot).and_then(|snapshot| snapshot.channels[channel].rpm);
             let (unsure, why) = match self.held[channel] {
-                Some(Held::Full { until, hot }) => {
+                Some(Held::Full { until, hot: before }) => {
+                    // A temperature at the limit during a restart keeps it at full duty too.
+                    let hot = before || hot;
                     let started = until.is_some_and(|until| now >= until);
                     let over = if hot { started && !self.hold_hot && !command.failsafe } else { started || !wanted };
-                    if over {
-                        self.held[channel] = None;
-                    }
+                    self.held[channel] = (!over).then_some(Held::Full { until, hot });
                     continue;
                 }
                 Some(Held::Hold { deadline, ended, unsure, .. }) => {
@@ -724,7 +727,7 @@ impl<B: Board> Daemon<B> {
                     if std::mem::take(&mut self.hot_handback[channel]) {
                         self.held[channel] = Some(Held::Full { until: None, hot: true });
                     } else if wanted && speed.is_none_or(|rpm| rpm == 0) {
-                        self.held[channel] = Some(Held::Full { until: None, hot: false });
+                        self.held[channel] = Some(Held::Full { until: None, hot });
                         (self.log)(&format!("{} may rest after an earlier hold: restarting the fan at full duty", self.header_name(channel)));
                     }
                     continue;
@@ -732,7 +735,6 @@ impl<B: Board> Daemon<B> {
                 None => continue,
             };
             let critical = hot || command.failsafe;
-            self.hold_hot |= hot;
             let restart = speed.map_or(unsure, |rpm| rpm == 0) && wanted;
             self.held[channel] = (critical || restart).then_some(Held::Full { until: None, hot: critical });
             (self.log)(&format!("hold on {} ended: {why}{}", self.header_name(channel),
@@ -970,7 +972,9 @@ impl<B: Board> Daemon<B> {
         }
         self.gpu_seen |= inputs.gpu_core.is_some_and(f32::is_finite);
         let cool = |reading: Option<f32>| reading.is_some_and(|temp| temp.is_finite() && temp < HOLD_COOL_C);
-        if self.hold_hot && !self.hold_blind() && cool(inputs.cpu_package) && (!self.gpu_seen || cool(inputs.gpu_core)) {
+        if at_limit(&inputs) {
+            self.hold_hot = true;
+        } else if self.hold_hot && !self.hold_blind() && cool(inputs.cpu_package) && (!self.gpu_seen || cool(inputs.gpu_core)) {
             self.hold_hot = false;
             self.hot_handback.fill(false);
         }
@@ -3170,12 +3174,62 @@ mod tests {
             assert_eq!(held(&run.tick()), [2], "{source}: and holds are taken again");
             LOGGED.with_borrow_mut(Vec::clear);
         }
-        // Without a hold the engine's own rules apply, and none is taken at the limit.
-        let (mut run, _) = steady();
-        run.board().cpu = Some(100.0);
-        run.tick();
-        hold(&mut run, 2, Some(20));
-        assert_eq!((held(&run.tick()), run.daemon.hold_hot), (vec![], false));
+        // Without a hold the engine's own rules apply, also while paused, and none is taken
+        // until it is over.
+        for paused in [false, true] {
+            let (mut run, _) = steady();
+            if paused { run.daemon.request(Request::Pause, run.now()); }
+            run.board().cpu = Some(100.0);
+            run.tick();
+            if paused { run.daemon.request(Request::Resume, run.now()); }
+            for temp in [100.0, 95.0, 90.0] {
+                run.board().cpu = Some(temp);
+                run.tick();
+                hold(&mut run, 2, Some(20));
+                let status = run.tick();
+                assert_eq!((held(&status), after_hold(&status)), (vec![], vec![]), "at {temp}, paused: {paused}");
+            }
+            run.board().cpu = Some(89.0);
+            run.tick();
+            hold(&mut run, 2, Some(20));
+            assert_eq!(held(&run.tick()), [2], "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn a_restart_that_meets_an_overheat_lasts_until_that_is_over() {
+        for cpu_hot in [true, false] {
+            let set = |run: &mut Run, temp| {
+                if cpu_hot { run.board().cpu = Some(temp); } else { run.board().gpu = Some(temp); }
+            };
+            // The fan rests after its hold and restarts for two seconds when the heat comes.
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(0));
+            run.tick();
+            run.board().stopped = 1 << 2;
+            hold(&mut run, 2, None);
+            assert_eq!(after_hold(&run.tick()), [2]);
+            run.board().stopped = 0;
+            for temp in [100.0, 100.0, 100.0, 95.0, 95.0] {
+                set(&mut run, temp);
+                let status = run.tick();
+                assert_eq!((held(&status), after_hold(&status)), (vec![], vec![2]), "at {temp}, CPU: {cpu_hot}");
+                assert_eq!(run.daemon.last_raw[2], Some(255), "at {temp}, CPU: {cpu_hot}");
+                hold(&mut run, 3, Some(20)); // refused: the next tick shows none
+            }
+            set(&mut run, 89.0);
+            assert_eq!(after_hold(&run.tick()), NO_HEADERS);
+
+            // Cool for one reading only, before the two seconds at full duty are over.
+            let (mut run, _) = steady();
+            hold(&mut run, 2, Some(20));
+            run.tick();
+            for temp in [100.0, 89.0, 100.0, 95.0, 95.0] {
+                set(&mut run, temp);
+                assert_eq!(after_hold(&run.tick()), [2], "at {temp}, CPU: {cpu_hot}");
+                assert_eq!(run.daemon.last_raw[2], Some(255), "at {temp}, CPU: {cpu_hot}");
+            }
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ Not ordered yet:
 - Restarting a fan from 0 RPM
 - NVIDIA fans at full speed from 75 °C, holding until the card cools to 70 °C
 - NVIDIA recovery after its worker is killed, and sleep/wake with manual GPU control
-- Upgrade to 0.4.0 and uninstall
+- Upgrade from 0.5.0 and uninstall
 
 ## Sources
 

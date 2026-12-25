@@ -87,6 +87,11 @@ impl Fan {
         Some((f32::from(below.1) + (f32::from(above.1) - f32::from(below.1)) * share).round() as u16)
     }
 
+    /// The highest tested duty that stopped the fan: the half step below the lowest steady one.
+    pub fn stopped_at(&self) -> Option<u8> {
+        self.stops.then(|| self.min_duty.saturating_sub(HALF))
+    }
+
     /// Whether a run on `board` can have found this.
     fn valid(&self, board: &BoardDescription) -> bool {
         let Some(header) = board.headers.get(usize::from(self.index)).filter(|header| header.name == self.header) else { return false };
@@ -393,7 +398,8 @@ impl Run {
                 let stop = self.stop.unwrap_or(0);
                 self.go(Phase::Half, stop + HALF)
             }
-            (Phase::Kick, Seen::Stopped) if elapsed < START_MS => Next::Hold(self.duty),
+            // Longer than a start gets, so that one clock change cannot use it up.
+            (Phase::Kick, Seen::Stopped) if elapsed < 2 * START_MS => Next::Hold(self.duty),
             (Phase::Kick, Seen::Stopped) => Next::Failed(format!("{} did not start again at full duty.", self.name)),
             (Phase::Half, Seen::Steady(rpm)) => {
                 self.table.push((self.duty, rpm));
@@ -720,6 +726,24 @@ pub(crate) mod tests {
                 }
             };
             assert_eq!((fan.min_duty, fan.start_duty, failed), (35, Some(45), fails), "{:?}", sim.asked);
+        }
+    }
+
+    #[test]
+    fn a_clock_set_forward_does_not_fail_a_fan_that_restarts_slowly() {
+        let slow = || Sim { start_ms: 3_000, ..Sim::new(28, 37) };
+        let ticks = {
+            let mut sim = slow();
+            run(&mut sim, planned_run(2, header(2), None).unwrap()).unwrap();
+            sim.tick
+        };
+        for at in 2..ticks {
+            let fan = run_over(&mut slow(), |_, sim, block| {
+                if sim.tick >= at { block.unix_ms += 10_000; }
+            });
+            let fan = fan.unwrap_or_else(|why| panic!("set forward at tick {at}: {why}"));
+            assert_eq!(fan.min_duty, 30, "at tick {at}");
+            assert!(fan.start_duty.unwrap() >= 40, "at tick {at}: {fan:?}");
         }
     }
 

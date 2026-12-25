@@ -18,7 +18,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use super::{FanApp, Layout, T, fan_order, logic, ui};
 use crate::engine::Command;
 
-pub(super) const HELP: &str = "Measuring takes about two minutes a fan: full speed, then slower in steps until the fan stops, a restart, and up again until it starts. A pump is never run below 50%. Keep the PC idle: the fan's curve is off meanwhile, and the engine ends the measurement if a temperature reaches 100 °C. Results are kept for this board. On Start / Stop, Use measured fills in Start and Duration, corrects a Stop you set, and raises a Minimum that would stall the fan.";
+pub(super) const HELP: &str = "Measuring takes about two minutes a fan: full speed, then slower in steps until the fan stops, a restart, and up again until it starts. A pump is never run below 50%. Keep the PC idle: the fan's curve is off meanwhile, and the engine ends the measurement if a temperature reaches 100 °C. Results are kept for this board. On Start / Stop, Use measured fills in Start and Duration, and raises a Stop or Minimum at which the fan would stall.";
 /// No status from the engine for this long fails a run.
 const SILENT: Duration = Duration::from_secs(8);
 
@@ -61,16 +61,17 @@ const DURATION_STEP_MS: u32 = 100;
 
 /// The header's settings with what its fan's measurement says; `None` when that changes
 /// nothing. Start is the duty that starts the fan from rest, for as long as it took to turn.
-/// A Stop that is set becomes the lowest duty the fan keeps turning at. One of 0% stays: the fan
-/// may run now a little below that duty, and must not be switched off there. A Minimum below it
-/// would stall the fan where it is meant to keep it turning, so it is raised; one of 0% stays.
+/// A Minimum above 0% is to keep the fan turning, so it is raised to where the fan does. With one
+/// of 0% the fan may rest: Stop is raised to just above the duty that stopped it. The fan stands
+/// still below that anyway, but only one that was switched off gets its Start again. Higher, up to
+/// the lowest steady duty, it may well be running now and must not be switched off.
 /// A fan that was never stopped (a pump, or one that turns at 0%) has nothing to start or stop.
 pub(super) fn with_measured(fan: &Fan, channel: &Channel) -> Option<Channel> {
     let start_duty = fan.start_duty.filter(|_| fan.stops)?;
     let next = Channel {
         start_duty: start_duty.max(fan.min_duty),
         start_duration_ms: fan.start_ms.min(DURATION_MAX_MS).next_multiple_of(DURATION_STEP_MS),
-        stop_duty: if channel.stop_duty == 0 { 0 } else { fan.min_duty },
+        stop_duty: if channel.min_duty == 0 { channel.stop_duty.max(fan.stopped_at()? + 1) } else { channel.stop_duty },
         min_duty: if channel.min_duty == 0 { 0 } else { channel.min_duty.max(fan.min_duty) },
         ..channel.clone()
     };
@@ -669,24 +670,31 @@ mod tests {
         // Meant to keep turning, it now runs where it does instead of at a Minimum it stalls at.
         assert!(engine_output(&fan, (20, 0), &[38.4; 6]).iter().all(|duty| *duty >= 25));
         assert!(engine_output(&fan, (40, 0), &[38.4; 6]).iter().all(|duty| *duty >= 40), "a higher Minimum stays");
-        // With a Stop of its own it rests on purpose, and starts with its pulse once asked for more.
-        let out = engine_output(&fan, (0, 10), &[38.4, 38.4, 38.4, 60.0, 60.0]);
-        assert_eq!(&out[..3], [0, 0, 0], "{out:?}");
-        assert!(out[3] >= 35, "{out:?}");
+        // Allowed to rest, it is switched off at 15%, where it stood still anyway. So it gets its
+        // pulse once the curve asks for 30%, which keeps it turning but never starts it.
+        for stop in [0, 10] {
+            let out = engine_output(&fan, (0, stop), &[32.0, 32.0, 32.0, 44.0, 44.0]);
+            assert_eq!(&out[..3], [0, 0, 0], "Stop {stop}: {out:?}");
+            assert!(out[3] >= 35, "Stop {stop}: {out:?}");
+        }
     }
 
     #[test]
-    fn use_measured_never_stops_a_fan_that_has_no_stop() {
-        // Measured to run from 25%, it may well turn at the 23% its curve asks for.
+    fn use_measured_stops_no_fan_at_a_duty_that_may_keep_it_turning() {
+        // 20% stopped it and 25% did not: it may well turn at the 23% its curve asks for.
         let fan = measured(25, 35, 2_000);
         let channel = Channel { min_duty: 0, stop_duty: 0, ..Config::example().channels[2].clone() };
         let next = with_measured(&fan, &channel).unwrap();
-        assert_eq!((next.start_duty, next.start_duration_ms, next.stop_duty, next.min_duty), (35, 2_000, 0, 0));
+        assert_eq!((next.start_duty, next.start_duration_ms, next.stop_duty, next.min_duty), (35, 2_000, 21, 0));
         assert_eq!(with_measured(&fan, &next), None, "nothing left to use");
         let out = engine_output(&fan, (0, 0), &[38.4; 6]);
         assert!(out.iter().all(|duty| *duty >= 23), "{out:?}");
-        // One the user has set follows the measurement.
-        assert_eq!(with_measured(&fan, &Channel { stop_duty: 10, ..channel }).unwrap().stop_duty, 25);
+        // One the user has set is raised as far, and a higher one stays.
+        for (set, stop) in [(10, 21), (21, 21), (30, 30)] {
+            assert_eq!(with_measured(&fan, &Channel { stop_duty: set, ..channel.clone() }).unwrap().stop_duty, stop);
+        }
+        // With a Minimum the fan never rests, so Stop stays as it is.
+        assert_eq!(with_measured(&fan, &Channel { min_duty: 20, ..channel }).unwrap().stop_duty, 0);
     }
 
     #[test]
@@ -746,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn a_measured_fan_fills_start_and_a_stop_that_is_set() {
+    fn a_measured_fan_fills_start_and_the_stop_of_a_fan_that_may_rest() {
         let mut bench = Bench::new();
         assert_eq!(bench.app.measure_row(2), Row::NotMeasured);
         assert!(matches!(bench.app.measure_row(bios_header()), Row::Unavailable(_)));
@@ -779,7 +787,7 @@ mod tests {
         assert!(bench.app.status.unwrap().channels[2].rpm > 0);
 
         // Start / Stop offers the values; using them is an edit like any other. The header has
-        // no Stop, and gets none.
+        // a Minimum, so it gets no Stop.
         assert_eq!(changes(&bench.app), [(2, 35, 0)]);
         bench.app.measure.open = false;
         let layout = bench.layout();
@@ -796,9 +804,10 @@ mod tests {
         assert_eq!(bench.layout().use_measured.w, 0.0, "nothing left to use");
         bench.app.do_revert();
         assert_eq!(changes(&bench.app), [(2, 35, 0)]);
-        bench.app.edit.channels[2].stop_duty = 10;
+        bench.app.edit.channels[2].min_duty = 0;
         bench.app.measure_action(T::UseMeasured, bench.now());
-        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 25.0);
+        assert_eq!(bench.app.nums[T::StopDuty(2).num_slot().unwrap()].nf.value(), 21.0);
+        assert_eq!(bench.app.measured_changes(), [], "nothing left to use");
         bench.app.do_revert();
         // Made a header without a speed signal since, it keeps what it has.
         bench.app.edit.channels[2].tach = false;
